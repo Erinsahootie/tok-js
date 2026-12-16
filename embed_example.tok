@@ -1,0 +1,10 @@
+// Embedding tok-js in a Tok host (the Pluto shape): init once, eval many
+// times, globals persist across evals.
+use "js.tok"
+fn main() -> i64 !io {
+  jsInit()
+  if !jsEval("var counter = 41; function bump() { return ++counter; }") { ret 1 }
+  if !jsEval("console.log('bump:', bump(), bump());") { ret 1 }
+  if !jsEval("console.log('counter now', counter);") { ret 1 }
+  ret 0
+}
