@@ -364,6 +364,18 @@ extern fn pluto_host_online() -> i64 !io
 extern fn pluto_host_ready_state(buf:[]u8) -> i64 !io
 extern fn pluto_host_window_name(buf:[]u8) -> i64 !io
 extern fn pluto_host_set_window_name(val:[]u8) -> i64 !io
+// Generic host ABI (Pluto DOM bindings stage A, 2026-12-16): one
+// op-coded extern so new binding families need no engine change.
+// __tokHost(op, a, b, c, wantStr) with op >= 1000 crosses here:
+// a is a numeric handle (0 = null), b/c are UTF-8 string args
+// (missing/null/undefined cross as ""), out is a copy-out buffer.
+// Return is a handle/status/count as i64, or for wantStr ops the
+// full byte length of the string copied into out (negative =
+// absent/null; the engine retries with a bigger buffer, the
+// family-1 pattern). The op table lives in Pluto's
+// TOK-JS-EMBEDDING.md + dom_prelude.js; the CLI shim stubs this
+// with -1 (no host document).
+extern fn pluto_host_call(op:i64, a:i64, b:[]u8, c:[]u8, out:[]u8) -> i64 !io
 jsErrKind := 0
 jsErrBuf := alloc(u8, 4096)
 jsErrLen := 0
@@ -18972,6 +18984,11 @@ idbSuperSet := 0
 // pluto_host_* externs). Ops: 1 title, 2 setTitle, 3 url,
 // 4 navigate(url, replace), 5 reload, 6 userAgent, 7 language,
 // 8 online, 9 readyState, 10 windowName, 11 setWindowName.
+// Ops >= 1000 are the generic host ABI (stage A):
+// __tokHost(op, a, b, c, wantStr) -> pluto_host_call, a a numeric
+// handle, b/c strings (default ""), wantStr truthy = string
+// copy-out (negative return = absent, JS sees null), else the
+// i64 return as a number. Legacy ops are byte-identical.
 // Not a web API: Pluto's prelude captures it in a closure and
 // deletes the global before page code runs.
 fn tokHostStr(op:i64) -> i64 !io {
@@ -18999,6 +19016,50 @@ fn tokHostStr(op:i64) -> i64 !io {
 }
 fn tokHostBuiltin() -> bool !io {
   op := argInt(0, -1)
+  if op >= 1000 {
+    a := argInt(1, 0)
+    // b/c string args: missing, null or undefined cross as "".
+    bBytes := sub(bp, 0, 0)
+    if bArgc > 2 && argTag(2) != T_UNDEF && argTag(2) != T_NULL {
+      sid := argStr(2)
+      if excFlag != 0 { finishUndef(); ret true }
+      fid := flattenStr(sid)
+      bBytes = sub(bp, sOff[fid], sOff[fid] + sLen[fid])
+    }
+    cBytes := sub(bp, 0, 0)
+    if bArgc > 3 && argTag(3) != T_UNDEF && argTag(3) != T_NULL {
+      sid2 := argStr(3)
+      if excFlag != 0 { finishUndef(); ret true }
+      fid2 := flattenStr(sid2)
+      cBytes = sub(bp, sOff[fid2], sOff[fid2] + sLen[fid2])
+    }
+    wantStr := bArgc > 4 && truthyAt(bPos + 5)
+    if !wantStr {
+      empty := sub(bp, 0, 0)
+      finishNum(f64(pluto_host_call(op, a, bBytes, cBytes, empty)))
+      ret true
+    }
+    // String copy-out with buffer-retry (tokHostStr pattern):
+    // negative = absent/null, JS sees null.
+    mark := arena_mark()
+    cap := 8192
+    for true {
+      buf := alloc(u8, cap)
+      n := pluto_host_call(op, a, bBytes, cBytes, buf)
+      if n < 0 {
+        arena_reset(mark)
+        sp = bPos; stT[sp] = T_NULL; stN[sp] = 0.0; stO[sp] = 0; sp += 1
+        ret true
+      }
+      if n > cap { cap = n; continue }
+      st := bufStart()
+      for i in 0..n { bpPush(buf[i]) }
+      r := bufDone(st, 0)
+      arena_reset(mark)
+      finishStr(r)
+      ret true
+    }
+  }
   if op == 1 || op == 3 || op == 6 || op == 7 || op == 9 || op == 10 {
     finishStr(tokHostStr(op)); ret true
   }

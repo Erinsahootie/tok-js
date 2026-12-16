@@ -101,3 +101,14 @@ long pluto_host_online(void) { return 1; }
 long pluto_host_ready_state(char *buf, long cap) { return host_copy("complete", buf, cap); }
 long pluto_host_window_name(char *buf, long cap) { return host_copy("", buf, cap); }
 long pluto_host_set_window_name(const char *v, long n) { (void)v; (void)n; return 0; }
+
+// Generic host ABI (Pluto DOM bindings stage A): the CLI has no
+// host document, so every op reports absent (-1: null string /
+// no handle), never a crash. Pluto's Rust host (tok_host.rs)
+// dispatches the op table to its DomHost.
+long pluto_host_call(long op, long a, const char *b, long bn,
+                     const char *c, long cn, char *out, long cap) {
+    (void)op; (void)a; (void)b; (void)bn; (void)c; (void)cn;
+    (void)out; (void)cap;
+    return -1;
+}
