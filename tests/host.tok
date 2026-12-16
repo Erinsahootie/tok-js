@@ -1,0 +1,212 @@
+// Host ABI test (embedding stage 2): parse errors return, realm
+// survives syntax/exception/deadline/memory failures, completion
+// values, host drain. Build like embed_example:
+//   python3 ../tok-lang/tokc.py tests/host.tok --target x86_64 -o /tmp/host
+//   clang /tmp/host.s jit_shim.c -lm -o /tmp/host.elf && /tmp/host.elf
+use "../js.tok"
+
+fails := 0
+fn check(name:[]u8, ok:bool) !io {
+  if ok { print("ok "); print(name); print("\n") }
+  else { print("FAIL "); print(name); print("\n"); fails += 1 }
+}
+fn errText() -> []u8 { ret sub(jsErrBuf, 0, jsErrLen) }
+
+fn main() -> i64 !io {
+  jsInit()
+  // parse error returns, good script after works
+  check("syntax returns false", !jsEval("var x = ;"))
+  check("syntax kind 2", jsLastErrorKind() == 2)
+  print("  err: "); print(errText()); print("\n")
+  check("good after syntax", jsEval("var answer = 40 + 2;"))
+  check("invalid regex returns false", !jsEval("var r = /(/;"))
+  check("regex kind 2", jsLastErrorKind() == 2)
+  check("unterminated string", !jsEval("var s = 'abc"))
+  check("unterminated template", !jsEval("var s = `abc"))
+  check("missing brace", !jsEval("function f() { return 1;"))
+  check("good after all syntax", jsEval("answer === 42"))
+  check("completion bool", jsCompletionTag() == T_BOOL && jsCompletionObj() == 1)
+  // completion values
+  check("completion eval", jsEval("1 + 2 * 3"))
+  check("completion 7", jsCompletionTag() == T_NUM && jsCompletionNum() == 7.0)
+  check("completion decl undef", jsEval("var q = 5;") && jsCompletionTag() == T_UNDEF)
+  check("completion keeps prior", jsEval("q + 1; var z;") && jsCompletionNum() == 6.0)
+  check("completion string", jsEval("'hel' + 'lo'") && jsCompletionTag() == T_STR)
+  check("completion if", jsEval("if (true) 42;") && jsCompletionNum() == 42.0)
+  // runtime exception returns, realm survives
+  check("throw returns false", !jsEval("throw new Error('boom')"))
+  check("throw kind 1", jsLastErrorKind() == 1)
+  print("  err: "); print(errText()); print("\n")
+  check("good after throw", jsEval("6 * 7") && jsCompletionNum() == 42.0)
+  // host drain: job queued by a throwing script stays queued
+  check("queue then throw", !jsEval(
+    "Promise.resolve(9).then(v => console.log('job', v)); throw 1;"))
+  check("drain runs 1", jsDrainJobs() == 1)
+  check("drain empty", jsDrainJobs() == 0)
+  // deadline: interpreted infinite loop
+  jsSetDeadlineMs(50)
+  check("interp loop interrupted", !jsEval("while (true) {}"))
+  check("interp kind 3", jsLastErrorKind() == 3)
+  check("try/catch cannot swallow", !jsEval(
+    "while (true) { try { while (true) {} } catch (e) {} }"))
+  check("swallow kind 3", jsLastErrorKind() == 3)
+  // deadline: JIT function loop
+  check("jit fn decl", jsEval(
+    "function spin() { var s = 0; for (var i = 0;; i++) s += i; return s; }"))
+  check("jit loop interrupted", !jsEval("spin()"))
+  check("jit kind 3", jsLastErrorKind() == 3)
+  check("do-while jit interrupted", !jsEval(
+    "function spin2() { var s = 0; do { s += 1; } while (s >= 0); return s; } spin2()"))
+  check("do-while kind 3", jsLastErrorKind() == 3)
+  // deadline: OSR top-level loop
+  check("osr loop interrupted", !jsEval(
+    "var s2 = 0; for (var i2 = 0;; i2++) s2 += i2;"))
+  check("osr kind 3", jsLastErrorKind() == 3)
+  // deadline: promise job infinite loop during drain
+  check("spin job interrupted in eval drain", !jsEval(
+    "Promise.resolve().then(() => { while (true) {} });"))
+  // (jsEval drains, so the interrupt already fired inside it)
+  check("job kind 3", jsLastErrorKind() == 3)
+  jsSetDeadlineMs(0)
+  check("good after deadlines", jsEval("answer + 1") && jsCompletionNum() == 43.0)
+  check("jit still correct", jsEval(
+    "function sum(n) { var s = 0; for (var i = 0; i < n; i++) s += i; return s; } sum(1000000)") &&
+    jsCompletionNum() == 499999500000.0)
+  // memory limit
+  used := jsMemoryUsed()
+  print("  memory used: "); print(used); print("\n")
+  jsSetMemoryLimit(used + 200000)
+  check("memory limit fires", !jsEval(
+    "var a = []; for (var i = 0; i < 200000; i++) a.push({x: i, y: i});"))
+  check("memory kind 4", jsLastErrorKind() == 4)
+  jsSetMemoryLimit(0)
+  check("good after memory", jsEval("1 + 1") && jsCompletionNum() == 2.0)
+  // ---- ES modules: host-defined graph (B8) ----
+  check("mod define dep", jsModuleDefine("https://x.test/lib.mjs",
+    "globalThis.__libRuns = (globalThis.__libRuns || 0) + 1;export let n = 1; export function inc() { n++; }"))
+  check("mod alias bare", jsModuleAlias("lib", "https://x.test/lib.mjs"))
+  check("mod define entry", jsModuleDefine("https://x.test/main.mjs",
+    "import { n, inc } from 'lib';import * as ns from './lib.mjs';inc(); globalThis.__modN = n; globalThis.__modNsN = ns.n;"))
+  check("mod eval", jsModuleEval("https://x.test/main.mjs"))
+  check("mod live binding", jsEval("__modN === 2 && __modNsN === 2"))
+  check("mod dedup eval", jsModuleEval("https://x.test/main.mjs") &&
+        jsEval("__libRuns === 1"))
+  check("mod redefine refused", !jsModuleDefine("https://x.test/lib.mjs",
+    "export let n = 99;"))
+  check("mod evalModule", jsEvalModule("https://x.test/one.mjs",
+    "globalThis.__one = 41 + 1;") && jsEval("__one === 42"))
+  // missing export: link error, nothing evaluates
+  jsModuleDefine("https://x.test/a.mjs",
+    "globalThis.__aRan = true; export const present = 1;")
+  jsModuleDefine("https://x.test/b.mjs",
+    "import { absent } from './a.mjs';")
+  check("mod missing export fails", !jsModuleEval("https://x.test/b.mjs"))
+  check("mod missing export kind 2", jsLastErrorKind() == 2)
+  print("  err: "); print(errText()); print("\n")
+  check("mod link error no eval", jsEval("typeof __aRan === 'undefined'"))
+  // missing module: host can read the missing specifier and retry
+  jsModuleDefine("https://x.test/c.mjs", "import './late.mjs';globalThis.__cRan = true;")
+  check("mod missing module fails", !jsModuleEval("https://x.test/c.mjs"))
+  missBuf := alloc(u8, 256)
+  missLen := jsModuleMissingSpecifier(missBuf)
+  print("  missing: "); print(sub(missBuf, 0, missLen)); print("\n")
+  check("mod missing specifier", missLen > 0)
+  jsModuleDefine("https://x.test/late.mjs", "export const late = 1;")
+  check("mod retry after define", jsModuleEval("https://x.test/c.mjs") &&
+        jsEval("__cRan === true"))
+  // top-level await: start/poll loop-driven shape
+  jsModuleDefine("https://x.test/tla.mjs",
+    "globalThis.__tla = 'start';await Promise.resolve();globalThis.__tla = 'done';")
+  check("mod start pending", jsModuleStart("https://x.test/tla.mjs") == 1)
+  check("mod poll pending", jsModulePoll("https://x.test/tla.mjs") == 1)
+  jsDrainJobs()
+  check("mod poll done", jsModulePoll("https://x.test/tla.mjs") == 0)
+  check("mod tla ran", jsEval("__tla === 'done'"))
+  // TLA on a host event: eval reports pending (kind 6), poll later
+  check("mod host promise", jsEval(
+    "globalThis.__hostP = new Promise(r => { globalThis.__hostResolve = r; });"))
+  jsModuleDefine("https://x.test/hostwait.mjs",
+    "await globalThis.__hostP; globalThis.__hostWaited = true;")
+  check("mod eval pending false", !jsModuleEval("https://x.test/hostwait.mjs"))
+  check("mod pending kind 6", jsLastErrorKind() == 6)
+  check("mod resolve host", jsEval("__hostResolve(1)"))
+  jsDrainJobs()
+  check("mod hostwait poll done",
+        jsModulePoll("https://x.test/hostwait.mjs") == 0)
+  check("mod hostwait ran", jsEval("__hostWaited === true"))
+  // evaluation throw: importer never runs, error replays
+  jsModuleDefine("https://x.test/boom.mjs", "throw new Error('mod boom');")
+  jsModuleDefine("https://x.test/uses-boom.mjs",
+    "import './boom.mjs'; globalThis.__usesBoom = true;")
+  check("mod throw fails", !jsModuleEval("https://x.test/uses-boom.mjs"))
+  check("mod throw kind 1", jsLastErrorKind() == 1)
+  print("  err: "); print(errText()); print("\n")
+  check("mod importer not run",
+        jsEval("typeof __usesBoom === 'undefined'"))
+  check("mod error replays", !jsModuleEval("https://x.test/uses-boom.mjs"))
+  // circular imports with hoisted functions
+  jsModuleDefine("https://x.test/circ-a.mjs",
+    "import { bFn } from './circ-b.mjs';export function aFn() { return 'a'; }globalThis.__circ = bFn();")
+  jsModuleDefine("https://x.test/circ-b.mjs",
+    "import { aFn } from './circ-a.mjs';export function bFn() { return 'b' + aFn(); }")
+  check("mod circular", jsModuleEval("https://x.test/circ-a.mjs") &&
+        jsEval("__circ === 'ba'"))
+  // deadline inside a module body
+  jsSetDeadlineMs(50)
+  jsModuleDefine("https://x.test/spin.mjs", "while (true) {}")
+  check("mod deadline", !jsModuleEval("https://x.test/spin.mjs"))
+  check("mod deadline kind 3", jsLastErrorKind() == 3)
+  jsSetDeadlineMs(0)
+  check("good after modules", jsEval("6 * 7") && jsCompletionNum() == 42.0)
+  // ---- classic-await (Pluto ClassicAwait): sloppy global scope ----
+  check("await tla", jsEvalClassicAwait(
+    "globalThis.__aw = await Promise.resolve(41); globalThis.__aw += 1;") &&
+    jsEval("__aw === 42"))
+  check("await var leaks global", jsEvalClassicAwait(
+    "var awVar = await Promise.resolve(7); function awFn() { return awVar; }") &&
+    jsEval("awFn() === 7 && this === globalThis"))
+  check("await this global", jsEvalClassicAwait(
+    "globalThis.__awThis = (this === globalThis);") &&
+    jsEval("__awThis === true"))
+  check("await sloppy implicit global", jsEvalClassicAwait(
+    "awImplicit = await Promise.resolve(3);") && jsEval("awImplicit === 3"))
+  check("await async gen", jsEvalClassicAwait(
+    "async function* awGen() { yield 1; yield 2; } let awSum = 0; for await (const v of awGen()) awSum += v; globalThis.__awSum = awSum;") &&
+    jsEval("__awSum === 3"))
+  check("await rejection kind 1", !jsEvalClassicAwait(
+    "await Promise.reject(new Error('aw boom'));") && jsLastErrorKind() == 1)
+  print("  err: "); print(errText()); print("\n")
+  check("await throw kind 1", !jsEvalClassicAwait("throw new Error('aw throw');") &&
+    jsLastErrorKind() == 1)
+  check("await import syntax kind 2", !jsEvalClassicAwait("import x from 'y';") &&
+    jsLastErrorKind() == 2)
+  check("await parse kind 2", !jsEvalClassicAwait("var x = ;") &&
+    jsLastErrorKind() == 2)
+  check("good after await errors", jsEval("6 * 7") && jsCompletionNum() == 42.0)
+  // pending on host event: kind 6, resumes after resolve + drain
+  check("await host promise", jsEval(
+    "globalThis.__awP = new Promise(r => { globalThis.__awResolve = r; });"))
+  check("await pending false", !jsEvalClassicAwait(
+    "await globalThis.__awP; globalThis.__awWaited = true;"))
+  check("await pending kind 6", jsLastErrorKind() == 6)
+  check("await resolve host", jsEval("__awResolve(1)"))
+  jsDrainJobs()
+  check("await hostwait ran", jsEval("__awWaited === true"))
+  // deadline inside classic-await
+  jsSetDeadlineMs(50)
+  check("await deadline", !jsEvalClassicAwait("while (true) {}") &&
+    jsLastErrorKind() == 3)
+  jsSetDeadlineMs(0)
+  check("good after await deadline", jsEval("6 * 7") && jsCompletionNum() == 42.0)
+  // arena discipline: scratch allocs during evals are freed on
+  // exit (static pools leave ~1.3 MiB headroom; closure compiles
+  // alone leaked 6 KiB each before the mark/reset wrappers)
+  mark0 := arena_mark()
+  for i in 0..100 {
+    jsEval("var af = function(x) { return function(y) { return x + y; }; }; af(1)(2); for (var k in {a: 1}) {}")
+  }
+  check("arena stable across evals", arena_mark() == mark0)
+  if fails == 0 { print("HOST ALL PASS\n"); ret 0 }
+  print("HOST FAILURES: "); print(fails); print("\n")
+  ret 1
+}

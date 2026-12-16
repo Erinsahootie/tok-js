@@ -1,7 +1,7 @@
 import subprocess, glob, sys, os
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/..")
 fails = 0
-for f in sorted(glob.glob("tests/*.js")):
+for f in sorted(glob.glob("tests/*.js")) + sorted(glob.glob("tests/modules/*/main.mjs")):
     node = subprocess.run(["node", f], capture_output=True, text=True, timeout=30)
     tok = subprocess.run(["./tok-js.elf", f], capture_output=True, text=True, timeout=30)
     if node.stdout == tok.stdout and node.returncode == tok.returncode:

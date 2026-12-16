@@ -1,10 +1,15 @@
 // Embedding tok-js in a Tok host (the Pluto shape): init once, eval many
-// times, globals persist across evals.
+// times, globals persist across evals. jsEval drains promise microtasks
+// after each script (one script = one task); jsDrainJobs() lets the host
+// drain jobs queued outside jsEval at its own task boundaries and
+// returns how many jobs ran.
 use "js.tok"
 fn main() -> i64 !io {
   jsInit()
   if !jsEval("var counter = 41; function bump() { return ++counter; }") { ret 1 }
   if !jsEval("console.log('bump:', bump(), bump());") { ret 1 }
+  if !jsEval("Promise.resolve(counter).then(v => console.log('promise counter', v)); console.log('sync first');") { ret 1 }
+  print("jobs left after jsEval: "); print(jsDrainJobs()); print("\n")
   if !jsEval("console.log('counter now', counter);") { ret 1 }
   ret 0
 }

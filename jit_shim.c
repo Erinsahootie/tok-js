@@ -63,3 +63,41 @@ long tok_libm_addr(long id) {
     default: return 0;
     }
 }
+
+// Console host callback (embedding stage 2): tok-js formats the
+// line and hands it here without a trailing newline. Levels:
+// 0 log 1 info 2 debug 3 warn 4 error. CLI stub prints log/info/
+// debug to stdout and warn/error to stderr, like Node. Pluto's
+// Rust host captures (level, message) pairs instead.
+#include <stdio.h>
+void pluto_console(long level, const char *msg, long len) {
+    FILE *out = (level == 3 || level == 4) ? stderr : stdout;
+    if (len > 0) fwrite(msg, 1, (size_t)len, out);
+    fputc('\n', out);
+    fflush(out);
+}
+
+// DOM family 1 host defaults (C11): the CLI has no document, so
+// these are inert -- empty title/name, about:blank, en-US, online,
+// complete; setters/navigate/reload report "ignored" (0), matching
+// Pluto's QuickJS bindings for a host with no document. Pluto's
+// Rust host (tok_host.rs) provides the real stateful versions; the
+// window/document/location/navigator prelude only runs there.
+#include <string.h>
+static long host_copy(const char *s, char *buf, long cap) {
+    long n = (long)strlen(s);
+    long w = n < cap ? n : cap;
+    if (w > 0) memcpy(buf, s, (size_t)w);
+    return n;
+}
+long pluto_host_title(char *buf, long cap) { return host_copy("", buf, cap); }
+long pluto_host_set_title(const char *v, long n) { (void)v; (void)n; return 0; }
+long pluto_host_url(char *buf, long cap) { return host_copy("about:blank", buf, cap); }
+long pluto_host_navigate(const char *v, long n, long r) { (void)v; (void)n; (void)r; return 0; }
+long pluto_host_reload(void) { return 0; }
+long pluto_host_user_agent(char *buf, long cap) { return host_copy("", buf, cap); }
+long pluto_host_language(char *buf, long cap) { return host_copy("en-US", buf, cap); }
+long pluto_host_online(void) { return 1; }
+long pluto_host_ready_state(char *buf, long cap) { return host_copy("complete", buf, cap); }
+long pluto_host_window_name(char *buf, long cap) { return host_copy("", buf, cap); }
+long pluto_host_set_window_name(const char *v, long n) { (void)v; (void)n; return 0; }
