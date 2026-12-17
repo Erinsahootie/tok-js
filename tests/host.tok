@@ -1,7 +1,7 @@
 // Host ABI test (embedding stage 2): parse errors return, realm
 // survives syntax/exception/deadline/memory failures, completion
 // values, host drain. Build like embed_example:
-//   python3 ../tok-lang/tokc.py tests/host.tok --target x86_64 -o /tmp/host
+//   python3 ../tok-lang/tokc.py tests/host.tok --target x86_64 --arena-mib 256 -o /tmp/host
 //   clang /tmp/host.s jit_shim.c -lm -o /tmp/host.elf && /tmp/host.elf
 use "../js.tok"
 
@@ -310,9 +310,9 @@ fn main() -> i64 !io {
   jsReset()
   check("good after shape reset", jsEval("6 * 7") &&
         jsCompletionNum() == 42.0)
-  // token cap: 20000 statements = 40000 tokens > CAP_TOK
-  bigSrc := alloc(u8, 40000)
-  for i in 0..20000 { bigSrc[2 * i] = '1'; bigSrc[2 * i + 1] = ';' }
+  // token cap: 80000 statements = 160000 tokens > CAP_TOK
+  bigSrc := alloc(u8, 160000)
+  for i in 0..80000 { bigSrc[2 * i] = '1'; bigSrc[2 * i + 1] = ';' }
   check("token cap returns false", !jsEval(bigSrc))
   check("token cap kind 2", jsLastErrorKind() == 2)
   print("  err: "); print(errText()); print("\n")
@@ -342,9 +342,9 @@ fn main() -> i64 !io {
     "var __p = 0;(async () => { for (var c = 0; c < 5; c++) { for (var i = 0; i < 4000; i++) { Promise.resolve(i).then(v => { __p += v % 3; }); } await null; } })();async function __af() { return 1; }for (var j = 0; j < 2000; j++) __af();true"))
   jsDrainJobs()
   print("  arena_mark: "); print(arena_mark())
-  print(" headroom: "); print(67108864 - arena_mark()); print("\n")
-  check("arena headroom >= 512KiB",
-        67108864 - arena_mark() >= 524288)
+  print(" headroom: "); print(268435456 - arena_mark()); print("\n")
+  check("arena headroom >= 8MiB",
+        268435456 - arena_mark() >= 8388608)
   // arena discipline: scratch allocs during evals are freed on
   // exit (static pools leave ~1.3 MiB headroom; closure compiles
   // alone leaked 6 KiB each before the mark/reset wrappers)
@@ -353,6 +353,16 @@ fn main() -> i64 !io {
     jsEval("var af = function(x) { return function(y) { return x + y; }; }; af(1)(2); for (var k in {a: 1}) {}")
   }
   check("arena stable across evals", arena_mark() == mark0)
+  // ---- live-set caps: heavy shapes + catchable OOM
+  check("heavy 100k objects", jsEval(
+    "var __h = []; for (var i = 0; i < 100000; i++) __h.push({x: i, s: 'k' + i}); __h.length === 100000 && __h[99999].s === 'k99999'"))
+  check("heavy 50k map", jsEval(
+    "var __m = new Map(); for (var i = 0; i < 50000; i++) __m.set('key' + i, i); __m.size === 50000 && __m.get('key49999') === 49999"))
+  check("oom catchable RangeError", jsEval(
+    "var __fill = []; var __caught = ''; try { for (var i = 0;; i++) __fill.push({x: i, y: i}); } catch (e) { __caught = e.name; } __caught === 'RangeError' && __fill.length > 200000"))
+  check("oom flag set", oomFlag != 0)
+  check("oom recovery after free", jsEval(
+    "__fill = null; __h = null; __m = null; var __again = []; for (var i = 0; i < 50000; i++) __again.push({x: i}); __again.length === 50000 && __again[49999].x === 49999"))
   // ---- startup snapshot: save post-init state, pollute, restore
   jsReset()
   check("snap prelude-ish eval", jsEval(

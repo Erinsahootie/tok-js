@@ -78,7 +78,9 @@ limits all make `jsEval` return `false` with `jsLastErrorKind()`
 5 unhandled rejection, 6 module still pending — see Modules)
 and `jsLastError(buf)` set; the realm stays usable for the next
 script. The CLI prints the message to stderr and exits 1, as before.
-Only arena exhaustion / internal invariants still exit the process.
+Live-set pool exhaustion is a catchable RangeError (reserved OOM
+object, dummy ids; Pluto deopts the tab if it escapes a page
+script). Only internal invariants still exit the process.
 The script **completion value** (last expression statement) is
 available as `jsCompletionTag/Num/Obj()`; inside a JIT'd loop it is
 not updated per iteration. **Budgets:** `jsSetDeadlineMs(ms)` arms a
@@ -94,8 +96,9 @@ without trailing newline, to the host extern
 4 error); `jit_shim.c` prints it (warn/error to stderr, like Node),
 Pluto captures it.
 
-**Arena discipline:** the static pools leave only ~1.3 MiB of
-Tok's 64 MiB arena, so scratch `alloc()`s during compilation and
+**Arena discipline:** built with `tokc --arena-mib 256` (Pluto's
+build.rs and build.sh both pass it); static pools ~247 MiB leave
+~9 MiB of scratch headroom, so scratch `alloc()`s during compilation and
 execution (closure capture tables, inspect buffers, host-string
 buffers, for-in key sets) are freed by `arena_mark`/`arena_reset`
 at every host entry (`jsEval`/`jsEvalClassicAwait`/`jsModuleEval`/
@@ -190,10 +193,11 @@ pattern; the engine itself stays host-agnostic.
   was allocation-path work (below). Limits, honestly: pauses are
   full mark-sweep over the live graph plus pool sweep, string bytes
   are never compacted (12.5 MiB pool, free-list recycled),
-  live-object/value/string caps are hard (32k objects), and
+  live-object/value/string caps are hard (262k objects, 1.31M
+values, 262k strings, 24 MiB string bytes), and
   WeakMap/WeakSet retain entries until
   deleted (no ephemerons, no FinalizationRegistry). Everything lives
-  in Tok's 64 MiB arena — no malloc.
+  in Tok's 256 MiB arena (`--arena-mib 256`) — no malloc.
 - **Allocation fast paths**: object literals with all-static keys get
   their final hidden class at compile time and allocate object + prop
   region once, storing values straight into slots (duplicate keys
@@ -568,7 +572,8 @@ returns a plain Promise, `class P extends Promise` does not produce
 promises), statics don't validate `this`, inspecting a
 promise rejected with an Error prints the error object rather than
 Node's stack form, and live-object caps apply (a chain of ~10k pending
-promises with closures fits; 20k exceeds the 32k live-object pool).
+promises with closures fits comfortably under the 262k
+live-object pool).
 Strings have UTF-16 code-unit semantics over byte storage: text is
 stored as UTF-8 (lone surrogates as 3-byte WTF-8, astral characters
 as 4-byte UTF-8) and decoded on access, so `length`, indexing,
@@ -712,8 +717,9 @@ mutation during iteration matches Node: entries added mid-iteration
 are visited, entries deleted before their turn are skipped,
 delete+re-add moves to the end, `clear()` plus later adds are seen by
 an in-flight iterator, and an exhausted iterator stays exhausted.
-Lookup is a linear scan (O(n) per op; no hash index in the arena
-budget yet). WeakMap/WeakSet share the storage and validate keys
+Lookup is an open-addressing hash index (epoch-invalidated,
+lazily rebuilt per map; 50k-entry set loop 68 s linear ->
+~0.15 s). WeakMap/WeakSet share the storage and validate keys
 (objects and non-registered symbols, as in Node), but are not
 actually weak: entries retain their keys until
 deleted (no ephemeron GC). `class M extends Map` (and Set/Date)
@@ -881,7 +887,7 @@ startup, embeddable behind Pluto's `JsEngine` trait
 (`TokJsRealm`, feature `tok-js`, off by default; QuickJS remains
 Pluto's default and deopt path). Surface: lexer/Pratt parser,
 bytecode VM with hidden classes + inline caches + elements kinds,
-rope/UTF-16 strings, mark-sweep GC in a 64 MiB arena, closures
+rope/UTF-16 strings, mark-sweep GC in a 256 MiB arena, closures
 with escape analysis, classes/`super`/accessors/descriptors,
 Promise/async/generators/async-generators, ES modules (live
 bindings, TLA, dynamic import, import.meta.url) wired into the
@@ -891,7 +897,7 @@ JSON, private fields, logical assignment, tagged templates,
 labels, eval/Function, TDZ, String.normalize, WeakRef/
 FinalizationRegistry, Array.fromAsync, and the full DOM
 binding families in Pluto over a host bridge + JS prelude.
-Proof: differential vs Node 37/37, host ABI 137 checks
+Proof: differential vs Node 38/38, host ABI 142 checks
 all-pass, Pluto probe **14/16** vs QuickJS 14/16, curated
 Test262-style subset **48/48** vs QuickJS 46/48,
 bench table above (wall geomean 0.64x vs Node, compute 2.92x;
@@ -914,15 +920,20 @@ Honest remaining gaps, and why they remain:
   SyntaxErrors; TDZ error messages do not name the binding;
   Function `length` counts default/rest parameters.
 - **Arena caps (the hard ceiling):** everything lives in Tok's
-  64 MiB arena; static pools leave 528,384 B scratch headroom
-  (mark/reset-disciplined), live caps are real (32k objects,
-  1024 modules, 4096 coroutines, 12.5 MiB string bytes, 8192
-  functions, 229376 bytecode ops, 16384 shapes, 32768 symbols).
-  Compile-time cap exhaustion is a structured parse error
-  (`(tok-js pool cap)` marker, realm survives, host can deopt);
-  shape/string-length/JIT-recursion caps are clean RangeErrors;
-  live-set exhaustion after GC and arena exhaustion still exit
-  the process. Source lexes over the host slice (only interned
+  256 MiB arena (`tokc --arena-mib 256`, host-set budget);
+  static pools ~247 MiB leave ~9 MiB scratch headroom
+  (mark/reset-disciplined), live caps are real (262k objects,
+  1.31M values, 2M prop/element slots, 4M packed doubles,
+  262k strings, 24 MiB string bytes, 131k envs, 1024 modules,
+  16384 coroutines, 16384 functions, 393216 bytecode ops,
+  65536 shapes, 65536 symbols). Compile-time cap exhaustion
+  is a structured parse error (`(tok-js pool cap)` marker,
+  realm survives, host can deopt); live-set exhaustion after
+  pressure GC is a catchable RangeError with the same marker
+  (uncaught in a page script, Pluto deopts the tab to
+  QuickJS); shape/string-length/JIT-recursion caps are clean
+  RangeErrors. Allocating inside a catch block while pools
+  are still full re-throws OOM (free first). Source lexes over the host slice (only interned
   strings copy into the byte pool), host callbacks dispatch by
   GC-rooted handle (`jsHostResolve`/`jsHostInvoke`, no eval
   snippets), and `jsReset` gives a fresh realm in-process, so

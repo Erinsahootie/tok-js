@@ -23,7 +23,18 @@ T_BIG := 12
 // internal only: let/const/class binding in its temporal dead zone
 T_TDZ := 13
 
-// ---- pools (64 MiB arena; stage 2-4 rebalance, 2026-12-16) ----
+// ---- pools (256 MiB arena via tokc --arena-mib 256; live-set
+// caps stage, 2026-12-16) ----
+// Heavy-page sizing: 262k live objects, 1.31M values, 2M prop
+// slots, 2M general elements, 4M packed doubles, 262k strings,
+// 24 MiB string bytes, 131k envs, 65k shapes. Pools ~247 MiB,
+// ~9 MiB arena scratch headroom (host buffers / readfile).
+// Pluto build.rs + tok-js build.sh pass --arena-mib 256; a
+// default 64 MiB arena build traps at global init (honest).
+// Exhaustion after pressure GC is a catchable RangeError
+// (throwOom, reserved error object) with dummy ids, never
+// die()/exit. Region allocators reserve a 256k-entry tail
+// (bp: 4 MiB) so dummy-region writes stay in-pool.
 // Measured before: pools 62.79 MiB, headroom 1.21 MiB. Funded the
 // raises below by shrinking mirrors/scratch that were sized to
 // CAP_CODE or 64k by habit: bufOp/bufArg/bufJump 131072 -> 65536
@@ -40,26 +51,26 @@ T_TDZ := 13
 // proof in tests/host.tok). Every cap below is a clean error at
 // exhaustion (compile-time: parse error + realm survives;
 // runtime: RangeError or documented die), never silent loss.
-CAP_TOK := 32768
-CAP_AST := 32768
-CAP_CODE := 229376
+CAP_TOK := 131072
+CAP_AST := 131072
+CAP_CODE := 393216
 CAP_STACK := 32768
-CAP_VAL := 262144
-CAP_CELL := 65536
-CAP_OBJ := 32768
-CAP_PROP := 262144
-CAP_ELEM := 262144 // halved to fund dv: numeric arrays no longer use ev
-CAP_DBL := 524288
-CAP_SHAPE := 16384
-CAP_STR := 65536
-CAP_BYTES := 13107200 // 12.5MiB string-byte pool (free-listed, see bpAlloc)
-CAP_ENV := 16384
-CAP_ENVCELL := 65536
-CAP_FN := 8192
+CAP_VAL := 1310720
+CAP_CELL := 524288
+CAP_OBJ := 262144
+CAP_PROP := 2097152
+CAP_ELEM := 2097152 // halved to fund dv: numeric arrays no longer use ev
+CAP_DBL := 4194304
+CAP_SHAPE := 65536
+CAP_STR := 262144
+CAP_BYTES := 25165824 // 24MiB string-byte pool (free-listed, see bpAlloc)
+CAP_ENV := 131072
+CAP_ENVCELL := 524288
+CAP_FN := 16384
 CAP_FRAME := 4096
-CAP_HASH := 32768
-CAP_INTERN := 131072
-CAP_BUF := 65536
+CAP_HASH := 131072
+CAP_INTERN := 524288
+CAP_BUF := 262144
 
 // strings: byte pool + (off,len,hash,interned)
 bp := alloc(u8, CAP_BYTES)
@@ -145,7 +156,7 @@ prState := alloc(i64, CAP_OBJ)
 prReact := alloc(i64, CAP_OBJ)
 // reactions: handler value ids + child promise value id; rState/rVal are
 // filled in when the reaction is queued (parent's settled state/value)
-CAP_REACT := 32768
+CAP_REACT := 131072
 rOnF := alloc(i64, CAP_REACT)
 rOnR := alloc(i64, CAP_REACT)
 rChild := alloc(i64, CAP_REACT)
@@ -191,7 +202,7 @@ trVal := alloc(i64, CAP_HASH)
 // a symbol used only as a shape key has no other root; the pool is
 // the root). symDesc = interned description string id or -1 (none);
 // symReg = registry key string id for Symbol.for, else -1.
-CAP_SYM := 32768
+CAP_SYM := 65536
 symDesc := alloc(i64, CAP_SYM)
 symReg := alloc(i64, CAP_SYM)
 symN := 0
@@ -210,20 +221,20 @@ symSplit := -1
 symIsConcatSpreadable := -1
 symUnscopables := -1
 fn newSymbol(desc:i64, reg:i64) -> i64 !io {
-  if symN >= CAP_SYM { die("out of memory (symbols)") }
+  if symN >= CAP_SYM { throwOom(); ret oomSym }
   id := symN; symN += 1;
   symDesc[id] = desc; symReg[id] = reg;
   ret id
 }
 // property key codes: a string key is its interned string id
-// (< CAP_STR = 65536); a symbol key is 65536 + symbol id. Shapes
+// (< CAP_STR); a symbol key is CAP_STR + symbol id. Shapes
 // store keyCode*16 + attr (see shapeTrans), so a descriptor change
 // is a shape change and IC/JIT shape guards can never serve a
 // stale data property where an accessor (or different attributes)
 // now lives.
-fn symKey(sym:i64) -> i64 { ret 65536 + sym }
-fn keyIsSym(key:i64) -> bool { ret key >= 65536 }
-fn keySymId(key:i64) -> i64 { ret key - 65536 }
+fn symKey(sym:i64) -> i64 { ret CAP_STR + sym }
+fn keyIsSym(key:i64) -> bool { ret key >= CAP_STR }
+fn keySymId(key:i64) -> i64 { ret key - CAP_STR }
 // attr bits: 1 enumerable, 2 configurable, 4 writable (data only),
 // 8 accessor. Ordinary assignment/literal data = 7, literal/class
 // accessor = 11 / 10, defineProperty defaults = 0 / 8.
@@ -278,7 +289,7 @@ fN := 0
 // every local as captured (safe fallback).
 fCapOff := alloc(i64, CAP_FN)
 fUpCnt := alloc(i64, CAP_FN)
-capPool := alloc(u8, 65536)
+capPool := alloc(u8, 262144)
 capPoolN := 0
 
 // bytecode + inline caches
@@ -311,7 +322,7 @@ fp := 0
 // handler pc/spRel pairs...]. coKind 0 async 1 generator
 // 2 async generator; coState 0 start-suspended 1 yield-suspended
 // 2 running 3 done 4 await-suspended.
-CAP_CORO := 4096
+CAP_CORO := 16384
 coKind := alloc(i64, CAP_CORO)
 coState := alloc(i64, CAP_CORO)
 coPc := alloc(i64, CAP_CORO)
@@ -331,7 +342,7 @@ coroOutcome := 0
 sentinelObj := -1
 
 // const value ids (GC roots)
-consts := alloc(i64, 65536)
+consts := alloc(i64, 262144)
 constsN := 0
 
 gcCount := 0
@@ -368,6 +379,30 @@ fn die(msg:[]u8) !io {
 }
 fn die2(a:[]u8, b:[]u8) !io {
   eprint("tok-js: "); eprint(a); eprint(b); eprint("\n"); exit(1);
+}
+// Reserved OOM state (live-set caps stage): allocated in jsInit,
+// GC-rooted, snapshot scalars carry the ids. Allocators that
+// exhaust after pressure GC throwOom() and return a dummy id /
+// reserved tail region, so the VM unwinds with a catchable
+// RangeError instead of die()-exiting the host process. Dummy
+// writes land on reserved slots; excFlag checks (264 sites)
+// stop JS-visible progress. oomFlag lets the host/deopt layer
+// distinguish OOM from an ordinary page RangeError.
+oomObj := -1
+oomDummyObj := -1
+oomVal := -1
+oomStr := -1
+oomCell := -1
+oomEnv := -1
+oomSym := -1
+oomReact := -1
+oomCoro := -1
+oomFlag := 0
+fn throwOom() {
+  oomFlag = 1
+  if excFlag == 0 && oomObj >= 0 {
+    excFlag = 1; excT = T_OBJ; excN = 0.0; excO = oomObj;
+  }
 }
 
 // ---- host ABI state (embedding stage 2) ----
@@ -688,12 +723,12 @@ fn bpAlloc(n:i64) -> i64 !io {
   if n <= 0 { ret 0 }
   cap := bpClassCap(n)
   off := bpAllocTry(cap)
-  if off < 0 && bpN + cap > CAP_BYTES {
+  if off < 0 && bpN + cap > CAP_BYTES - 4194304 {
     gc()
     off = bpAllocTry(cap)
   }
   if off < 0 {
-    if bpN + cap > CAP_BYTES { die("out of memory (string bytes)") }
+    if bpN + cap > CAP_BYTES - 4194304 { throwOom(); ret CAP_BYTES - 4194304 }
     off = bpN; bpN += cap
   }
   bpLive += cap
@@ -717,7 +752,7 @@ fn newStr(off:i64, n:i64, interned:i64) -> i64 !io {
   if sFree >= 0 { id = sFree; sFree = sOff[id] } else {
     if sN >= CAP_STR { gc() }
     if sFree >= 0 { id = sFree; sFree = sOff[id] } else {
-      if sN >= CAP_STR { die("out of memory (strings)") }
+      if sN >= CAP_STR { throwOom(); ret oomStr }
       id = sN; sN += 1;
     }
   }
@@ -849,7 +884,7 @@ fn newRope(left:i64, right:i64) -> i64 !io {
   if sFree >= 0 { id = sFree; sFree = sOff[id] } else {
     if sN >= CAP_STR { gc() }
     if sFree >= 0 { id = sFree; sFree = sOff[id] } else {
-      if sN >= CAP_STR { die("out of memory (strings)") }
+      if sN >= CAP_STR { throwOom(); ret oomStr }
       id = sN; sN += 1;
     }
   }
@@ -1706,7 +1741,7 @@ fn pvAlloc(cap:i64) -> i64 !io {
     regFree[b] = pv[off]
     ret off
   }
-  if pvN + cap > CAP_PROP { gc(); }
+  if pvN + cap > CAP_PROP - 262144 { gc(); }
   if regFree[b] != 0 {
     off := regFree[b] - 1
     regFree[b] = pv[off]
@@ -1733,7 +1768,7 @@ fn pvAlloc(cap:i64) -> i64 !io {
     }
     bb += 1
   }
-  if pvN + cap > CAP_PROP { die("out of memory (properties)") }
+  if pvN + cap > CAP_PROP - 262144 { throwOom(); ret CAP_PROP - 262144 }
   if regFree[b] != 0 {
     off := regFree[b] - 1
     regFree[b] = pv[off]
@@ -1756,7 +1791,7 @@ fn evAlloc(cap:i64) -> i64 !io {
     evFree[b] = ev[off]
     ret off
   }
-  if evN + cap > CAP_ELEM { gc(); }
+  if evN + cap > CAP_ELEM - 262144 { gc(); }
   if evFree[b] != 0 {
     off := evFree[b] - 1
     evFree[b] = ev[off]
@@ -1783,7 +1818,7 @@ fn evAlloc(cap:i64) -> i64 !io {
     }
     bb += 1
   }
-  if evN + cap > CAP_ELEM { die("out of memory (elements)") }
+  if evN + cap > CAP_ELEM - 262144 { throwOom(); ret CAP_ELEM - 262144 }
   if evFree[b] != 0 {
     off := evFree[b] - 1
     evFree[b] = ev[off]
@@ -1806,7 +1841,7 @@ fn dvAlloc(cap:i64) -> i64 !io {
     dvFree[b] = i64(dv[off])
     ret off
   }
-  if dvN + cap > CAP_DBL { gc(); }
+  if dvN + cap > CAP_DBL - 262144 { gc(); }
   if dvFree[b] != 0 {
     off := dvFree[b] - 1
     dvFree[b] = i64(dv[off])
@@ -1832,7 +1867,7 @@ fn dvAlloc(cap:i64) -> i64 !io {
     }
     bb += 1
   }
-  if dvN + cap > CAP_DBL { die("out of memory (double elements)") }
+  if dvN + cap > CAP_DBL - 262144 { throwOom(); ret CAP_DBL - 262144 }
   off := dvN; dvN += cap;
   ret off
 }
@@ -1850,7 +1885,7 @@ fn ecAlloc(cap:i64) -> i64 !io {
     ecFree[b] = ec[off]
     ret off
   }
-  if ecN + cap > CAP_ENVCELL { gc(); }
+  if ecN + cap > CAP_ENVCELL - 65536 { gc(); }
   if ecFree[b] != 0 {
     off := ecFree[b] - 1
     ecFree[b] = ec[off]
@@ -1877,7 +1912,7 @@ fn ecAlloc(cap:i64) -> i64 !io {
     }
     bb += 1
   }
-  if ecN + cap > CAP_ENVCELL { die("out of memory (env)") }
+  if ecN + cap > CAP_ENVCELL - 65536 { throwOom(); ret CAP_ENVCELL - 65536 }
   if ecFree[b] != 0 {
     off := ecFree[b] - 1
     ecFree[b] = ec[off]
@@ -1902,7 +1937,7 @@ fn newVal() -> i64 !io {
   }
   if vN >= CAP_VAL { gc(); }
   if vFree >= 0 { ret newVal() }
-  if vN >= CAP_VAL { die("out of memory (values)") }
+  if vN >= CAP_VAL { throwOom(); ret oomVal }
   gcAllocCounter += 1
   id := vN; vN += 1;
   vTag[id] = T_UNDEF; vNum[id] = 0.0; vObj[id] = 0; vMark[id] = 0;
@@ -1917,7 +1952,7 @@ fn newCell() -> i64 !io {
   }
   if cN >= CAP_CELL { gc(); }
   if cFree >= 0 { ret newCell() }
-  if cN >= CAP_CELL { die("out of memory (cells)") }
+  if cN >= CAP_CELL { throwOom(); ret oomCell }
   id := cN; cN += 1;
   cCap[id] = 0; cVal[id] = 0 - 2; cMark[id] = 0;
   cVal[id] = newVal()
@@ -1933,7 +1968,7 @@ fn newObj(kind:i64) -> i64 !io {
   if oFree >= 0 { id = oFree; oFree = oFunc[id] } else {
     if oN >= CAP_OBJ { gc(); }
     if oFree >= 0 { ret newObj(kind) }
-    if oN >= CAP_OBJ { die("out of memory (objects)") }
+    if oN >= CAP_OBJ { throwOom(); ret oomDummyObj }
     gcAllocCounter += 1
     id = oN; oN += 1;
   }
@@ -2135,7 +2170,7 @@ fn arrSetLen(arr:i64, n:i64) !io {
 }
 // canonical array-index name ("0", "1", ...; no leading zeros) -> idx
 fn nameToIndex(name:i64) -> i64 {
-  if name >= 65536 { ret -1 }
+  if name >= CAP_STR { ret -1 }
   if sKind[name] == 2 || sLen[name] == 0 || sLen[name] > 9 { ret -1 }
   o := sOff[name]
   if sLen[name] > 1 && bp[o] == '0' { ret -1 }
@@ -2383,12 +2418,12 @@ fn ownEntries(o:i64, isArr:bool, buf:[]i64, cap:i64) -> i64 !io {
   for i in 1..n {
     kk := buf[i]; ss := buf[cap + i]; aa := buf[2 * cap + i];
     cat := 1
-    if kk >= 65536 { cat = 2 }
+    if kk >= CAP_STR { cat = 2 }
     else if nameToIndex(kk) >= 0 { cat = 0 }
     j := i - 1
     for j >= 0 {
       cj := 1
-      if buf[j] >= 65536 { cj = 2 }
+      if buf[j] >= CAP_STR { cj = 2 }
       else if nameToIndex(buf[j]) >= 0 { cj = 0 }
       move := false
       if cj > cat { move = true }
@@ -2405,9 +2440,9 @@ fn ownEntries(o:i64, isArr:bool, buf:[]i64, cap:i64) -> i64 !io {
 }
 // print an own key as Node inspect does (Symbol(desc) for symbols)
 fn printOwnKey(key:i64) !io {
-  if key >= 65536 {
+  if key >= CAP_STR {
     conLit("Symbol(")
-    if symDesc[key - 65536] >= 0 { printStr(symDesc[key - 65536]) }
+    if symDesc[key - CAP_STR] >= 0 { printStr(symDesc[key - CAP_STR]) }
     conLit(")")
     ret
   }
@@ -3213,6 +3248,12 @@ fn gc() !io {
   for i in 0..hostRootN { markVal(hostRoots[i]) }
   for i in 0..bigRootsN { markStr(bigRoots[i]) }
   if globalObj >= 0 { markObj(globalObj) }
+  if oomObj >= 0 { markObj(oomObj) }
+  if oomDummyObj >= 0 { markObj(oomDummyObj) }
+  if oomVal >= 0 { markVal(oomVal) }
+  if oomCell >= 0 { markCell(oomCell) }
+  if oomEnv >= 0 { markEnv(oomEnv) }
+  if oomReact >= 0 { markReaction(oomReact) }
   if protoObj >= 0 { markObj(protoObj) }
   if protoArray >= 0 { markObj(protoArray) }
   if protoFn >= 0 { markObj(protoFn) }
@@ -3810,7 +3851,7 @@ fn jsonValBuf(v:i64, keyId:i64) -> bool !io {
     if n < 0 { n = 0 }
     first := true
     for k in 0..n {
-      if ebuf[k] >= 65536 || ebuf[2 * cap + k] % 2 == 0 { continue }
+      if ebuf[k] >= CAP_STR || ebuf[2 * cap + k] % 2 == 0 { continue }
       // read through the getter if this is an accessor
       getPropTriple(t, 0.0, o, ebuf[k])
       if excFlag != 0 {
@@ -6812,7 +6853,7 @@ ctxStrict := alloc(i64, 256)
 ctxMod := alloc(i64, 256)
 ctxModDepsSlot := alloc(i64, 256)
 // upName entries pack an import mark in the high bits:
-// name + imp*65536, imp 0 = ordinary captured cell, else
+// name + imp*CAP_STR, imp 0 = ordinary captured cell, else
 // (importedName+1)*4096 + depPosition+1, meaning the captured
 // cell holds the module deps array and a load must go through
 // the dependency namespace getter (live, never a snapshot).
@@ -6888,7 +6929,7 @@ fn applyPatches(head:i64) {
 fn constVal(tag:i64, num:f64, obj:i64) -> i64 !io {
   v := newVal()
   vTag[v] = tag; vNum[v] = num; vObj[v] = obj;
-  if constsN >= 65536 {
+  if constsN >= 262144 {
     compileCapErr("too many constants")
     ret v
   }
@@ -6958,7 +6999,7 @@ fn resolveName(name:i64) -> i64 {
     if ctxGlobal[ctxDepth - 1] != 0 { ret 2000000 }
     off := ctxUpOff[ctxDepth - 1]
   for k in 0..ctxUpCnt[ctxDepth - 1] {
-    if upName[off + k] % 65536 == name { ret 1000000 + k }
+    if upName[off + k] % CAP_STR == name { ret 1000000 + k }
   }
   ret 2000000
 }
@@ -6975,7 +7016,7 @@ fn emitLoadName(name:i64) !io {
   else if r < 2000000 {
     k := r - 1000000
     emit(8, k)
-    imp := upName[ctxUpOff[ctxDepth - 1] + k] / 65536
+    imp := upName[ctxUpOff[ctxDepth - 1] + k] / CAP_STR
     if imp != 0 {
       emitImportLoad(imp % 4096 - 1, imp / 4096 - 1)
     }
@@ -6993,7 +7034,7 @@ fn emitStoreName(name:i64) {
   if r < 1000000 { emit(7, r) }
   else if r < 2000000 {
     k := r - 1000000
-    imp := upName[ctxUpOff[ctxDepth - 1] + k] / 65536
+    imp := upName[ctxUpOff[ctxDepth - 1] + k] / CAP_STR
     if imp != 0 { emit(109, name) }
     else { emit(9, k) }
   }
@@ -7008,7 +7049,7 @@ fn emitDeclStoreName(name:i64) {
   if r < 1000000 { emit(119, r) }
   else if r < 2000000 {
     k := r - 1000000
-    imp := upName[ctxUpOff[ctxDepth - 1] + k] / 65536
+    imp := upName[ctxUpOff[ctxDepth - 1] + k] / CAP_STR
     if imp != 0 { emit(109, name) }
     else { emit(120, k) }
   }
@@ -7224,7 +7265,7 @@ fSelf := alloc(i64, CAP_FN)
 // hasCapturedLocals flag bit. Called once per function at compile end.
 fn snapshotCaptured(fid:i64, nloc:i64) {
   base := ctxCapBase[ctxDepth - 1]
-  if capPoolN + nloc > 65536 || base + nloc > 32768 {
+  if capPoolN + nloc > 262144 || base + nloc > 32768 {
     fCapOff[fid] = -1
     fFlags[fid] = fFlags[fid] + 8
     ret
@@ -7249,7 +7290,7 @@ fn compileClosure(nd:i64) !io {
     // eval descriptor sees the full lexical scope chain
     for i in ctxScBase()..scN { frAdd(scName[i]) }
     for k2 in 0..ctxUpCnt[ctxDepth - 1] {
-      frAdd(upName[ctxUpOff[ctxDepth - 1] + k2] % 65536)
+      frAdd(upName[ctxUpOff[ctxDepth - 1] + k2] % CAP_STR)
     }
     if ctxMod[ctxDepth - 1] >= 0 {
       m := ctxMod[ctxDepth - 1]
@@ -7302,7 +7343,7 @@ fn compileClosure(nd:i64) !io {
       else {
         capKind[ncap] = 1; capIdx[ncap] = r - 1000000
         capImpStk[capImpBase + ncap] =
-          upName[ctxUpOff[ctxDepth - 1] + capIdx[ncap]] / 65536
+          upName[ctxUpOff[ctxDepth - 1] + capIdx[ncap]] / CAP_STR
       }
       ncap += 1
     }
@@ -7314,7 +7355,7 @@ fn compileClosure(nd:i64) !io {
       compileCapErr("too many captured variables")
       break
     }
-    upName[upNameN] = capNames[i] + capImpStk[capImpBase + i] * 65536
+    upName[upNameN] = capNames[i] + capImpStk[capImpBase + i] * CAP_STR
     upNameN += 1
   }
   fid := compileFn(nd, upOff, ncap)
@@ -8125,12 +8166,12 @@ fn compileExpr(nd:i64) !io {
         }
       }
       for k2 in 0..ctxUpCnt[ctxDepth - 1] {
-        nm := upName[ctxUpOff[ctxDepth - 1] + k2] % 65536
+        nm := upName[ctxUpOff[ctxDepth - 1] + k2] % CAP_STR
         dup := false
         for j in 0..nb { if bName[j] == nm { dup = true } }
         if !dup && nb < 512 {
           bName[nb] = nm; bKind[nb] = 1; bIdx[nb] = k2
-          bImp[nb] = upName[ctxUpOff[ctxDepth - 1] + k2] / 65536
+          bImp[nb] = upName[ctxUpOff[ctxDepth - 1] + k2] / CAP_STR
           nb += 1
         }
       }
@@ -8172,7 +8213,7 @@ fn compileExpr(nd:i64) !io {
               }
             } else if r < 2000000 {
               bName[nb] = nm; bKind[nb] = 1; bIdx[nb] = r - 1000000
-              bImp[nb] = upName[ctxUpOff[ctxDepth - 1] + r - 1000000] / 65536
+              bImp[nb] = upName[ctxUpOff[ctxDepth - 1] + r - 1000000] / CAP_STR
               nb += 1
             }
           }
@@ -9636,7 +9677,7 @@ fn hasOwnKey(t:i64, n:f64, o:i64, key:i64) -> bool !io {
       getPropTriple(t, n, o, key)
       ret gpT != T_UNDEF
     }
-    if o == idbSymbol && key < 65536 && wellKnownSym(key) >= 0 {
+    if o == idbSymbol && key < CAP_STR && wellKnownSym(key) >= 0 {
       ret true
     }
     for i in 0..statN {
@@ -9810,7 +9851,7 @@ fn chainGet(o:i64, key:i64, rt:i64, rn:f64, ro:i64) -> bool !io {
 }
 // key display for error messages: name or Symbol(desc)
 fn keyDisplay(key:i64) -> i64 !io {
-  if key >= 65536 { ret symToStrId(key - 65536) }
+  if key >= CAP_STR { ret symToStrId(key - CAP_STR) }
   ret key
 }
 // get prop of triple (t,n,o) by keyCode (string id or symbol key);
@@ -9830,7 +9871,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
     gpUndef(); ret
   }
   if t == T_STR {
-    if key < 65536 {
+    if key < CAP_STR {
       aidx := nameToIndex(key)
       if aidx >= 0 {
         if aidx < strUnitLen(o) {
@@ -9851,7 +9892,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
       }
     }
     if protoStr >= 0 && chainGet(protoStr, key, t, n, o) { ret }
-    if key < 65536 {
+    if key < CAP_STR {
       bid := findBuiltin(key)
       if bid >= 0 && isStringMethod(bid) { gpSet(T_BUILTIN, 0.0, bid); ret }
     }
@@ -9938,7 +9979,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
       }
       gpSet(T_NUM, ln, 0); ret
     }
-    if o == idbSymbol && key < 65536 {
+    if o == idbSymbol && key < CAP_STR {
       wk := wellKnownSym(key)
       if wk >= 0 { gpSet(T_SYM, 0.0, wk); ret }
     }
@@ -9963,7 +10004,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
   if t == T_ARR && key == idLength {
     gpSet(T_NUM, f64(oELen[o]), 0); ret
   }
-  if t == T_ARR && key < 65536 {
+  if t == T_ARR && key < CAP_STR {
     aidx := nameToIndex(key)
     if aidx >= 0 {
       if aidx < oELen[o] && !arrIsHole(o, aidx) {
@@ -9982,7 +10023,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
   if t == T_OBJ && oKind[o] == 13 {
     // primitive wrapper: string length/index from the wrapped value
     wv := oName[o]
-    if vTag[wv] == T_STR && key < 65536 {
+    if vTag[wv] == T_STR && key < CAP_STR {
       if key == idLength && ownSlot(o, key) < 0 {
         gpSet(T_NUM, f64(strUnitLen(vObj[wv])), 0); ret
       }
@@ -10047,7 +10088,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
   if t == T_OBJ && (oKind[o] == 5 || oKind[o] == 6) && key == idSize {
     gpSet(T_NUM, f64(oName[o]), 0); ret
   }
-  if t == T_OBJ && oKind[o] == 11 && key < 65536 {
+  if t == T_OBJ && oKind[o] == 11 && key < CAP_STR {
     if key == idSource { gpSet(T_STR, 0.0, rxSourceId(o)); ret }
     if key == idFlags { gpSet(T_STR, 0.0, rxFlagsId(o)); ret }
     if key == internLit("global") {
@@ -10072,7 +10113,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
       gpSet(T_BOOL, 0.0, (oEnv[o] / 64) % 2); ret
     }
   }
-  if t == T_ARR && key < 65536 {
+  if t == T_ARR && key < CAP_STR {
     if key == idKeys || key == idValues || key == idEntries {
       gpSet(T_BUILTIN, 0.0, findBuiltin(key)); ret
     }
@@ -10103,7 +10144,7 @@ fn hasPropTriple(t:i64, o:i64, key:i64) -> bool !io {
   }
   if isObjTag(t) && isProxyObj(o) { ret proxyHas(o, key) }
   if t == T_ARR && key == idLength { ret true }
-  if t == T_ARR && key < 65536 {
+  if t == T_ARR && key < CAP_STR {
     aidx := nameToIndex(key)
     if aidx >= 0 {
       if aidx < oELen[o] && !arrIsHole(o, aidx) { ret true }
@@ -10112,11 +10153,11 @@ fn hasPropTriple(t:i64, o:i64, key:i64) -> bool !io {
   }
   if t == T_STR {
     if key == idLength { ret true }
-    if key < 65536 && nameToIndex(key) >= 0 {
+    if key < CAP_STR && nameToIndex(key) >= 0 {
       ret nameToIndex(key) < strUnitLen(o)
     }
     if protoStr >= 0 && objGetVal(protoStr, key) >= 0 { ret true }
-    if key < 65536 {
+    if key < CAP_STR {
       bid := findBuiltin(key)
       ret bid >= 0 && isStringMethod(bid)
     }
@@ -10137,7 +10178,7 @@ fn hasPropTriple(t:i64, o:i64, key:i64) -> bool !io {
   if t == T_BUILTIN {
     if key == idName || key == idLength || key == idPrototype ||
        key == idCall || key == idApply || key == idBind { ret true }
-    if o == idbSymbol && key < 65536 && wellKnownSym(key) >= 0 {
+    if o == idbSymbol && key < CAP_STR && wellKnownSym(key) >= 0 {
       ret true
     }
     for i in 0..statN {
@@ -10161,7 +10202,7 @@ fn hasPropTriple(t:i64, o:i64, key:i64) -> bool !io {
        (key == idSource || key == idFlags || key == idLastIndex) {
       ret true
     }
-    if t == T_ARR && key < 65536 {
+    if t == T_ARR && key < CAP_STR {
       if key == idKeys || key == idValues || key == idEntries {
         ret true
       }
@@ -10254,7 +10295,7 @@ fn setPropAt(i:i64, key:i64, j:i64) !io {
     arrSetLen(o, i64(x))
     ret
   }
-  if t == T_ARR && key < 65536 {
+  if t == T_ARR && key < CAP_STR {
     aidx := nameToIndex(key)
     if aidx >= 0 && aidx < 100000000 {
       if aidx < oELen[o] && !arrIsHole(o, aidx) {
@@ -10305,7 +10346,7 @@ fn setPropAt(i:i64, key:i64, j:i64) !io {
     ret
   }
   if t == T_OBJ && oKind[o] == 11 && ownSlot(o, key) < 0 &&
-     key < 65536 &&
+     key < CAP_STR &&
      (key == idSource || key == idFlags ||
       key == internLit("global") || key == internLit("ignoreCase") ||
       key == internLit("multiline") || key == internLit("dotAll") ||
@@ -10473,7 +10514,7 @@ fn proxyRevokedThrow(op:[]u8) !io {
   throwErrorStr(internLit("TypeError"), bufDone(st, 0))
 }
 fn keyValOf(key:i64) -> i64 !io {
-  if key >= 65536 { ret valOfTriple(T_SYM, 0.0, key - 65536) }
+  if key >= CAP_STR { ret valOfTriple(T_SYM, 0.0, key - CAP_STR) }
   ret valOfTriple(T_STR, 0.0, key)
 }
 // call trapVal(this=handler, args a1..a4); result value id, or
@@ -11029,7 +11070,7 @@ fn ordinarySet(t:i64, n:f64, o:i64, key:i64, j:i64) -> bool !io {
   // no own property: builtin specials that are accessor-like
   if t == T_OBJ && (oKind[o] == 5 || oKind[o] == 6) &&
      key == idSize { ret false }
-  if t == T_OBJ && oKind[o] == 11 && key < 65536 &&
+  if t == T_OBJ && oKind[o] == 11 && key < CAP_STR &&
      (key == idSource || key == idFlags ||
       key == internLit("global") || key == internLit("ignoreCase") ||
       key == internLit("multiline") || key == internLit("dotAll") ||
@@ -11421,7 +11462,7 @@ fn proxyOwnKeysInto(o:i64, buf:[]i64, cap:i64,
     out := 0
     if vTag[tv] == T_ARR {
       for k in 0..cnt {
-        if ekeys[k] < 65536 && nameToIndex(ekeys[k]) >= 0 {
+        if ekeys[k] < CAP_STR && nameToIndex(ekeys[k]) >= 0 {
           buf[out] = ekeys[k]; buf[cap + out] = -1
           buf[2 * cap + out] = eattrs[k]; out += 1
         }
@@ -11431,7 +11472,7 @@ fn proxyOwnKeysInto(o:i64, buf:[]i64, cap:i64,
         buf[2 * cap + out] = spAttrs[q]; out += 1
       }
       for k in 0..cnt {
-        if ekeys[k] >= 65536 || nameToIndex(ekeys[k]) < 0 {
+        if ekeys[k] >= CAP_STR || nameToIndex(ekeys[k]) < 0 {
           buf[out] = ekeys[k]; buf[cap + out] = -1
           buf[2 * cap + out] = eattrs[k]; out += 1
         }
@@ -14596,6 +14637,10 @@ fn vmRunUntil(stopFp:i64, startPc:i64) !io {
     jsVmTicks -= 1
     if jsVmTicks <= 0 {
       jsVmTicks = 8192
+      // periodic GC (live-set stage): bigger pools delay
+      // pressure GC, so churn sweeps grew with the caps;
+      // collect on alloc volume at a VM boundary instead
+      if gcAllocCounter > 65536 { gc() }
       if jsBudgetCheck() != 0 {
         pc = unwindExc()
         if fp > 0 { base = frBase[fp - 1] }
@@ -16551,7 +16596,7 @@ fn newEnv(ncap:i64) -> i64 !io {
   if eFree >= 0 { id = eFree; eFree = eParent[id] } else {
     if eN >= CAP_ENV { gc(); }
     if eFree >= 0 { ret newEnv(ncap) }
-    if eN >= CAP_ENV { die("out of memory (envs)") }
+    if eN >= CAP_ENV { throwOom(); ret oomEnv }
     id = eN; eN += 1;
   }
   cap := regCapFor(ncap)
@@ -17094,7 +17139,7 @@ fn enqueueJob(kind:i64, a:i64, b:i64, c:i64) !io {
       jobC[i] = jobC[jobHead + i]
     }
     jobHead = 0; jobTail = n;
-    if jobTail >= CAP_JOB { die("microtask queue overflow") }
+    if jobTail >= CAP_JOB { throwOom(); ret }
   }
   // kind 0 (reaction) is encoded as a negative jobA
   if kind == 0 { jobA[jobTail] = 0 - a - 1 } else { jobA[jobTail] = a }
@@ -17108,7 +17153,7 @@ fn newReaction(onF:i64, onR:i64, childVal:i64) -> i64 !io {
     if rN >= CAP_REACT { gc() }
     if rFree >= 0 { r = rFree; rFree = rNext[r] }
     else {
-      if rN >= CAP_REACT { die("too many promise reactions") }
+      if rN >= CAP_REACT { throwOom(); ret oomReact }
       r = rN; rN += 1;
     }
   }
@@ -17417,7 +17462,7 @@ fn newCoroObj(kind:i64, rootVal:i64) -> i64 !io {
     if coN >= CAP_CORO { gc() }
     if coFree >= 0 { rec = coFree; coFree = coPc[rec] }
     else {
-      if coN >= CAP_CORO { die("too many live coroutines") }
+      if coN >= CAP_CORO { throwOom(); ret oomCoro }
       rec = coN; coN += 1;
     }
   }
@@ -19124,14 +19169,93 @@ fn svzEqVal(v:i64, t:i64, n:f64, o:i64) -> bool !io {
   if t == T_UNDEF || t == T_NULL { ret true }
   ret vObj[v] == o
 }
+// Map/Set hash index (live-set stage): entries live in ev in
+// insertion order (iteration semantics), so mapFind was a
+// linear scan -- 50k-entry Map set loop was O(n^2), 68 s.
+// Open-addressing index keyed by (map obj, key hash) -> entry
+// index with linear probing. A slot is live only in the
+// current epoch (mcGen == mcEpoch); an empty slot proves
+// absence for a map indexed this epoch (mapEpoch[o] ==
+// mcEpoch, slots only fill within an epoch). Load limit
+// bumps the epoch instead of clearing: every map lazily
+// rebuilds its index on next lookup, so no map ever sees a
+// false absence. Candidates validate by SameValueZero
+// against the live entry, so delete/clear/obj-id reuse can
+// only cause extra probes. Compact invalidates this map's
+// slots (mcIdx = -2, still occupied for probing) and
+// reinserts live entries at their shifted indices.
+mcObj := alloc(i64, 262144)
+mcIdx := alloc(i64, 262144)
+mcGen := alloc(i64, 262144)
+mapEpoch := alloc(i64, CAP_OBJ)
+mcUsed := 0
+mcEpoch := 1
+mcRebuilding := 0
+fn mapKeyHash(o:i64, t:i64, n:f64, oo:i64) -> i64 !io {
+  h := o * 2654435761 + t * 40503
+  if t == T_NUM { h += i64(n * 1000003.0) % 2147483647 }
+  else if t == T_STR || t == T_BIG {
+    fid := flattenStr(oo)
+    h += hashBytes(sOff[fid], sLen[fid])
+  } else { h += oo * 97 }
+  h = h % 262144
+  if h < 0 { h = 0 - h }
+  ret h
+}
+fn mapCacheClear() {
+  mcEpoch += 1
+  mcUsed = 0
+}
+fn mapCacheInsert(o:i64, t:i64, n:f64, oo:i64, idx:i64) !io {
+  if mcUsed > 200000 && mcRebuilding == 0 { mapCacheClear() }
+  slot := mapKeyHash(o, t, n, oo)
+  for probe in 0..262144 {
+    if mcGen[slot] != mcEpoch {
+      mcGen[slot] = mcEpoch; mcObj[slot] = o + 1;
+      mcIdx[slot] = idx; mcUsed += 1;
+      ret
+    }
+    if mcObj[slot] == o + 1 && mcIdx[slot] == -2 {
+      mcIdx[slot] = idx
+      ret
+    }
+    if mcObj[slot] == o + 1 && mcIdx[slot] == idx { ret }
+    slot += 1; if slot >= 262144 { slot = 0 }
+  }
+}
+fn mapIndexRebuild(o:i64) !io {
+  mcRebuilding = 1
+  for i in 0..oELen[o] / 2 {
+    kv := ev[oEOff[o] + 2 * i]
+    if vTag[kv] != 0 - 3 {
+      mapCacheInsert(o, vTag[kv], vNum[kv], vObj[kv], i)
+    }
+  }
+  mcRebuilding = 0
+  mapEpoch[o] = mcEpoch
+}
 fn mapFind(o:i64, t:i64, n:f64, oo:i64) -> i64 !io {
+  if mapEpoch[o] != mcEpoch { mapIndexRebuild(o) }
+  slot := mapKeyHash(o, t, n, oo)
+  for probe in 0..262144 {
+    if mcGen[slot] != mcEpoch { ret -1 }
+    if mcObj[slot] == o + 1 && mcIdx[slot] >= 0 {
+      i := mcIdx[slot]
+      if i < oELen[o] / 2 {
+        kv := ev[oEOff[o] + 2 * i]
+        if vTag[kv] != 0 - 3 && svzEqVal(kv, t, n, oo) { ret i }
+      }
+    }
+    slot += 1; if slot >= 262144 { slot = 0 }
+  }
+  // table completely full: linear fallback, never false absence
   for i in 0..oELen[o] / 2 {
     kv := ev[oEOff[o] + 2 * i]
     if vTag[kv] != 0 - 3 && svzEqVal(kv, t, n, oo) { ret i }
   }
   ret -1
 }
-fn mapCompact(o:i64) {
+fn mapCompact(o:i64) !io {
   w := 0
   for i in 0..oELen[o] / 2 {
     kv := ev[oEOff[o] + 2 * i]
@@ -19143,6 +19267,20 @@ fn mapCompact(o:i64) {
   }
   oELen[o] = 2 * w
   oFunc[o] = 0
+  // indices shifted: invalidate this map's index slots
+  // (occupied tombstones for probing), reinsert live entries
+  for slot in 0..262144 {
+    if mcGen[slot] == mcEpoch && mcObj[slot] == o + 1 {
+      mcIdx[slot] = -2
+    }
+  }
+  mcRebuilding = 1
+  for i in 0..w {
+    kv := ev[oEOff[o] + 2 * i]
+    mapCacheInsert(o, vTag[kv], vNum[kv], vObj[kv], i)
+  }
+  mcRebuilding = 0
+  mapEpoch[o] = mcEpoch
 }
 // keyVal/valVal must be rooted by the caller (tmpPush) across the call
 fn mapSetEntry(o:i64, keyVal:i64, valVal:i64) !io {
@@ -19158,6 +19296,8 @@ fn mapSetEntry(o:i64, keyVal:i64, valVal:i64) !io {
   arrPushVal(o, keyVal)
   arrPushVal(o, valVal)
   oName[o] += 1
+  mapCacheInsert(o, vTag[keyVal], vNum[keyVal], vObj[keyVal],
+                 oELen[o] / 2 - 1)
 }
 fn newMapSetRooted(kind:i64, rootVal:i64) -> i64 !io {
   o := newObj(kind)
@@ -19165,7 +19305,7 @@ fn newMapSetRooted(kind:i64, rootVal:i64) -> i64 !io {
   else if kind == 6 { oProto[o] = protoSet }
   else if kind == 9 { oProto[o] = protoWeakMap }
   else { oProto[o] = protoWeakSet }
-  oName[o] = 0; oFunc[o] = 0; oEnv[o] = 0;
+  oName[o] = 0; oFunc[o] = 0; oEnv[o] = 0; mapEpoch[o] = mcEpoch;
   vTag[rootVal] = T_OBJ; vNum[rootVal] = 0.0; vObj[rootVal] = o;
   ret o
 }
@@ -22406,7 +22546,7 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
         if cnt < 0 { cnt = 0 }
         for k in 0..cnt {
           key := ebuf[k]
-          if key >= 65536 { continue }
+          if key >= CAP_STR { continue }
           dup := false
           for q in 0..seenN { if seen[q] == key { dup = true } }
           if dup { continue }
@@ -25297,7 +25437,7 @@ fn descObjFor(t:i64, n:f64, o:i64, key:i64) -> i64 !io {
       v := valOfTriple(gpT, gpN, gpO)
       ret makeDescObj(false, v, -1, -1, 4)
     }
-    if t == T_BUILTIN && key < 65536 {
+    if t == T_BUILTIN && key < CAP_STR {
       wk := wellKnownSym(key)
       if o == idbSymbol && wk >= 0 {
         v := valOfTriple(T_SYM, 0.0, wk)
@@ -25369,7 +25509,7 @@ fn definePropertyImpl(t:i64, n:f64, o:i64, key:i64,
     ret
   }
   if t == T_BUILTIN {
-    if fValue >= 0 && vTag[fValue] == T_BUILTIN && key < 65536 {
+    if fValue >= 0 && vTag[fValue] == T_BUILTIN && key < CAP_STR {
       for i in 0..statN {
         if statObj[i] == o && statName[i] == key {
           statVal[i] = vObj[fValue]; ret
@@ -25737,7 +25877,7 @@ fn objectBuiltin(id:i64) -> bool !io {
       if cnt < 0 { cnt = 0 }
       for k in 0..cnt {
         key := ebuf[k]
-        if key >= 65536 || ebuf[2 * cap + k] % 2 == 0 { continue }
+        if key >= CAP_STR || ebuf[2 * cap + k] % 2 == 0 { continue }
         if id == idbKeys {
           kv := strVal(key); tmpPush(kv);
           arrPushVal(out, kv); tmpPop();
@@ -25973,9 +26113,9 @@ fn objectBuiltin(id:i64) -> bool !io {
       }
       for k in 0..cnt {
         key := ebuf[k]
-        if wantSym != (key >= 65536) { continue }
+        if wantSym != (key >= CAP_STR) { continue }
         v := newVal(); tmpPush(v);
-        if wantSym { vTag[v] = T_SYM; vObj[v] = key - 65536 }
+        if wantSym { vTag[v] = T_SYM; vObj[v] = key - CAP_STR }
         else { vTag[v] = T_STR; vObj[v] = key }
         arrPushVal(out, v); tmpPop();
       }
@@ -28783,6 +28923,17 @@ fn jsInit() !io {
   descModeSuppress = 0
   // global object
   globalObj = newObj(0); oProto[globalObj] = protoObj;
+  // reserved OOM error + dummies (see throwOom)
+  oomObj = newObj(0); oProto[oomObj] = protoRangeError;
+  defineOwn(oomObj, internLit("name"), 6, strVal(internLit("RangeError")))
+  defineOwn(oomObj, internLit("message"), 6,
+            strVal(internLit("out of memory (tok-js pool cap)")))
+  oomDummyObj = newObj(0); oProto[oomDummyObj] = protoObj;
+  oomVal = newVal(); oomStr = internLit("");
+  oomCell = newCell(); oomEnv = newEnv(0);
+  oomSym = newSymbol(internLit("oom"), -1)
+  oomReact = newReaction(-1, -1, -1); rState[oomReact] = 0 - 1;
+  oomCoro = coN; coN += 1; coState[oomCoro] = 3;
   consoleObj = newObj(0); oProto[consoleObj] = protoObj;
   objSetVal(consoleObj, internLit("log"), makeBuiltinVal(idbLog))
   objSetVal(consoleObj, internLit("info"), makeBuiltinVal(idbConsoleInfo))
@@ -28959,6 +29110,8 @@ fn jsResetTables() {
   srcBuf = alloc(u8, 0)
   jpBuf = alloc(u8, 0)
   for i in 0..CAP_INTERN { inTab[i] = 0 }
+  for i in 0..262144 { mcGen[i] = 0 }
+  for i in 0..CAP_OBJ { mapEpoch[i] = 0 }
   for i in 0..CAP_HASH { trVal[i] = 0 }
   for i in 0..1024 { biHashName[i] = 0; biHashId[i] = 0 }
   for i in 0..64 { mfName[i] = 0 }
@@ -29046,6 +29199,16 @@ fn jsResetScalars1() {
   undefValId = -1
   hostRootN = 0
   tmpRootsN = 0
+  oomObj = -1
+  oomDummyObj = -1
+  oomVal = -1
+  oomStr = -1
+  oomCell = -1
+  oomEnv = -1
+  oomSym = -1
+  oomReact = -1
+  oomCoro = -1
+  oomFlag = 0
   jsInCompile = 0
   sbOverflow = 0
   shapeThrowing = 0
@@ -29149,6 +29312,8 @@ fn jsResetScalars1() {
   idSource = 0
   idFlags = 0
   globalObj = -1
+}
+fn jsResetScalars2() {
   consoleObj = -1
   mathObj = -1
   jsonObj = -1
@@ -29159,8 +29324,6 @@ fn jsResetScalars1() {
   booleanFn = -1
   inspDepth = 0
   jsonSeenN = 0
-}
-fn jsResetScalars2() {
   srcLen = 0
   srcPos = 0
   srcLine = 1
@@ -29321,6 +29484,8 @@ fn jsResetScalars2() {
   bThisT = 0
   bThisN = 0.0
   bThisO = 0
+}
+fn jsResetScalars3() {
   bIsNew = 0
   newCallFlag = 0
   statN = 0
@@ -29331,8 +29496,6 @@ fn jsResetScalars2() {
   idbConsoleError = 0
   idbFloor = 0
   idbCeil = 0
-}
-fn jsResetScalars3() {
   idbAbs = 0
   idbSqrt = 0
   idbPow = 0
@@ -29493,6 +29656,8 @@ fn jsResetScalars3() {
   idbDateGetMonth = 0
   idbDateGetDate = 0
   idbDateGetDay = 0
+}
+fn jsResetScalars4() {
   idbDateGetHours = 0
   idbDateGetMinutes = 0
   idbDateGetSeconds = 0
@@ -29503,8 +29668,6 @@ fn jsResetScalars3() {
   idbDateGetUTCDay = 0
   idbDateGetUTCHours = 0
   idbDateGetUTCMinutes = 0
-}
-fn jsResetScalars4() {
   idbDateGetUTCSeconds = 0
   idbDateGetUTCMs = 0
   idbDateGetTzOffset = 0
@@ -29577,6 +29740,9 @@ fn jsResetScalars4() {
   coroResVal = -1
   delegateMode = 0
   delegateVal = -1
+  mcUsed = 0
+  mcEpoch = 1
+  mcRebuilding = 0
   iterMsgCannotRead = 0
   cy = 0
   cm = 0
@@ -29662,6 +29828,8 @@ fn jsResetScalars4() {
   rxResEnd = 0
   rxRunEnd = 0
   rxGRMin = 0
+}
+fn jsResetScalars5() {
   rxGRMax = 0
   rxInitThis = -1
   idbRegExp = 0
@@ -29675,8 +29843,6 @@ fn jsResetScalars4() {
   idbSymbol = 0
   idbSymbolFor = 0
   idbSymbolKeyFor = 0
-}
-fn jsResetScalars5() {
   idbSymToString = 0
   idbSymValueOf = 0
   idbSymDescGet = 0
@@ -29771,7 +29937,7 @@ fn snapR(ptr:i64, len:i64) !io {
   snapBytes += len
 }
 // BEGIN GENERATED jsSnapshot tables (scripts/gen_js_snapshot.py)
-snapScalarsI := alloc(i64, 705)
+snapScalarsI := alloc(i64, 718)
 snapScalarsF := alloc(f64, 11)
 fn jsSnapScalarsI1Save() {
   snapScalarsI[0] = bpN
@@ -29831,119 +29997,119 @@ fn jsSnapScalarsI1Save() {
   snapScalarsI[54] = undefValId
   snapScalarsI[55] = hostRootN
   snapScalarsI[56] = tmpRootsN
-  snapScalarsI[57] = jsInCompile
-  snapScalarsI[58] = sbOverflow
-  snapScalarsI[59] = shapeThrowing
-  snapScalarsI[60] = jsErrKind
-  snapScalarsI[61] = jsErrLen
-  snapScalarsI[62] = jsParseErr
-  snapScalarsI[63] = jsInterrupt
-  snapScalarsI[64] = jsCompT
-  snapScalarsI[65] = jsCompO
-  snapScalarsI[66] = jsVmTicks
-  snapScalarsI[67] = jsInEval
-  snapScalarsI[68] = conN
-  snapScalarsI[69] = modN
-  snapScalarsI[70] = jsAwaitRootN
-  snapScalarsI[71] = depN
-  snapScalarsI[72] = impN
-  snapScalarsI[73] = expN
-  snapScalarsI[74] = aliasN
-  snapScalarsI[75] = jsModMissing
-  snapScalarsI[76] = jsModMissingFrom
-  snapScalarsI[77] = curModParse
-  snapScalarsI[78] = pModule
-  snapScalarsI[79] = modGateCoroObj
-  snapScalarsI[80] = jsStrictSet
-  snapScalarsI[81] = idbModDefine
-  snapScalarsI[82] = idbModGet
-  snapScalarsI[83] = idbModSettledF
-  snapScalarsI[84] = idbModSettledR
-  snapScalarsI[85] = idbModDepDone
-  snapScalarsI[86] = idbModDepFail
-  snapScalarsI[87] = idbDynamicImport
-  snapScalarsI[88] = bpLive
-  snapScalarsI[89] = decCp
-  snapScalarsI[90] = decLen
-  snapScalarsI[91] = decUnits
-  snapScalarsI[92] = cpByteLen
-  snapScalarsI[93] = BIG_CAP
-  snapScalarsI[94] = bigRootsN
-  snapScalarsI[95] = bigRemId
-  snapScalarsI[96] = encDepth
-  snapScalarsI[97] = idLength
-  snapScalarsI[98] = idName
-  snapScalarsI[99] = idPrototype
-  snapScalarsI[100] = idConstructor
-  snapScalarsI[101] = idToString
-  snapScalarsI[102] = idValueOf
-  snapScalarsI[103] = idPush
-  snapScalarsI[104] = idPop
-  snapScalarsI[105] = idMap
-  snapScalarsI[106] = idFilter
-  snapScalarsI[107] = idReduce
-  snapScalarsI[108] = idForEach
-  snapScalarsI[109] = idJoin
-  snapScalarsI[110] = idIndexOf
-  snapScalarsI[111] = idIncludes
-  snapScalarsI[112] = idSlice
-  snapScalarsI[113] = idCall
-  snapScalarsI[114] = idApply
-  snapScalarsI[115] = idBind
-  snapScalarsI[116] = idHasOwn
-  snapScalarsI[117] = idSize
-  snapScalarsI[118] = idKeys
-  snapScalarsI[119] = idValues
-  snapScalarsI[120] = idEntries
-  snapScalarsI[121] = idNext
-  snapScalarsI[122] = protoObj
-  snapScalarsI[123] = protoArray
-  snapScalarsI[124] = protoFn
-  snapScalarsI[125] = protoStr
-  snapScalarsI[126] = protoNum
-  snapScalarsI[127] = protoPromise
-  snapScalarsI[128] = protoAggregate
-  snapScalarsI[129] = protoMap
-  snapScalarsI[130] = protoSet
-  snapScalarsI[131] = protoDate
-  snapScalarsI[132] = protoIter
-  snapScalarsI[133] = protoWeakMap
-  snapScalarsI[134] = protoWeakSet
-  snapScalarsI[135] = protoWeakRef
-  snapScalarsI[136] = protoFinalizationRegistry
-  snapScalarsI[137] = protoRegExp
-  snapScalarsI[138] = protoSymbol
-  snapScalarsI[139] = protoBool
-  snapScalarsI[140] = protoBigInt
-  snapScalarsI[141] = reflectObj
-  snapScalarsI[142] = protoError
-  snapScalarsI[143] = protoTypeError
-  snapScalarsI[144] = protoRangeError
-  snapScalarsI[145] = protoReferenceError
-  snapScalarsI[146] = protoSyntaxError
-  snapScalarsI[147] = protoEvalError
-  snapScalarsI[148] = protoURIError
-  snapScalarsI[149] = protoAsyncFn
-  snapScalarsI[150] = protoGenFn
-  snapScalarsI[151] = protoGen
-  snapScalarsI[152] = protoAsyncGenFn
-  snapScalarsI[153] = protoAsyncGen
-  snapScalarsI[154] = idLastIndex
-  snapScalarsI[155] = idSource
-  snapScalarsI[156] = idFlags
-  snapScalarsI[157] = globalObj
-  snapScalarsI[158] = consoleObj
-  snapScalarsI[159] = mathObj
-  snapScalarsI[160] = jsonObj
-  snapScalarsI[161] = objectFn
-  snapScalarsI[162] = arrayFn
-  snapScalarsI[163] = stringFn
-  snapScalarsI[164] = numberFn
-  snapScalarsI[165] = booleanFn
-  snapScalarsI[166] = inspDepth
-  snapScalarsI[167] = jsonSeenN
-  snapScalarsI[168] = srcLen
-  snapScalarsI[169] = srcPos
+  snapScalarsI[57] = oomObj
+  snapScalarsI[58] = oomDummyObj
+  snapScalarsI[59] = oomVal
+  snapScalarsI[60] = oomStr
+  snapScalarsI[61] = oomCell
+  snapScalarsI[62] = oomEnv
+  snapScalarsI[63] = oomSym
+  snapScalarsI[64] = oomReact
+  snapScalarsI[65] = oomCoro
+  snapScalarsI[66] = oomFlag
+  snapScalarsI[67] = jsInCompile
+  snapScalarsI[68] = sbOverflow
+  snapScalarsI[69] = shapeThrowing
+  snapScalarsI[70] = jsErrKind
+  snapScalarsI[71] = jsErrLen
+  snapScalarsI[72] = jsParseErr
+  snapScalarsI[73] = jsInterrupt
+  snapScalarsI[74] = jsCompT
+  snapScalarsI[75] = jsCompO
+  snapScalarsI[76] = jsVmTicks
+  snapScalarsI[77] = jsInEval
+  snapScalarsI[78] = conN
+  snapScalarsI[79] = modN
+  snapScalarsI[80] = jsAwaitRootN
+  snapScalarsI[81] = depN
+  snapScalarsI[82] = impN
+  snapScalarsI[83] = expN
+  snapScalarsI[84] = aliasN
+  snapScalarsI[85] = jsModMissing
+  snapScalarsI[86] = jsModMissingFrom
+  snapScalarsI[87] = curModParse
+  snapScalarsI[88] = pModule
+  snapScalarsI[89] = modGateCoroObj
+  snapScalarsI[90] = jsStrictSet
+  snapScalarsI[91] = idbModDefine
+  snapScalarsI[92] = idbModGet
+  snapScalarsI[93] = idbModSettledF
+  snapScalarsI[94] = idbModSettledR
+  snapScalarsI[95] = idbModDepDone
+  snapScalarsI[96] = idbModDepFail
+  snapScalarsI[97] = idbDynamicImport
+  snapScalarsI[98] = bpLive
+  snapScalarsI[99] = decCp
+  snapScalarsI[100] = decLen
+  snapScalarsI[101] = decUnits
+  snapScalarsI[102] = cpByteLen
+  snapScalarsI[103] = BIG_CAP
+  snapScalarsI[104] = bigRootsN
+  snapScalarsI[105] = bigRemId
+  snapScalarsI[106] = encDepth
+  snapScalarsI[107] = idLength
+  snapScalarsI[108] = idName
+  snapScalarsI[109] = idPrototype
+  snapScalarsI[110] = idConstructor
+  snapScalarsI[111] = idToString
+  snapScalarsI[112] = idValueOf
+  snapScalarsI[113] = idPush
+  snapScalarsI[114] = idPop
+  snapScalarsI[115] = idMap
+  snapScalarsI[116] = idFilter
+  snapScalarsI[117] = idReduce
+  snapScalarsI[118] = idForEach
+  snapScalarsI[119] = idJoin
+  snapScalarsI[120] = idIndexOf
+  snapScalarsI[121] = idIncludes
+  snapScalarsI[122] = idSlice
+  snapScalarsI[123] = idCall
+  snapScalarsI[124] = idApply
+  snapScalarsI[125] = idBind
+  snapScalarsI[126] = idHasOwn
+  snapScalarsI[127] = idSize
+  snapScalarsI[128] = idKeys
+  snapScalarsI[129] = idValues
+  snapScalarsI[130] = idEntries
+  snapScalarsI[131] = idNext
+  snapScalarsI[132] = protoObj
+  snapScalarsI[133] = protoArray
+  snapScalarsI[134] = protoFn
+  snapScalarsI[135] = protoStr
+  snapScalarsI[136] = protoNum
+  snapScalarsI[137] = protoPromise
+  snapScalarsI[138] = protoAggregate
+  snapScalarsI[139] = protoMap
+  snapScalarsI[140] = protoSet
+  snapScalarsI[141] = protoDate
+  snapScalarsI[142] = protoIter
+  snapScalarsI[143] = protoWeakMap
+  snapScalarsI[144] = protoWeakSet
+  snapScalarsI[145] = protoWeakRef
+  snapScalarsI[146] = protoFinalizationRegistry
+  snapScalarsI[147] = protoRegExp
+  snapScalarsI[148] = protoSymbol
+  snapScalarsI[149] = protoBool
+  snapScalarsI[150] = protoBigInt
+  snapScalarsI[151] = reflectObj
+  snapScalarsI[152] = protoError
+  snapScalarsI[153] = protoTypeError
+  snapScalarsI[154] = protoRangeError
+  snapScalarsI[155] = protoReferenceError
+  snapScalarsI[156] = protoSyntaxError
+  snapScalarsI[157] = protoEvalError
+  snapScalarsI[158] = protoURIError
+  snapScalarsI[159] = protoAsyncFn
+  snapScalarsI[160] = protoGenFn
+  snapScalarsI[161] = protoGen
+  snapScalarsI[162] = protoAsyncGenFn
+  snapScalarsI[163] = protoAsyncGen
+  snapScalarsI[164] = idLastIndex
+  snapScalarsI[165] = idSource
+  snapScalarsI[166] = idFlags
+  snapScalarsI[167] = globalObj
+  snapScalarsI[168] = consoleObj
+  snapScalarsI[169] = mathObj
 }
 fn jsSnapScalarsI1Restore() {
   bpN = snapScalarsI[0]
@@ -30003,1205 +30169,1231 @@ fn jsSnapScalarsI1Restore() {
   undefValId = snapScalarsI[54]
   hostRootN = snapScalarsI[55]
   tmpRootsN = snapScalarsI[56]
-  jsInCompile = snapScalarsI[57]
-  sbOverflow = snapScalarsI[58]
-  shapeThrowing = snapScalarsI[59]
-  jsErrKind = snapScalarsI[60]
-  jsErrLen = snapScalarsI[61]
-  jsParseErr = snapScalarsI[62]
-  jsInterrupt = snapScalarsI[63]
-  jsCompT = snapScalarsI[64]
-  jsCompO = snapScalarsI[65]
-  jsVmTicks = snapScalarsI[66]
-  jsInEval = snapScalarsI[67]
-  conN = snapScalarsI[68]
-  modN = snapScalarsI[69]
-  jsAwaitRootN = snapScalarsI[70]
-  depN = snapScalarsI[71]
-  impN = snapScalarsI[72]
-  expN = snapScalarsI[73]
-  aliasN = snapScalarsI[74]
-  jsModMissing = snapScalarsI[75]
-  jsModMissingFrom = snapScalarsI[76]
-  curModParse = snapScalarsI[77]
-  pModule = snapScalarsI[78]
-  modGateCoroObj = snapScalarsI[79]
-  jsStrictSet = snapScalarsI[80]
-  idbModDefine = snapScalarsI[81]
-  idbModGet = snapScalarsI[82]
-  idbModSettledF = snapScalarsI[83]
-  idbModSettledR = snapScalarsI[84]
-  idbModDepDone = snapScalarsI[85]
-  idbModDepFail = snapScalarsI[86]
-  idbDynamicImport = snapScalarsI[87]
-  bpLive = snapScalarsI[88]
-  decCp = snapScalarsI[89]
-  decLen = snapScalarsI[90]
-  decUnits = snapScalarsI[91]
-  cpByteLen = snapScalarsI[92]
-  BIG_CAP = snapScalarsI[93]
-  bigRootsN = snapScalarsI[94]
-  bigRemId = snapScalarsI[95]
-  encDepth = snapScalarsI[96]
-  idLength = snapScalarsI[97]
-  idName = snapScalarsI[98]
-  idPrototype = snapScalarsI[99]
-  idConstructor = snapScalarsI[100]
-  idToString = snapScalarsI[101]
-  idValueOf = snapScalarsI[102]
-  idPush = snapScalarsI[103]
-  idPop = snapScalarsI[104]
-  idMap = snapScalarsI[105]
-  idFilter = snapScalarsI[106]
-  idReduce = snapScalarsI[107]
-  idForEach = snapScalarsI[108]
-  idJoin = snapScalarsI[109]
-  idIndexOf = snapScalarsI[110]
-  idIncludes = snapScalarsI[111]
-  idSlice = snapScalarsI[112]
-  idCall = snapScalarsI[113]
-  idApply = snapScalarsI[114]
-  idBind = snapScalarsI[115]
-  idHasOwn = snapScalarsI[116]
-  idSize = snapScalarsI[117]
-  idKeys = snapScalarsI[118]
-  idValues = snapScalarsI[119]
-  idEntries = snapScalarsI[120]
-  idNext = snapScalarsI[121]
-  protoObj = snapScalarsI[122]
-  protoArray = snapScalarsI[123]
-  protoFn = snapScalarsI[124]
-  protoStr = snapScalarsI[125]
-  protoNum = snapScalarsI[126]
-  protoPromise = snapScalarsI[127]
-  protoAggregate = snapScalarsI[128]
-  protoMap = snapScalarsI[129]
-  protoSet = snapScalarsI[130]
-  protoDate = snapScalarsI[131]
-  protoIter = snapScalarsI[132]
-  protoWeakMap = snapScalarsI[133]
-  protoWeakSet = snapScalarsI[134]
-  protoWeakRef = snapScalarsI[135]
-  protoFinalizationRegistry = snapScalarsI[136]
-  protoRegExp = snapScalarsI[137]
-  protoSymbol = snapScalarsI[138]
-  protoBool = snapScalarsI[139]
-  protoBigInt = snapScalarsI[140]
-  reflectObj = snapScalarsI[141]
-  protoError = snapScalarsI[142]
-  protoTypeError = snapScalarsI[143]
-  protoRangeError = snapScalarsI[144]
-  protoReferenceError = snapScalarsI[145]
-  protoSyntaxError = snapScalarsI[146]
-  protoEvalError = snapScalarsI[147]
-  protoURIError = snapScalarsI[148]
-  protoAsyncFn = snapScalarsI[149]
-  protoGenFn = snapScalarsI[150]
-  protoGen = snapScalarsI[151]
-  protoAsyncGenFn = snapScalarsI[152]
-  protoAsyncGen = snapScalarsI[153]
-  idLastIndex = snapScalarsI[154]
-  idSource = snapScalarsI[155]
-  idFlags = snapScalarsI[156]
-  globalObj = snapScalarsI[157]
-  consoleObj = snapScalarsI[158]
-  mathObj = snapScalarsI[159]
-  jsonObj = snapScalarsI[160]
-  objectFn = snapScalarsI[161]
-  arrayFn = snapScalarsI[162]
-  stringFn = snapScalarsI[163]
-  numberFn = snapScalarsI[164]
-  booleanFn = snapScalarsI[165]
-  inspDepth = snapScalarsI[166]
-  jsonSeenN = snapScalarsI[167]
-  srcLen = snapScalarsI[168]
-  srcPos = snapScalarsI[169]
+  oomObj = snapScalarsI[57]
+  oomDummyObj = snapScalarsI[58]
+  oomVal = snapScalarsI[59]
+  oomStr = snapScalarsI[60]
+  oomCell = snapScalarsI[61]
+  oomEnv = snapScalarsI[62]
+  oomSym = snapScalarsI[63]
+  oomReact = snapScalarsI[64]
+  oomCoro = snapScalarsI[65]
+  oomFlag = snapScalarsI[66]
+  jsInCompile = snapScalarsI[67]
+  sbOverflow = snapScalarsI[68]
+  shapeThrowing = snapScalarsI[69]
+  jsErrKind = snapScalarsI[70]
+  jsErrLen = snapScalarsI[71]
+  jsParseErr = snapScalarsI[72]
+  jsInterrupt = snapScalarsI[73]
+  jsCompT = snapScalarsI[74]
+  jsCompO = snapScalarsI[75]
+  jsVmTicks = snapScalarsI[76]
+  jsInEval = snapScalarsI[77]
+  conN = snapScalarsI[78]
+  modN = snapScalarsI[79]
+  jsAwaitRootN = snapScalarsI[80]
+  depN = snapScalarsI[81]
+  impN = snapScalarsI[82]
+  expN = snapScalarsI[83]
+  aliasN = snapScalarsI[84]
+  jsModMissing = snapScalarsI[85]
+  jsModMissingFrom = snapScalarsI[86]
+  curModParse = snapScalarsI[87]
+  pModule = snapScalarsI[88]
+  modGateCoroObj = snapScalarsI[89]
+  jsStrictSet = snapScalarsI[90]
+  idbModDefine = snapScalarsI[91]
+  idbModGet = snapScalarsI[92]
+  idbModSettledF = snapScalarsI[93]
+  idbModSettledR = snapScalarsI[94]
+  idbModDepDone = snapScalarsI[95]
+  idbModDepFail = snapScalarsI[96]
+  idbDynamicImport = snapScalarsI[97]
+  bpLive = snapScalarsI[98]
+  decCp = snapScalarsI[99]
+  decLen = snapScalarsI[100]
+  decUnits = snapScalarsI[101]
+  cpByteLen = snapScalarsI[102]
+  BIG_CAP = snapScalarsI[103]
+  bigRootsN = snapScalarsI[104]
+  bigRemId = snapScalarsI[105]
+  encDepth = snapScalarsI[106]
+  idLength = snapScalarsI[107]
+  idName = snapScalarsI[108]
+  idPrototype = snapScalarsI[109]
+  idConstructor = snapScalarsI[110]
+  idToString = snapScalarsI[111]
+  idValueOf = snapScalarsI[112]
+  idPush = snapScalarsI[113]
+  idPop = snapScalarsI[114]
+  idMap = snapScalarsI[115]
+  idFilter = snapScalarsI[116]
+  idReduce = snapScalarsI[117]
+  idForEach = snapScalarsI[118]
+  idJoin = snapScalarsI[119]
+  idIndexOf = snapScalarsI[120]
+  idIncludes = snapScalarsI[121]
+  idSlice = snapScalarsI[122]
+  idCall = snapScalarsI[123]
+  idApply = snapScalarsI[124]
+  idBind = snapScalarsI[125]
+  idHasOwn = snapScalarsI[126]
+  idSize = snapScalarsI[127]
+  idKeys = snapScalarsI[128]
+  idValues = snapScalarsI[129]
+  idEntries = snapScalarsI[130]
+  idNext = snapScalarsI[131]
+  protoObj = snapScalarsI[132]
+  protoArray = snapScalarsI[133]
+  protoFn = snapScalarsI[134]
+  protoStr = snapScalarsI[135]
+  protoNum = snapScalarsI[136]
+  protoPromise = snapScalarsI[137]
+  protoAggregate = snapScalarsI[138]
+  protoMap = snapScalarsI[139]
+  protoSet = snapScalarsI[140]
+  protoDate = snapScalarsI[141]
+  protoIter = snapScalarsI[142]
+  protoWeakMap = snapScalarsI[143]
+  protoWeakSet = snapScalarsI[144]
+  protoWeakRef = snapScalarsI[145]
+  protoFinalizationRegistry = snapScalarsI[146]
+  protoRegExp = snapScalarsI[147]
+  protoSymbol = snapScalarsI[148]
+  protoBool = snapScalarsI[149]
+  protoBigInt = snapScalarsI[150]
+  reflectObj = snapScalarsI[151]
+  protoError = snapScalarsI[152]
+  protoTypeError = snapScalarsI[153]
+  protoRangeError = snapScalarsI[154]
+  protoReferenceError = snapScalarsI[155]
+  protoSyntaxError = snapScalarsI[156]
+  protoEvalError = snapScalarsI[157]
+  protoURIError = snapScalarsI[158]
+  protoAsyncFn = snapScalarsI[159]
+  protoGenFn = snapScalarsI[160]
+  protoGen = snapScalarsI[161]
+  protoAsyncGenFn = snapScalarsI[162]
+  protoAsyncGen = snapScalarsI[163]
+  idLastIndex = snapScalarsI[164]
+  idSource = snapScalarsI[165]
+  idFlags = snapScalarsI[166]
+  globalObj = snapScalarsI[167]
+  consoleObj = snapScalarsI[168]
+  mathObj = snapScalarsI[169]
 }
 fn jsSnapScalarsI2Save() {
-  snapScalarsI[170] = srcLine
-  snapScalarsI[171] = tokN
-  snapScalarsI[172] = tp
-  snapScalarsI[173] = tplDepth
-  snapScalarsI[174] = lxRegexOk
-  snapScalarsI[175] = lxPrevKind
-  snapScalarsI[176] = lxPrevVal
-  snapScalarsI[177] = lxParenN
-  snapScalarsI[178] = lxBraceN
-  snapScalarsI[179] = lxBracketN
-  snapScalarsI[180] = lxFnN
-  snapScalarsI[181] = lxLastBrace
-  snapScalarsI[182] = lxLastParenControl
-  snapScalarsI[183] = escSkip
-  snapScalarsI[184] = astN
-  snapScalarsI[185] = kwVar
-  snapScalarsI[186] = kwLet
-  snapScalarsI[187] = kwConst
-  snapScalarsI[188] = kwFunction
-  snapScalarsI[189] = kwReturn
-  snapScalarsI[190] = kwIf
-  snapScalarsI[191] = kwElse
-  snapScalarsI[192] = kwWhile
-  snapScalarsI[193] = kwDo
-  snapScalarsI[194] = kwFor
-  snapScalarsI[195] = kwOf
-  snapScalarsI[196] = kwIn
-  snapScalarsI[197] = kwBreak
-  snapScalarsI[198] = kwContinue
-  snapScalarsI[199] = kwNew
-  snapScalarsI[200] = kwTypeof
-  snapScalarsI[201] = kwTrue
-  snapScalarsI[202] = kwFalse
-  snapScalarsI[203] = kwNull
-  snapScalarsI[204] = kwThis
-  snapScalarsI[205] = kwSwitch
-  snapScalarsI[206] = kwCase
-  snapScalarsI[207] = kwDefault
-  snapScalarsI[208] = kwClass
-  snapScalarsI[209] = kwExtends
-  snapScalarsI[210] = kwStatic
-  snapScalarsI[211] = kwDelete
-  snapScalarsI[212] = kwVoid
-  snapScalarsI[213] = kwInstanceof
-  snapScalarsI[214] = kwTry
-  snapScalarsI[215] = kwThrow
-  snapScalarsI[216] = kwAsync
-  snapScalarsI[217] = kwAwait
-  snapScalarsI[218] = kwYield
-  snapScalarsI[219] = kwGet
-  snapScalarsI[220] = kwSet
-  snapScalarsI[221] = kwSuper
-  snapScalarsI[222] = kwWith
-  snapScalarsI[223] = kwCatch
-  snapScalarsI[224] = kwFinally
-  snapScalarsI[225] = kwImport
-  snapScalarsI[226] = kwExport
-  snapScalarsI[227] = kwFrom
-  snapScalarsI[228] = kwAs
-  snapScalarsI[229] = kwMeta
-  snapScalarsI[230] = pCtxDepth
-  snapScalarsI[231] = pArrowParams
-  snapScalarsI[232] = pLabelDepth
-  snapScalarsI[233] = pPrivDepth
-  snapScalarsI[234] = evalPrivN
-  snapScalarsI[235] = evalPrivSnapN
-  snapScalarsI[236] = pFnDepth
-  snapScalarsI[237] = pModuleTop
-  snapScalarsI[238] = pSuperName
-  snapScalarsI[239] = pSuperStatic
-  snapScalarsI[240] = paramCtr
-  snapScalarsI[241] = classCtr
-  snapScalarsI[242] = patKeyCtr
-  snapScalarsI[243] = optPatchN
-  snapScalarsI[244] = optChainDepth
-  snapScalarsI[245] = bufN
-  snapScalarsI[246] = scN
-  snapScalarsI[247] = upNameN
-  snapScalarsI[248] = capImpTop
-  snapScalarsI[249] = ctxDepth
-  snapScalarsI[250] = capStkN
-  snapScalarsI[251] = hiddenCtr
-  snapScalarsI[252] = pendLabelN
-  snapScalarsI[253] = lpN
-  snapScalarsI[254] = patchN
-  snapScalarsI[255] = finN
-  snapScalarsI[256] = scMarkN
-  snapScalarsI[257] = nsN
-  snapScalarsI[258] = frN
-  snapScalarsI[259] = fr2N
-  snapScalarsI[260] = walkFnDepth
-  snapScalarsI[261] = walkDirectEval
-  snapScalarsI[262] = declOp95
-  snapScalarsI[263] = inlineClassName
-  snapScalarsI[264] = hN
-  snapScalarsI[265] = excFlag
-  snapScalarsI[266] = excT
-  snapScalarsI[267] = excO
-  snapScalarsI[268] = biCount
-  snapScalarsI[269] = gpT
-  snapScalarsI[270] = gpO
-  snapScalarsI[271] = proxyTrapFalsish
-  snapScalarsI[272] = ordRecvT
-  snapScalarsI[273] = ordRecvO
-  snapScalarsI[274] = coDepth
-  snapScalarsI[275] = coCap
-  snapScalarsI[276] = pxDepth
-  snapScalarsI[277] = sfThisT
-  snapScalarsI[278] = sfThisO
-  snapScalarsI[279] = proxyNewTargetVal
-  snapScalarsI[280] = jitN
-  snapScalarsI[281] = jitFixN
-  snapScalarsI[282] = jitFail
-  snapScalarsI[283] = K_NUM
-  snapScalarsI[284] = K_OBJ
-  snapScalarsI[285] = K_MATH
-  snapScalarsI[286] = K_SELF
-  snapScalarsI[287] = K_BOOL
-  snapScalarsI[288] = jitMode
-  snapScalarsI[289] = jitFid
-  snapScalarsI[290] = jitOff0
-  snapScalarsI[291] = jitEnd
-  snapScalarsI[292] = jitNloc
-  snapScalarsI[293] = jitMaxDepth
-  snapScalarsI[294] = jitHasCall
-  snapScalarsI[295] = jitHasLibm
-  snapScalarsI[296] = jitPreserveXmm
-  snapScalarsI[297] = jitUseConst1
-  snapScalarsI[298] = jitUseRegs
-  snapScalarsI[299] = jitEnableMath
-  snapScalarsI[300] = jitEnableOsr
-  snapScalarsI[301] = jitStD
-  snapScalarsI[302] = jitRetKind
-  snapScalarsI[303] = jitUsesUp
-  snapScalarsI[304] = jitHasSelfCall
-  snapScalarsI[305] = spN
-  snapScalarsI[306] = jitInlineMaxLoc
-  snapScalarsI[307] = jitInlineExtra
-  snapScalarsI[308] = inlRetKind
-  snapScalarsI[309] = inlMaxDepth
-  snapScalarsI[310] = omN
-  snapScalarsI[311] = bmN
-  snapScalarsI[312] = jitCurPc
-  snapScalarsI[313] = jitCurDepth
-  snapScalarsI[314] = jitCurOp
-  snapScalarsI[315] = jitSucc
-  snapScalarsI[316] = jitSucc2
-  snapScalarsI[317] = jitLocalChanged
-  snapScalarsI[318] = jitCodePtr
-  snapScalarsI[319] = bArgc
-  snapScalarsI[320] = bPos
-  snapScalarsI[321] = bThisT
-  snapScalarsI[322] = bThisO
-  snapScalarsI[323] = bIsNew
-  snapScalarsI[324] = newCallFlag
-  snapScalarsI[325] = statN
-  snapScalarsI[326] = idbLog
-  snapScalarsI[327] = idbConsoleInfo
-  snapScalarsI[328] = idbConsoleDebug
-  snapScalarsI[329] = idbConsoleWarn
-  snapScalarsI[330] = idbConsoleError
-  snapScalarsI[331] = idbFloor
-  snapScalarsI[332] = idbCeil
-  snapScalarsI[333] = idbAbs
-  snapScalarsI[334] = idbSqrt
-  snapScalarsI[335] = idbPow
-  snapScalarsI[336] = idbMax
-  snapScalarsI[337] = idbMin
-  snapScalarsI[338] = idbRandom
-  snapScalarsI[339] = idbRound
+  snapScalarsI[170] = jsonObj
+  snapScalarsI[171] = objectFn
+  snapScalarsI[172] = arrayFn
+  snapScalarsI[173] = stringFn
+  snapScalarsI[174] = numberFn
+  snapScalarsI[175] = booleanFn
+  snapScalarsI[176] = inspDepth
+  snapScalarsI[177] = jsonSeenN
+  snapScalarsI[178] = srcLen
+  snapScalarsI[179] = srcPos
+  snapScalarsI[180] = srcLine
+  snapScalarsI[181] = tokN
+  snapScalarsI[182] = tp
+  snapScalarsI[183] = tplDepth
+  snapScalarsI[184] = lxRegexOk
+  snapScalarsI[185] = lxPrevKind
+  snapScalarsI[186] = lxPrevVal
+  snapScalarsI[187] = lxParenN
+  snapScalarsI[188] = lxBraceN
+  snapScalarsI[189] = lxBracketN
+  snapScalarsI[190] = lxFnN
+  snapScalarsI[191] = lxLastBrace
+  snapScalarsI[192] = lxLastParenControl
+  snapScalarsI[193] = escSkip
+  snapScalarsI[194] = astN
+  snapScalarsI[195] = kwVar
+  snapScalarsI[196] = kwLet
+  snapScalarsI[197] = kwConst
+  snapScalarsI[198] = kwFunction
+  snapScalarsI[199] = kwReturn
+  snapScalarsI[200] = kwIf
+  snapScalarsI[201] = kwElse
+  snapScalarsI[202] = kwWhile
+  snapScalarsI[203] = kwDo
+  snapScalarsI[204] = kwFor
+  snapScalarsI[205] = kwOf
+  snapScalarsI[206] = kwIn
+  snapScalarsI[207] = kwBreak
+  snapScalarsI[208] = kwContinue
+  snapScalarsI[209] = kwNew
+  snapScalarsI[210] = kwTypeof
+  snapScalarsI[211] = kwTrue
+  snapScalarsI[212] = kwFalse
+  snapScalarsI[213] = kwNull
+  snapScalarsI[214] = kwThis
+  snapScalarsI[215] = kwSwitch
+  snapScalarsI[216] = kwCase
+  snapScalarsI[217] = kwDefault
+  snapScalarsI[218] = kwClass
+  snapScalarsI[219] = kwExtends
+  snapScalarsI[220] = kwStatic
+  snapScalarsI[221] = kwDelete
+  snapScalarsI[222] = kwVoid
+  snapScalarsI[223] = kwInstanceof
+  snapScalarsI[224] = kwTry
+  snapScalarsI[225] = kwThrow
+  snapScalarsI[226] = kwAsync
+  snapScalarsI[227] = kwAwait
+  snapScalarsI[228] = kwYield
+  snapScalarsI[229] = kwGet
+  snapScalarsI[230] = kwSet
+  snapScalarsI[231] = kwSuper
+  snapScalarsI[232] = kwWith
+  snapScalarsI[233] = kwCatch
+  snapScalarsI[234] = kwFinally
+  snapScalarsI[235] = kwImport
+  snapScalarsI[236] = kwExport
+  snapScalarsI[237] = kwFrom
+  snapScalarsI[238] = kwAs
+  snapScalarsI[239] = kwMeta
+  snapScalarsI[240] = pCtxDepth
+  snapScalarsI[241] = pArrowParams
+  snapScalarsI[242] = pLabelDepth
+  snapScalarsI[243] = pPrivDepth
+  snapScalarsI[244] = evalPrivN
+  snapScalarsI[245] = evalPrivSnapN
+  snapScalarsI[246] = pFnDepth
+  snapScalarsI[247] = pModuleTop
+  snapScalarsI[248] = pSuperName
+  snapScalarsI[249] = pSuperStatic
+  snapScalarsI[250] = paramCtr
+  snapScalarsI[251] = classCtr
+  snapScalarsI[252] = patKeyCtr
+  snapScalarsI[253] = optPatchN
+  snapScalarsI[254] = optChainDepth
+  snapScalarsI[255] = bufN
+  snapScalarsI[256] = scN
+  snapScalarsI[257] = upNameN
+  snapScalarsI[258] = capImpTop
+  snapScalarsI[259] = ctxDepth
+  snapScalarsI[260] = capStkN
+  snapScalarsI[261] = hiddenCtr
+  snapScalarsI[262] = pendLabelN
+  snapScalarsI[263] = lpN
+  snapScalarsI[264] = patchN
+  snapScalarsI[265] = finN
+  snapScalarsI[266] = scMarkN
+  snapScalarsI[267] = nsN
+  snapScalarsI[268] = frN
+  snapScalarsI[269] = fr2N
+  snapScalarsI[270] = walkFnDepth
+  snapScalarsI[271] = walkDirectEval
+  snapScalarsI[272] = declOp95
+  snapScalarsI[273] = inlineClassName
+  snapScalarsI[274] = hN
+  snapScalarsI[275] = excFlag
+  snapScalarsI[276] = excT
+  snapScalarsI[277] = excO
+  snapScalarsI[278] = biCount
+  snapScalarsI[279] = gpT
+  snapScalarsI[280] = gpO
+  snapScalarsI[281] = proxyTrapFalsish
+  snapScalarsI[282] = ordRecvT
+  snapScalarsI[283] = ordRecvO
+  snapScalarsI[284] = coDepth
+  snapScalarsI[285] = coCap
+  snapScalarsI[286] = pxDepth
+  snapScalarsI[287] = sfThisT
+  snapScalarsI[288] = sfThisO
+  snapScalarsI[289] = proxyNewTargetVal
+  snapScalarsI[290] = jitN
+  snapScalarsI[291] = jitFixN
+  snapScalarsI[292] = jitFail
+  snapScalarsI[293] = K_NUM
+  snapScalarsI[294] = K_OBJ
+  snapScalarsI[295] = K_MATH
+  snapScalarsI[296] = K_SELF
+  snapScalarsI[297] = K_BOOL
+  snapScalarsI[298] = jitMode
+  snapScalarsI[299] = jitFid
+  snapScalarsI[300] = jitOff0
+  snapScalarsI[301] = jitEnd
+  snapScalarsI[302] = jitNloc
+  snapScalarsI[303] = jitMaxDepth
+  snapScalarsI[304] = jitHasCall
+  snapScalarsI[305] = jitHasLibm
+  snapScalarsI[306] = jitPreserveXmm
+  snapScalarsI[307] = jitUseConst1
+  snapScalarsI[308] = jitUseRegs
+  snapScalarsI[309] = jitEnableMath
+  snapScalarsI[310] = jitEnableOsr
+  snapScalarsI[311] = jitStD
+  snapScalarsI[312] = jitRetKind
+  snapScalarsI[313] = jitUsesUp
+  snapScalarsI[314] = jitHasSelfCall
+  snapScalarsI[315] = spN
+  snapScalarsI[316] = jitInlineMaxLoc
+  snapScalarsI[317] = jitInlineExtra
+  snapScalarsI[318] = inlRetKind
+  snapScalarsI[319] = inlMaxDepth
+  snapScalarsI[320] = omN
+  snapScalarsI[321] = bmN
+  snapScalarsI[322] = jitCurPc
+  snapScalarsI[323] = jitCurDepth
+  snapScalarsI[324] = jitCurOp
+  snapScalarsI[325] = jitSucc
+  snapScalarsI[326] = jitSucc2
+  snapScalarsI[327] = jitLocalChanged
+  snapScalarsI[328] = jitCodePtr
+  snapScalarsI[329] = bArgc
+  snapScalarsI[330] = bPos
+  snapScalarsI[331] = bThisT
+  snapScalarsI[332] = bThisO
+  snapScalarsI[333] = bIsNew
+  snapScalarsI[334] = newCallFlag
+  snapScalarsI[335] = statN
+  snapScalarsI[336] = idbLog
+  snapScalarsI[337] = idbConsoleInfo
+  snapScalarsI[338] = idbConsoleDebug
+  snapScalarsI[339] = idbConsoleWarn
 }
 fn jsSnapScalarsI2Restore() {
-  srcLine = snapScalarsI[170]
-  tokN = snapScalarsI[171]
-  tp = snapScalarsI[172]
-  tplDepth = snapScalarsI[173]
-  lxRegexOk = snapScalarsI[174]
-  lxPrevKind = snapScalarsI[175]
-  lxPrevVal = snapScalarsI[176]
-  lxParenN = snapScalarsI[177]
-  lxBraceN = snapScalarsI[178]
-  lxBracketN = snapScalarsI[179]
-  lxFnN = snapScalarsI[180]
-  lxLastBrace = snapScalarsI[181]
-  lxLastParenControl = snapScalarsI[182]
-  escSkip = snapScalarsI[183]
-  astN = snapScalarsI[184]
-  kwVar = snapScalarsI[185]
-  kwLet = snapScalarsI[186]
-  kwConst = snapScalarsI[187]
-  kwFunction = snapScalarsI[188]
-  kwReturn = snapScalarsI[189]
-  kwIf = snapScalarsI[190]
-  kwElse = snapScalarsI[191]
-  kwWhile = snapScalarsI[192]
-  kwDo = snapScalarsI[193]
-  kwFor = snapScalarsI[194]
-  kwOf = snapScalarsI[195]
-  kwIn = snapScalarsI[196]
-  kwBreak = snapScalarsI[197]
-  kwContinue = snapScalarsI[198]
-  kwNew = snapScalarsI[199]
-  kwTypeof = snapScalarsI[200]
-  kwTrue = snapScalarsI[201]
-  kwFalse = snapScalarsI[202]
-  kwNull = snapScalarsI[203]
-  kwThis = snapScalarsI[204]
-  kwSwitch = snapScalarsI[205]
-  kwCase = snapScalarsI[206]
-  kwDefault = snapScalarsI[207]
-  kwClass = snapScalarsI[208]
-  kwExtends = snapScalarsI[209]
-  kwStatic = snapScalarsI[210]
-  kwDelete = snapScalarsI[211]
-  kwVoid = snapScalarsI[212]
-  kwInstanceof = snapScalarsI[213]
-  kwTry = snapScalarsI[214]
-  kwThrow = snapScalarsI[215]
-  kwAsync = snapScalarsI[216]
-  kwAwait = snapScalarsI[217]
-  kwYield = snapScalarsI[218]
-  kwGet = snapScalarsI[219]
-  kwSet = snapScalarsI[220]
-  kwSuper = snapScalarsI[221]
-  kwWith = snapScalarsI[222]
-  kwCatch = snapScalarsI[223]
-  kwFinally = snapScalarsI[224]
-  kwImport = snapScalarsI[225]
-  kwExport = snapScalarsI[226]
-  kwFrom = snapScalarsI[227]
-  kwAs = snapScalarsI[228]
-  kwMeta = snapScalarsI[229]
-  pCtxDepth = snapScalarsI[230]
-  pArrowParams = snapScalarsI[231]
-  pLabelDepth = snapScalarsI[232]
-  pPrivDepth = snapScalarsI[233]
-  evalPrivN = snapScalarsI[234]
-  evalPrivSnapN = snapScalarsI[235]
-  pFnDepth = snapScalarsI[236]
-  pModuleTop = snapScalarsI[237]
-  pSuperName = snapScalarsI[238]
-  pSuperStatic = snapScalarsI[239]
-  paramCtr = snapScalarsI[240]
-  classCtr = snapScalarsI[241]
-  patKeyCtr = snapScalarsI[242]
-  optPatchN = snapScalarsI[243]
-  optChainDepth = snapScalarsI[244]
-  bufN = snapScalarsI[245]
-  scN = snapScalarsI[246]
-  upNameN = snapScalarsI[247]
-  capImpTop = snapScalarsI[248]
-  ctxDepth = snapScalarsI[249]
-  capStkN = snapScalarsI[250]
-  hiddenCtr = snapScalarsI[251]
-  pendLabelN = snapScalarsI[252]
-  lpN = snapScalarsI[253]
-  patchN = snapScalarsI[254]
-  finN = snapScalarsI[255]
-  scMarkN = snapScalarsI[256]
-  nsN = snapScalarsI[257]
-  frN = snapScalarsI[258]
-  fr2N = snapScalarsI[259]
-  walkFnDepth = snapScalarsI[260]
-  walkDirectEval = snapScalarsI[261]
-  declOp95 = snapScalarsI[262]
-  inlineClassName = snapScalarsI[263]
-  hN = snapScalarsI[264]
-  excFlag = snapScalarsI[265]
-  excT = snapScalarsI[266]
-  excO = snapScalarsI[267]
-  biCount = snapScalarsI[268]
-  gpT = snapScalarsI[269]
-  gpO = snapScalarsI[270]
-  proxyTrapFalsish = snapScalarsI[271]
-  ordRecvT = snapScalarsI[272]
-  ordRecvO = snapScalarsI[273]
-  coDepth = snapScalarsI[274]
-  coCap = snapScalarsI[275]
-  pxDepth = snapScalarsI[276]
-  sfThisT = snapScalarsI[277]
-  sfThisO = snapScalarsI[278]
-  proxyNewTargetVal = snapScalarsI[279]
-  jitN = snapScalarsI[280]
-  jitFixN = snapScalarsI[281]
-  jitFail = snapScalarsI[282]
-  K_NUM = snapScalarsI[283]
-  K_OBJ = snapScalarsI[284]
-  K_MATH = snapScalarsI[285]
-  K_SELF = snapScalarsI[286]
-  K_BOOL = snapScalarsI[287]
-  jitMode = snapScalarsI[288]
-  jitFid = snapScalarsI[289]
-  jitOff0 = snapScalarsI[290]
-  jitEnd = snapScalarsI[291]
-  jitNloc = snapScalarsI[292]
-  jitMaxDepth = snapScalarsI[293]
-  jitHasCall = snapScalarsI[294]
-  jitHasLibm = snapScalarsI[295]
-  jitPreserveXmm = snapScalarsI[296]
-  jitUseConst1 = snapScalarsI[297]
-  jitUseRegs = snapScalarsI[298]
-  jitEnableMath = snapScalarsI[299]
-  jitEnableOsr = snapScalarsI[300]
-  jitStD = snapScalarsI[301]
-  jitRetKind = snapScalarsI[302]
-  jitUsesUp = snapScalarsI[303]
-  jitHasSelfCall = snapScalarsI[304]
-  spN = snapScalarsI[305]
-  jitInlineMaxLoc = snapScalarsI[306]
-  jitInlineExtra = snapScalarsI[307]
-  inlRetKind = snapScalarsI[308]
-  inlMaxDepth = snapScalarsI[309]
-  omN = snapScalarsI[310]
-  bmN = snapScalarsI[311]
-  jitCurPc = snapScalarsI[312]
-  jitCurDepth = snapScalarsI[313]
-  jitCurOp = snapScalarsI[314]
-  jitSucc = snapScalarsI[315]
-  jitSucc2 = snapScalarsI[316]
-  jitLocalChanged = snapScalarsI[317]
-  jitCodePtr = snapScalarsI[318]
-  bArgc = snapScalarsI[319]
-  bPos = snapScalarsI[320]
-  bThisT = snapScalarsI[321]
-  bThisO = snapScalarsI[322]
-  bIsNew = snapScalarsI[323]
-  newCallFlag = snapScalarsI[324]
-  statN = snapScalarsI[325]
-  idbLog = snapScalarsI[326]
-  idbConsoleInfo = snapScalarsI[327]
-  idbConsoleDebug = snapScalarsI[328]
-  idbConsoleWarn = snapScalarsI[329]
-  idbConsoleError = snapScalarsI[330]
-  idbFloor = snapScalarsI[331]
-  idbCeil = snapScalarsI[332]
-  idbAbs = snapScalarsI[333]
-  idbSqrt = snapScalarsI[334]
-  idbPow = snapScalarsI[335]
-  idbMax = snapScalarsI[336]
-  idbMin = snapScalarsI[337]
-  idbRandom = snapScalarsI[338]
-  idbRound = snapScalarsI[339]
+  jsonObj = snapScalarsI[170]
+  objectFn = snapScalarsI[171]
+  arrayFn = snapScalarsI[172]
+  stringFn = snapScalarsI[173]
+  numberFn = snapScalarsI[174]
+  booleanFn = snapScalarsI[175]
+  inspDepth = snapScalarsI[176]
+  jsonSeenN = snapScalarsI[177]
+  srcLen = snapScalarsI[178]
+  srcPos = snapScalarsI[179]
+  srcLine = snapScalarsI[180]
+  tokN = snapScalarsI[181]
+  tp = snapScalarsI[182]
+  tplDepth = snapScalarsI[183]
+  lxRegexOk = snapScalarsI[184]
+  lxPrevKind = snapScalarsI[185]
+  lxPrevVal = snapScalarsI[186]
+  lxParenN = snapScalarsI[187]
+  lxBraceN = snapScalarsI[188]
+  lxBracketN = snapScalarsI[189]
+  lxFnN = snapScalarsI[190]
+  lxLastBrace = snapScalarsI[191]
+  lxLastParenControl = snapScalarsI[192]
+  escSkip = snapScalarsI[193]
+  astN = snapScalarsI[194]
+  kwVar = snapScalarsI[195]
+  kwLet = snapScalarsI[196]
+  kwConst = snapScalarsI[197]
+  kwFunction = snapScalarsI[198]
+  kwReturn = snapScalarsI[199]
+  kwIf = snapScalarsI[200]
+  kwElse = snapScalarsI[201]
+  kwWhile = snapScalarsI[202]
+  kwDo = snapScalarsI[203]
+  kwFor = snapScalarsI[204]
+  kwOf = snapScalarsI[205]
+  kwIn = snapScalarsI[206]
+  kwBreak = snapScalarsI[207]
+  kwContinue = snapScalarsI[208]
+  kwNew = snapScalarsI[209]
+  kwTypeof = snapScalarsI[210]
+  kwTrue = snapScalarsI[211]
+  kwFalse = snapScalarsI[212]
+  kwNull = snapScalarsI[213]
+  kwThis = snapScalarsI[214]
+  kwSwitch = snapScalarsI[215]
+  kwCase = snapScalarsI[216]
+  kwDefault = snapScalarsI[217]
+  kwClass = snapScalarsI[218]
+  kwExtends = snapScalarsI[219]
+  kwStatic = snapScalarsI[220]
+  kwDelete = snapScalarsI[221]
+  kwVoid = snapScalarsI[222]
+  kwInstanceof = snapScalarsI[223]
+  kwTry = snapScalarsI[224]
+  kwThrow = snapScalarsI[225]
+  kwAsync = snapScalarsI[226]
+  kwAwait = snapScalarsI[227]
+  kwYield = snapScalarsI[228]
+  kwGet = snapScalarsI[229]
+  kwSet = snapScalarsI[230]
+  kwSuper = snapScalarsI[231]
+  kwWith = snapScalarsI[232]
+  kwCatch = snapScalarsI[233]
+  kwFinally = snapScalarsI[234]
+  kwImport = snapScalarsI[235]
+  kwExport = snapScalarsI[236]
+  kwFrom = snapScalarsI[237]
+  kwAs = snapScalarsI[238]
+  kwMeta = snapScalarsI[239]
+  pCtxDepth = snapScalarsI[240]
+  pArrowParams = snapScalarsI[241]
+  pLabelDepth = snapScalarsI[242]
+  pPrivDepth = snapScalarsI[243]
+  evalPrivN = snapScalarsI[244]
+  evalPrivSnapN = snapScalarsI[245]
+  pFnDepth = snapScalarsI[246]
+  pModuleTop = snapScalarsI[247]
+  pSuperName = snapScalarsI[248]
+  pSuperStatic = snapScalarsI[249]
+  paramCtr = snapScalarsI[250]
+  classCtr = snapScalarsI[251]
+  patKeyCtr = snapScalarsI[252]
+  optPatchN = snapScalarsI[253]
+  optChainDepth = snapScalarsI[254]
+  bufN = snapScalarsI[255]
+  scN = snapScalarsI[256]
+  upNameN = snapScalarsI[257]
+  capImpTop = snapScalarsI[258]
+  ctxDepth = snapScalarsI[259]
+  capStkN = snapScalarsI[260]
+  hiddenCtr = snapScalarsI[261]
+  pendLabelN = snapScalarsI[262]
+  lpN = snapScalarsI[263]
+  patchN = snapScalarsI[264]
+  finN = snapScalarsI[265]
+  scMarkN = snapScalarsI[266]
+  nsN = snapScalarsI[267]
+  frN = snapScalarsI[268]
+  fr2N = snapScalarsI[269]
+  walkFnDepth = snapScalarsI[270]
+  walkDirectEval = snapScalarsI[271]
+  declOp95 = snapScalarsI[272]
+  inlineClassName = snapScalarsI[273]
+  hN = snapScalarsI[274]
+  excFlag = snapScalarsI[275]
+  excT = snapScalarsI[276]
+  excO = snapScalarsI[277]
+  biCount = snapScalarsI[278]
+  gpT = snapScalarsI[279]
+  gpO = snapScalarsI[280]
+  proxyTrapFalsish = snapScalarsI[281]
+  ordRecvT = snapScalarsI[282]
+  ordRecvO = snapScalarsI[283]
+  coDepth = snapScalarsI[284]
+  coCap = snapScalarsI[285]
+  pxDepth = snapScalarsI[286]
+  sfThisT = snapScalarsI[287]
+  sfThisO = snapScalarsI[288]
+  proxyNewTargetVal = snapScalarsI[289]
+  jitN = snapScalarsI[290]
+  jitFixN = snapScalarsI[291]
+  jitFail = snapScalarsI[292]
+  K_NUM = snapScalarsI[293]
+  K_OBJ = snapScalarsI[294]
+  K_MATH = snapScalarsI[295]
+  K_SELF = snapScalarsI[296]
+  K_BOOL = snapScalarsI[297]
+  jitMode = snapScalarsI[298]
+  jitFid = snapScalarsI[299]
+  jitOff0 = snapScalarsI[300]
+  jitEnd = snapScalarsI[301]
+  jitNloc = snapScalarsI[302]
+  jitMaxDepth = snapScalarsI[303]
+  jitHasCall = snapScalarsI[304]
+  jitHasLibm = snapScalarsI[305]
+  jitPreserveXmm = snapScalarsI[306]
+  jitUseConst1 = snapScalarsI[307]
+  jitUseRegs = snapScalarsI[308]
+  jitEnableMath = snapScalarsI[309]
+  jitEnableOsr = snapScalarsI[310]
+  jitStD = snapScalarsI[311]
+  jitRetKind = snapScalarsI[312]
+  jitUsesUp = snapScalarsI[313]
+  jitHasSelfCall = snapScalarsI[314]
+  spN = snapScalarsI[315]
+  jitInlineMaxLoc = snapScalarsI[316]
+  jitInlineExtra = snapScalarsI[317]
+  inlRetKind = snapScalarsI[318]
+  inlMaxDepth = snapScalarsI[319]
+  omN = snapScalarsI[320]
+  bmN = snapScalarsI[321]
+  jitCurPc = snapScalarsI[322]
+  jitCurDepth = snapScalarsI[323]
+  jitCurOp = snapScalarsI[324]
+  jitSucc = snapScalarsI[325]
+  jitSucc2 = snapScalarsI[326]
+  jitLocalChanged = snapScalarsI[327]
+  jitCodePtr = snapScalarsI[328]
+  bArgc = snapScalarsI[329]
+  bPos = snapScalarsI[330]
+  bThisT = snapScalarsI[331]
+  bThisO = snapScalarsI[332]
+  bIsNew = snapScalarsI[333]
+  newCallFlag = snapScalarsI[334]
+  statN = snapScalarsI[335]
+  idbLog = snapScalarsI[336]
+  idbConsoleInfo = snapScalarsI[337]
+  idbConsoleDebug = snapScalarsI[338]
+  idbConsoleWarn = snapScalarsI[339]
 }
 fn jsSnapScalarsI3Save() {
-  snapScalarsI[340] = idbTrunc
-  snapScalarsI[341] = idbSign
-  snapScalarsI[342] = idbLogFn
-  snapScalarsI[343] = idbExp
-  snapScalarsI[344] = idbSin
-  snapScalarsI[345] = idbCos
-  snapScalarsI[346] = idbTan
-  snapScalarsI[347] = idbAsin
-  snapScalarsI[348] = idbAcos
-  snapScalarsI[349] = idbAtan
-  snapScalarsI[350] = idbAtan2
-  snapScalarsI[351] = idbImul
-  snapScalarsI[352] = idbClz32
-  snapScalarsI[353] = idbPush
-  snapScalarsI[354] = idbPop
-  snapScalarsI[355] = idbShift
-  snapScalarsI[356] = idbUnshift
-  snapScalarsI[357] = idbSlice
-  snapScalarsI[358] = idbSplice
-  snapScalarsI[359] = idbJoin
-  snapScalarsI[360] = idbIndexOf
-  snapScalarsI[361] = idbIncludes
-  snapScalarsI[362] = idbMap
-  snapScalarsI[363] = idbFilter
-  snapScalarsI[364] = idbReduce
-  snapScalarsI[365] = idbForEach
-  snapScalarsI[366] = idbFind
-  snapScalarsI[367] = idbFindIndex
-  snapScalarsI[368] = idbSome
-  snapScalarsI[369] = idbEvery
-  snapScalarsI[370] = idbSort
-  snapScalarsI[371] = idbReverse
-  snapScalarsI[372] = idbConcat
-  snapScalarsI[373] = idbFill
-  snapScalarsI[374] = idbFlat
-  snapScalarsI[375] = idbFlatMap
-  snapScalarsI[376] = idbFindLast
-  snapScalarsI[377] = idbFindLastIndex
-  snapScalarsI[378] = idbToSorted
-  snapScalarsI[379] = idbToReversed
-  snapScalarsI[380] = idbFromEntries
-  snapScalarsI[381] = idbIsSafeInteger
-  snapScalarsI[382] = idbIsInteger
-  snapScalarsI[383] = idbQueueMicrotask
-  snapScalarsI[384] = idbAt
-  snapScalarsI[385] = idbReduceRight
-  snapScalarsI[386] = idbCharAt
-  snapScalarsI[387] = idbCharCodeAt
-  snapScalarsI[388] = idbSubstring
-  snapScalarsI[389] = idbSplit
-  snapScalarsI[390] = idbToUpper
-  snapScalarsI[391] = idbToLower
-  snapScalarsI[392] = idbTrim
-  snapScalarsI[393] = idbRepeat
-  snapScalarsI[394] = idbStartsWith
-  snapScalarsI[395] = idbEndsWith
-  snapScalarsI[396] = idbReplace
-  snapScalarsI[397] = idbPadStart
-  snapScalarsI[398] = idbPadEnd
-  snapScalarsI[399] = idbCodePointAt
-  snapScalarsI[400] = idbFromCharCode
-  snapScalarsI[401] = idbFromCodePoint
-  snapScalarsI[402] = idbStringRaw
-  snapScalarsI[403] = idbLastIndexOf
-  snapScalarsI[404] = idbTrimStart
-  snapScalarsI[405] = idbTrimEnd
-  snapScalarsI[406] = idbIsWellFormed
-  snapScalarsI[407] = idbToWellFormed
-  snapScalarsI[408] = idbEncodeURI
-  snapScalarsI[409] = idbEncodeURIComponent
-  snapScalarsI[410] = idbDecodeURI
-  snapScalarsI[411] = idbDecodeURIComponent
-  snapScalarsI[412] = idbKeys
-  snapScalarsI[413] = idbValues
-  snapScalarsI[414] = idbEntries
-  snapScalarsI[415] = idbAssign
-  snapScalarsI[416] = idbCreate
-  snapScalarsI[417] = idbFreeze
-  snapScalarsI[418] = idbStringify
-  snapScalarsI[419] = idbParse
-  snapScalarsI[420] = idbParseInt
-  snapScalarsI[421] = idbParseFloat
-  snapScalarsI[422] = idbIsNaN
-  snapScalarsI[423] = idbIsFinite
-  snapScalarsI[424] = idbNumber
-  snapScalarsI[425] = idbString
-  snapScalarsI[426] = idbBoolean
-  snapScalarsI[427] = idbArray
-  snapScalarsI[428] = idbObject
-  snapScalarsI[429] = idbBigInt
-  snapScalarsI[430] = idbBigToString
-  snapScalarsI[431] = idbBigValueOf
-  snapScalarsI[432] = idbAsIntN
-  snapScalarsI[433] = idbAsUintN
-  snapScalarsI[434] = idbIsArray
-  snapScalarsI[435] = idbFrom
-  snapScalarsI[436] = idbError
-  snapScalarsI[437] = idbTypeError
-  snapScalarsI[438] = idbRangeError
-  snapScalarsI[439] = idbReferenceError
-  snapScalarsI[440] = idbSyntaxError
-  snapScalarsI[441] = idbEvalError
-  snapScalarsI[442] = idbURIError
-  snapScalarsI[443] = idbToString
-  snapScalarsI[444] = idbValueOf
-  snapScalarsI[445] = idbHasOwn
-  snapScalarsI[446] = idbCall
-  snapScalarsI[447] = idbApply
-  snapScalarsI[448] = idbBind
-  snapScalarsI[449] = idbTokKeys
-  snapScalarsI[450] = idbTokRest
-  snapScalarsI[451] = idbSetProto
-  snapScalarsI[452] = idbClassExtends
-  snapScalarsI[453] = idbGetProto
-  snapScalarsI[454] = idbPrint
-  snapScalarsI[455] = idbPromise
-  snapScalarsI[456] = idbPromiseThen
-  snapScalarsI[457] = idbPromiseCatch
-  snapScalarsI[458] = idbPromiseFinally
-  snapScalarsI[459] = idbPromiseResolve
-  snapScalarsI[460] = idbPromiseReject
-  snapScalarsI[461] = idbPromiseAll
-  snapScalarsI[462] = idbPromiseRace
-  snapScalarsI[463] = idbPromiseAllSettled
-  snapScalarsI[464] = idbPromiseAny
-  snapScalarsI[465] = idbPResolveFn
-  snapScalarsI[466] = idbPRejectFn
-  snapScalarsI[467] = idbFinallyFulfilled
-  snapScalarsI[468] = idbFinallyRejected
-  snapScalarsI[469] = idbFinallyPass
-  snapScalarsI[470] = idbFinallyThrow
-  snapScalarsI[471] = idbCombFulfilled
-  snapScalarsI[472] = idbCombRejected
-  snapScalarsI[473] = idbAggregateError
-  snapScalarsI[474] = idbMapCtor
-  snapScalarsI[475] = idbSetCtor
-  snapScalarsI[476] = idbMapGet
-  snapScalarsI[477] = idbMapSet
-  snapScalarsI[478] = idbMapHas
-  snapScalarsI[479] = idbMapDelete
-  snapScalarsI[480] = idbMapClear
-  snapScalarsI[481] = idbSetAdd
-  snapScalarsI[482] = idbIterNext
-  snapScalarsI[483] = idbDate
-  snapScalarsI[484] = idbDateNow
-  snapScalarsI[485] = idbDateUTC
-  snapScalarsI[486] = idbDateParse
-  snapScalarsI[487] = idbDateGetTime
-  snapScalarsI[488] = idbDateGetFullYear
-  snapScalarsI[489] = idbDateGetYear
-  snapScalarsI[490] = idbDateGetMonth
-  snapScalarsI[491] = idbDateGetDate
-  snapScalarsI[492] = idbDateGetDay
-  snapScalarsI[493] = idbDateGetHours
-  snapScalarsI[494] = idbDateGetMinutes
-  snapScalarsI[495] = idbDateGetSeconds
-  snapScalarsI[496] = idbDateGetMs
-  snapScalarsI[497] = idbDateGetUTCFullYear
-  snapScalarsI[498] = idbDateGetUTCMonth
-  snapScalarsI[499] = idbDateGetUTCDate
-  snapScalarsI[500] = idbDateGetUTCDay
-  snapScalarsI[501] = idbDateGetUTCHours
-  snapScalarsI[502] = idbDateGetUTCMinutes
-  snapScalarsI[503] = idbDateGetUTCSeconds
-  snapScalarsI[504] = idbDateGetUTCMs
-  snapScalarsI[505] = idbDateGetTzOffset
-  snapScalarsI[506] = idbDateToISOString
-  snapScalarsI[507] = idbDateToDateString
-  snapScalarsI[508] = idbDateToTimeString
-  snapScalarsI[509] = idbDateToJSON
+  snapScalarsI[340] = idbConsoleError
+  snapScalarsI[341] = idbFloor
+  snapScalarsI[342] = idbCeil
+  snapScalarsI[343] = idbAbs
+  snapScalarsI[344] = idbSqrt
+  snapScalarsI[345] = idbPow
+  snapScalarsI[346] = idbMax
+  snapScalarsI[347] = idbMin
+  snapScalarsI[348] = idbRandom
+  snapScalarsI[349] = idbRound
+  snapScalarsI[350] = idbTrunc
+  snapScalarsI[351] = idbSign
+  snapScalarsI[352] = idbLogFn
+  snapScalarsI[353] = idbExp
+  snapScalarsI[354] = idbSin
+  snapScalarsI[355] = idbCos
+  snapScalarsI[356] = idbTan
+  snapScalarsI[357] = idbAsin
+  snapScalarsI[358] = idbAcos
+  snapScalarsI[359] = idbAtan
+  snapScalarsI[360] = idbAtan2
+  snapScalarsI[361] = idbImul
+  snapScalarsI[362] = idbClz32
+  snapScalarsI[363] = idbPush
+  snapScalarsI[364] = idbPop
+  snapScalarsI[365] = idbShift
+  snapScalarsI[366] = idbUnshift
+  snapScalarsI[367] = idbSlice
+  snapScalarsI[368] = idbSplice
+  snapScalarsI[369] = idbJoin
+  snapScalarsI[370] = idbIndexOf
+  snapScalarsI[371] = idbIncludes
+  snapScalarsI[372] = idbMap
+  snapScalarsI[373] = idbFilter
+  snapScalarsI[374] = idbReduce
+  snapScalarsI[375] = idbForEach
+  snapScalarsI[376] = idbFind
+  snapScalarsI[377] = idbFindIndex
+  snapScalarsI[378] = idbSome
+  snapScalarsI[379] = idbEvery
+  snapScalarsI[380] = idbSort
+  snapScalarsI[381] = idbReverse
+  snapScalarsI[382] = idbConcat
+  snapScalarsI[383] = idbFill
+  snapScalarsI[384] = idbFlat
+  snapScalarsI[385] = idbFlatMap
+  snapScalarsI[386] = idbFindLast
+  snapScalarsI[387] = idbFindLastIndex
+  snapScalarsI[388] = idbToSorted
+  snapScalarsI[389] = idbToReversed
+  snapScalarsI[390] = idbFromEntries
+  snapScalarsI[391] = idbIsSafeInteger
+  snapScalarsI[392] = idbIsInteger
+  snapScalarsI[393] = idbQueueMicrotask
+  snapScalarsI[394] = idbAt
+  snapScalarsI[395] = idbReduceRight
+  snapScalarsI[396] = idbCharAt
+  snapScalarsI[397] = idbCharCodeAt
+  snapScalarsI[398] = idbSubstring
+  snapScalarsI[399] = idbSplit
+  snapScalarsI[400] = idbToUpper
+  snapScalarsI[401] = idbToLower
+  snapScalarsI[402] = idbTrim
+  snapScalarsI[403] = idbRepeat
+  snapScalarsI[404] = idbStartsWith
+  snapScalarsI[405] = idbEndsWith
+  snapScalarsI[406] = idbReplace
+  snapScalarsI[407] = idbPadStart
+  snapScalarsI[408] = idbPadEnd
+  snapScalarsI[409] = idbCodePointAt
+  snapScalarsI[410] = idbFromCharCode
+  snapScalarsI[411] = idbFromCodePoint
+  snapScalarsI[412] = idbStringRaw
+  snapScalarsI[413] = idbLastIndexOf
+  snapScalarsI[414] = idbTrimStart
+  snapScalarsI[415] = idbTrimEnd
+  snapScalarsI[416] = idbIsWellFormed
+  snapScalarsI[417] = idbToWellFormed
+  snapScalarsI[418] = idbEncodeURI
+  snapScalarsI[419] = idbEncodeURIComponent
+  snapScalarsI[420] = idbDecodeURI
+  snapScalarsI[421] = idbDecodeURIComponent
+  snapScalarsI[422] = idbKeys
+  snapScalarsI[423] = idbValues
+  snapScalarsI[424] = idbEntries
+  snapScalarsI[425] = idbAssign
+  snapScalarsI[426] = idbCreate
+  snapScalarsI[427] = idbFreeze
+  snapScalarsI[428] = idbStringify
+  snapScalarsI[429] = idbParse
+  snapScalarsI[430] = idbParseInt
+  snapScalarsI[431] = idbParseFloat
+  snapScalarsI[432] = idbIsNaN
+  snapScalarsI[433] = idbIsFinite
+  snapScalarsI[434] = idbNumber
+  snapScalarsI[435] = idbString
+  snapScalarsI[436] = idbBoolean
+  snapScalarsI[437] = idbArray
+  snapScalarsI[438] = idbObject
+  snapScalarsI[439] = idbBigInt
+  snapScalarsI[440] = idbBigToString
+  snapScalarsI[441] = idbBigValueOf
+  snapScalarsI[442] = idbAsIntN
+  snapScalarsI[443] = idbAsUintN
+  snapScalarsI[444] = idbIsArray
+  snapScalarsI[445] = idbFrom
+  snapScalarsI[446] = idbError
+  snapScalarsI[447] = idbTypeError
+  snapScalarsI[448] = idbRangeError
+  snapScalarsI[449] = idbReferenceError
+  snapScalarsI[450] = idbSyntaxError
+  snapScalarsI[451] = idbEvalError
+  snapScalarsI[452] = idbURIError
+  snapScalarsI[453] = idbToString
+  snapScalarsI[454] = idbValueOf
+  snapScalarsI[455] = idbHasOwn
+  snapScalarsI[456] = idbCall
+  snapScalarsI[457] = idbApply
+  snapScalarsI[458] = idbBind
+  snapScalarsI[459] = idbTokKeys
+  snapScalarsI[460] = idbTokRest
+  snapScalarsI[461] = idbSetProto
+  snapScalarsI[462] = idbClassExtends
+  snapScalarsI[463] = idbGetProto
+  snapScalarsI[464] = idbPrint
+  snapScalarsI[465] = idbPromise
+  snapScalarsI[466] = idbPromiseThen
+  snapScalarsI[467] = idbPromiseCatch
+  snapScalarsI[468] = idbPromiseFinally
+  snapScalarsI[469] = idbPromiseResolve
+  snapScalarsI[470] = idbPromiseReject
+  snapScalarsI[471] = idbPromiseAll
+  snapScalarsI[472] = idbPromiseRace
+  snapScalarsI[473] = idbPromiseAllSettled
+  snapScalarsI[474] = idbPromiseAny
+  snapScalarsI[475] = idbPResolveFn
+  snapScalarsI[476] = idbPRejectFn
+  snapScalarsI[477] = idbFinallyFulfilled
+  snapScalarsI[478] = idbFinallyRejected
+  snapScalarsI[479] = idbFinallyPass
+  snapScalarsI[480] = idbFinallyThrow
+  snapScalarsI[481] = idbCombFulfilled
+  snapScalarsI[482] = idbCombRejected
+  snapScalarsI[483] = idbAggregateError
+  snapScalarsI[484] = idbMapCtor
+  snapScalarsI[485] = idbSetCtor
+  snapScalarsI[486] = idbMapGet
+  snapScalarsI[487] = idbMapSet
+  snapScalarsI[488] = idbMapHas
+  snapScalarsI[489] = idbMapDelete
+  snapScalarsI[490] = idbMapClear
+  snapScalarsI[491] = idbSetAdd
+  snapScalarsI[492] = idbIterNext
+  snapScalarsI[493] = idbDate
+  snapScalarsI[494] = idbDateNow
+  snapScalarsI[495] = idbDateUTC
+  snapScalarsI[496] = idbDateParse
+  snapScalarsI[497] = idbDateGetTime
+  snapScalarsI[498] = idbDateGetFullYear
+  snapScalarsI[499] = idbDateGetYear
+  snapScalarsI[500] = idbDateGetMonth
+  snapScalarsI[501] = idbDateGetDate
+  snapScalarsI[502] = idbDateGetDay
+  snapScalarsI[503] = idbDateGetHours
+  snapScalarsI[504] = idbDateGetMinutes
+  snapScalarsI[505] = idbDateGetSeconds
+  snapScalarsI[506] = idbDateGetMs
+  snapScalarsI[507] = idbDateGetUTCFullYear
+  snapScalarsI[508] = idbDateGetUTCMonth
+  snapScalarsI[509] = idbDateGetUTCDate
 }
 fn jsSnapScalarsI3Restore() {
-  idbTrunc = snapScalarsI[340]
-  idbSign = snapScalarsI[341]
-  idbLogFn = snapScalarsI[342]
-  idbExp = snapScalarsI[343]
-  idbSin = snapScalarsI[344]
-  idbCos = snapScalarsI[345]
-  idbTan = snapScalarsI[346]
-  idbAsin = snapScalarsI[347]
-  idbAcos = snapScalarsI[348]
-  idbAtan = snapScalarsI[349]
-  idbAtan2 = snapScalarsI[350]
-  idbImul = snapScalarsI[351]
-  idbClz32 = snapScalarsI[352]
-  idbPush = snapScalarsI[353]
-  idbPop = snapScalarsI[354]
-  idbShift = snapScalarsI[355]
-  idbUnshift = snapScalarsI[356]
-  idbSlice = snapScalarsI[357]
-  idbSplice = snapScalarsI[358]
-  idbJoin = snapScalarsI[359]
-  idbIndexOf = snapScalarsI[360]
-  idbIncludes = snapScalarsI[361]
-  idbMap = snapScalarsI[362]
-  idbFilter = snapScalarsI[363]
-  idbReduce = snapScalarsI[364]
-  idbForEach = snapScalarsI[365]
-  idbFind = snapScalarsI[366]
-  idbFindIndex = snapScalarsI[367]
-  idbSome = snapScalarsI[368]
-  idbEvery = snapScalarsI[369]
-  idbSort = snapScalarsI[370]
-  idbReverse = snapScalarsI[371]
-  idbConcat = snapScalarsI[372]
-  idbFill = snapScalarsI[373]
-  idbFlat = snapScalarsI[374]
-  idbFlatMap = snapScalarsI[375]
-  idbFindLast = snapScalarsI[376]
-  idbFindLastIndex = snapScalarsI[377]
-  idbToSorted = snapScalarsI[378]
-  idbToReversed = snapScalarsI[379]
-  idbFromEntries = snapScalarsI[380]
-  idbIsSafeInteger = snapScalarsI[381]
-  idbIsInteger = snapScalarsI[382]
-  idbQueueMicrotask = snapScalarsI[383]
-  idbAt = snapScalarsI[384]
-  idbReduceRight = snapScalarsI[385]
-  idbCharAt = snapScalarsI[386]
-  idbCharCodeAt = snapScalarsI[387]
-  idbSubstring = snapScalarsI[388]
-  idbSplit = snapScalarsI[389]
-  idbToUpper = snapScalarsI[390]
-  idbToLower = snapScalarsI[391]
-  idbTrim = snapScalarsI[392]
-  idbRepeat = snapScalarsI[393]
-  idbStartsWith = snapScalarsI[394]
-  idbEndsWith = snapScalarsI[395]
-  idbReplace = snapScalarsI[396]
-  idbPadStart = snapScalarsI[397]
-  idbPadEnd = snapScalarsI[398]
-  idbCodePointAt = snapScalarsI[399]
-  idbFromCharCode = snapScalarsI[400]
-  idbFromCodePoint = snapScalarsI[401]
-  idbStringRaw = snapScalarsI[402]
-  idbLastIndexOf = snapScalarsI[403]
-  idbTrimStart = snapScalarsI[404]
-  idbTrimEnd = snapScalarsI[405]
-  idbIsWellFormed = snapScalarsI[406]
-  idbToWellFormed = snapScalarsI[407]
-  idbEncodeURI = snapScalarsI[408]
-  idbEncodeURIComponent = snapScalarsI[409]
-  idbDecodeURI = snapScalarsI[410]
-  idbDecodeURIComponent = snapScalarsI[411]
-  idbKeys = snapScalarsI[412]
-  idbValues = snapScalarsI[413]
-  idbEntries = snapScalarsI[414]
-  idbAssign = snapScalarsI[415]
-  idbCreate = snapScalarsI[416]
-  idbFreeze = snapScalarsI[417]
-  idbStringify = snapScalarsI[418]
-  idbParse = snapScalarsI[419]
-  idbParseInt = snapScalarsI[420]
-  idbParseFloat = snapScalarsI[421]
-  idbIsNaN = snapScalarsI[422]
-  idbIsFinite = snapScalarsI[423]
-  idbNumber = snapScalarsI[424]
-  idbString = snapScalarsI[425]
-  idbBoolean = snapScalarsI[426]
-  idbArray = snapScalarsI[427]
-  idbObject = snapScalarsI[428]
-  idbBigInt = snapScalarsI[429]
-  idbBigToString = snapScalarsI[430]
-  idbBigValueOf = snapScalarsI[431]
-  idbAsIntN = snapScalarsI[432]
-  idbAsUintN = snapScalarsI[433]
-  idbIsArray = snapScalarsI[434]
-  idbFrom = snapScalarsI[435]
-  idbError = snapScalarsI[436]
-  idbTypeError = snapScalarsI[437]
-  idbRangeError = snapScalarsI[438]
-  idbReferenceError = snapScalarsI[439]
-  idbSyntaxError = snapScalarsI[440]
-  idbEvalError = snapScalarsI[441]
-  idbURIError = snapScalarsI[442]
-  idbToString = snapScalarsI[443]
-  idbValueOf = snapScalarsI[444]
-  idbHasOwn = snapScalarsI[445]
-  idbCall = snapScalarsI[446]
-  idbApply = snapScalarsI[447]
-  idbBind = snapScalarsI[448]
-  idbTokKeys = snapScalarsI[449]
-  idbTokRest = snapScalarsI[450]
-  idbSetProto = snapScalarsI[451]
-  idbClassExtends = snapScalarsI[452]
-  idbGetProto = snapScalarsI[453]
-  idbPrint = snapScalarsI[454]
-  idbPromise = snapScalarsI[455]
-  idbPromiseThen = snapScalarsI[456]
-  idbPromiseCatch = snapScalarsI[457]
-  idbPromiseFinally = snapScalarsI[458]
-  idbPromiseResolve = snapScalarsI[459]
-  idbPromiseReject = snapScalarsI[460]
-  idbPromiseAll = snapScalarsI[461]
-  idbPromiseRace = snapScalarsI[462]
-  idbPromiseAllSettled = snapScalarsI[463]
-  idbPromiseAny = snapScalarsI[464]
-  idbPResolveFn = snapScalarsI[465]
-  idbPRejectFn = snapScalarsI[466]
-  idbFinallyFulfilled = snapScalarsI[467]
-  idbFinallyRejected = snapScalarsI[468]
-  idbFinallyPass = snapScalarsI[469]
-  idbFinallyThrow = snapScalarsI[470]
-  idbCombFulfilled = snapScalarsI[471]
-  idbCombRejected = snapScalarsI[472]
-  idbAggregateError = snapScalarsI[473]
-  idbMapCtor = snapScalarsI[474]
-  idbSetCtor = snapScalarsI[475]
-  idbMapGet = snapScalarsI[476]
-  idbMapSet = snapScalarsI[477]
-  idbMapHas = snapScalarsI[478]
-  idbMapDelete = snapScalarsI[479]
-  idbMapClear = snapScalarsI[480]
-  idbSetAdd = snapScalarsI[481]
-  idbIterNext = snapScalarsI[482]
-  idbDate = snapScalarsI[483]
-  idbDateNow = snapScalarsI[484]
-  idbDateUTC = snapScalarsI[485]
-  idbDateParse = snapScalarsI[486]
-  idbDateGetTime = snapScalarsI[487]
-  idbDateGetFullYear = snapScalarsI[488]
-  idbDateGetYear = snapScalarsI[489]
-  idbDateGetMonth = snapScalarsI[490]
-  idbDateGetDate = snapScalarsI[491]
-  idbDateGetDay = snapScalarsI[492]
-  idbDateGetHours = snapScalarsI[493]
-  idbDateGetMinutes = snapScalarsI[494]
-  idbDateGetSeconds = snapScalarsI[495]
-  idbDateGetMs = snapScalarsI[496]
-  idbDateGetUTCFullYear = snapScalarsI[497]
-  idbDateGetUTCMonth = snapScalarsI[498]
-  idbDateGetUTCDate = snapScalarsI[499]
-  idbDateGetUTCDay = snapScalarsI[500]
-  idbDateGetUTCHours = snapScalarsI[501]
-  idbDateGetUTCMinutes = snapScalarsI[502]
-  idbDateGetUTCSeconds = snapScalarsI[503]
-  idbDateGetUTCMs = snapScalarsI[504]
-  idbDateGetTzOffset = snapScalarsI[505]
-  idbDateToISOString = snapScalarsI[506]
-  idbDateToDateString = snapScalarsI[507]
-  idbDateToTimeString = snapScalarsI[508]
-  idbDateToJSON = snapScalarsI[509]
+  idbConsoleError = snapScalarsI[340]
+  idbFloor = snapScalarsI[341]
+  idbCeil = snapScalarsI[342]
+  idbAbs = snapScalarsI[343]
+  idbSqrt = snapScalarsI[344]
+  idbPow = snapScalarsI[345]
+  idbMax = snapScalarsI[346]
+  idbMin = snapScalarsI[347]
+  idbRandom = snapScalarsI[348]
+  idbRound = snapScalarsI[349]
+  idbTrunc = snapScalarsI[350]
+  idbSign = snapScalarsI[351]
+  idbLogFn = snapScalarsI[352]
+  idbExp = snapScalarsI[353]
+  idbSin = snapScalarsI[354]
+  idbCos = snapScalarsI[355]
+  idbTan = snapScalarsI[356]
+  idbAsin = snapScalarsI[357]
+  idbAcos = snapScalarsI[358]
+  idbAtan = snapScalarsI[359]
+  idbAtan2 = snapScalarsI[360]
+  idbImul = snapScalarsI[361]
+  idbClz32 = snapScalarsI[362]
+  idbPush = snapScalarsI[363]
+  idbPop = snapScalarsI[364]
+  idbShift = snapScalarsI[365]
+  idbUnshift = snapScalarsI[366]
+  idbSlice = snapScalarsI[367]
+  idbSplice = snapScalarsI[368]
+  idbJoin = snapScalarsI[369]
+  idbIndexOf = snapScalarsI[370]
+  idbIncludes = snapScalarsI[371]
+  idbMap = snapScalarsI[372]
+  idbFilter = snapScalarsI[373]
+  idbReduce = snapScalarsI[374]
+  idbForEach = snapScalarsI[375]
+  idbFind = snapScalarsI[376]
+  idbFindIndex = snapScalarsI[377]
+  idbSome = snapScalarsI[378]
+  idbEvery = snapScalarsI[379]
+  idbSort = snapScalarsI[380]
+  idbReverse = snapScalarsI[381]
+  idbConcat = snapScalarsI[382]
+  idbFill = snapScalarsI[383]
+  idbFlat = snapScalarsI[384]
+  idbFlatMap = snapScalarsI[385]
+  idbFindLast = snapScalarsI[386]
+  idbFindLastIndex = snapScalarsI[387]
+  idbToSorted = snapScalarsI[388]
+  idbToReversed = snapScalarsI[389]
+  idbFromEntries = snapScalarsI[390]
+  idbIsSafeInteger = snapScalarsI[391]
+  idbIsInteger = snapScalarsI[392]
+  idbQueueMicrotask = snapScalarsI[393]
+  idbAt = snapScalarsI[394]
+  idbReduceRight = snapScalarsI[395]
+  idbCharAt = snapScalarsI[396]
+  idbCharCodeAt = snapScalarsI[397]
+  idbSubstring = snapScalarsI[398]
+  idbSplit = snapScalarsI[399]
+  idbToUpper = snapScalarsI[400]
+  idbToLower = snapScalarsI[401]
+  idbTrim = snapScalarsI[402]
+  idbRepeat = snapScalarsI[403]
+  idbStartsWith = snapScalarsI[404]
+  idbEndsWith = snapScalarsI[405]
+  idbReplace = snapScalarsI[406]
+  idbPadStart = snapScalarsI[407]
+  idbPadEnd = snapScalarsI[408]
+  idbCodePointAt = snapScalarsI[409]
+  idbFromCharCode = snapScalarsI[410]
+  idbFromCodePoint = snapScalarsI[411]
+  idbStringRaw = snapScalarsI[412]
+  idbLastIndexOf = snapScalarsI[413]
+  idbTrimStart = snapScalarsI[414]
+  idbTrimEnd = snapScalarsI[415]
+  idbIsWellFormed = snapScalarsI[416]
+  idbToWellFormed = snapScalarsI[417]
+  idbEncodeURI = snapScalarsI[418]
+  idbEncodeURIComponent = snapScalarsI[419]
+  idbDecodeURI = snapScalarsI[420]
+  idbDecodeURIComponent = snapScalarsI[421]
+  idbKeys = snapScalarsI[422]
+  idbValues = snapScalarsI[423]
+  idbEntries = snapScalarsI[424]
+  idbAssign = snapScalarsI[425]
+  idbCreate = snapScalarsI[426]
+  idbFreeze = snapScalarsI[427]
+  idbStringify = snapScalarsI[428]
+  idbParse = snapScalarsI[429]
+  idbParseInt = snapScalarsI[430]
+  idbParseFloat = snapScalarsI[431]
+  idbIsNaN = snapScalarsI[432]
+  idbIsFinite = snapScalarsI[433]
+  idbNumber = snapScalarsI[434]
+  idbString = snapScalarsI[435]
+  idbBoolean = snapScalarsI[436]
+  idbArray = snapScalarsI[437]
+  idbObject = snapScalarsI[438]
+  idbBigInt = snapScalarsI[439]
+  idbBigToString = snapScalarsI[440]
+  idbBigValueOf = snapScalarsI[441]
+  idbAsIntN = snapScalarsI[442]
+  idbAsUintN = snapScalarsI[443]
+  idbIsArray = snapScalarsI[444]
+  idbFrom = snapScalarsI[445]
+  idbError = snapScalarsI[446]
+  idbTypeError = snapScalarsI[447]
+  idbRangeError = snapScalarsI[448]
+  idbReferenceError = snapScalarsI[449]
+  idbSyntaxError = snapScalarsI[450]
+  idbEvalError = snapScalarsI[451]
+  idbURIError = snapScalarsI[452]
+  idbToString = snapScalarsI[453]
+  idbValueOf = snapScalarsI[454]
+  idbHasOwn = snapScalarsI[455]
+  idbCall = snapScalarsI[456]
+  idbApply = snapScalarsI[457]
+  idbBind = snapScalarsI[458]
+  idbTokKeys = snapScalarsI[459]
+  idbTokRest = snapScalarsI[460]
+  idbSetProto = snapScalarsI[461]
+  idbClassExtends = snapScalarsI[462]
+  idbGetProto = snapScalarsI[463]
+  idbPrint = snapScalarsI[464]
+  idbPromise = snapScalarsI[465]
+  idbPromiseThen = snapScalarsI[466]
+  idbPromiseCatch = snapScalarsI[467]
+  idbPromiseFinally = snapScalarsI[468]
+  idbPromiseResolve = snapScalarsI[469]
+  idbPromiseReject = snapScalarsI[470]
+  idbPromiseAll = snapScalarsI[471]
+  idbPromiseRace = snapScalarsI[472]
+  idbPromiseAllSettled = snapScalarsI[473]
+  idbPromiseAny = snapScalarsI[474]
+  idbPResolveFn = snapScalarsI[475]
+  idbPRejectFn = snapScalarsI[476]
+  idbFinallyFulfilled = snapScalarsI[477]
+  idbFinallyRejected = snapScalarsI[478]
+  idbFinallyPass = snapScalarsI[479]
+  idbFinallyThrow = snapScalarsI[480]
+  idbCombFulfilled = snapScalarsI[481]
+  idbCombRejected = snapScalarsI[482]
+  idbAggregateError = snapScalarsI[483]
+  idbMapCtor = snapScalarsI[484]
+  idbSetCtor = snapScalarsI[485]
+  idbMapGet = snapScalarsI[486]
+  idbMapSet = snapScalarsI[487]
+  idbMapHas = snapScalarsI[488]
+  idbMapDelete = snapScalarsI[489]
+  idbMapClear = snapScalarsI[490]
+  idbSetAdd = snapScalarsI[491]
+  idbIterNext = snapScalarsI[492]
+  idbDate = snapScalarsI[493]
+  idbDateNow = snapScalarsI[494]
+  idbDateUTC = snapScalarsI[495]
+  idbDateParse = snapScalarsI[496]
+  idbDateGetTime = snapScalarsI[497]
+  idbDateGetFullYear = snapScalarsI[498]
+  idbDateGetYear = snapScalarsI[499]
+  idbDateGetMonth = snapScalarsI[500]
+  idbDateGetDate = snapScalarsI[501]
+  idbDateGetDay = snapScalarsI[502]
+  idbDateGetHours = snapScalarsI[503]
+  idbDateGetMinutes = snapScalarsI[504]
+  idbDateGetSeconds = snapScalarsI[505]
+  idbDateGetMs = snapScalarsI[506]
+  idbDateGetUTCFullYear = snapScalarsI[507]
+  idbDateGetUTCMonth = snapScalarsI[508]
+  idbDateGetUTCDate = snapScalarsI[509]
 }
 fn jsSnapScalarsI4Save() {
-  snapScalarsI[510] = idbDateSetTime
-  snapScalarsI[511] = idbDateToString
-  snapScalarsI[512] = idbDateValueOf
-  snapScalarsI[513] = idbWeakMapCtor
-  snapScalarsI[514] = idbWeakSetCtor
-  snapScalarsI[515] = idbWeakRefCtor
-  snapScalarsI[516] = idbWeakRefDeref
-  snapScalarsI[517] = idbFinalizationRegistryCtor
-  snapScalarsI[518] = idbFRRegister
-  snapScalarsI[519] = idbFRUnregister
-  snapScalarsI[520] = idbEval
-  snapScalarsI[521] = idbFunction
-  snapScalarsI[522] = idbNormalize
-  snapScalarsI[523] = idbFromAsync
-  snapScalarsI[524] = fromAsyncFnVal
-  snapScalarsI[525] = evalCompDepth
-  snapScalarsI[526] = evalForceStrict
-  snapScalarsI[527] = evalNoVarHoist
-  snapScalarsI[528] = evalNoArguments
-  snapScalarsI[529] = evalVarGlobalDepth
-  snapScalarsI[530] = idbTokEvalVar
-  snapScalarsI[531] = evDescPc
-  snapScalarsI[532] = evCallerBase
-  snapScalarsI[533] = evCallerEnv
-  snapScalarsI[534] = evThisT
-  snapScalarsI[535] = evThisO
-  snapScalarsI[536] = idbDateSetFullYear
-  snapScalarsI[537] = idbDateSetYear
-  snapScalarsI[538] = idbDateSetMonth
-  snapScalarsI[539] = idbDateSetDate
-  snapScalarsI[540] = idbDateSetHours
-  snapScalarsI[541] = idbDateSetMinutes
-  snapScalarsI[542] = idbDateSetSeconds
-  snapScalarsI[543] = idbDateSetMs
-  snapScalarsI[544] = idbDateSetUTCFullYear
-  snapScalarsI[545] = idbDateSetUTCMonth
-  snapScalarsI[546] = idbDateSetUTCDate
-  snapScalarsI[547] = idbDateSetUTCHours
-  snapScalarsI[548] = idbDateSetUTCMinutes
-  snapScalarsI[549] = idbDateSetUTCSeconds
-  snapScalarsI[550] = idbDateSetUTCMs
-  snapScalarsI[551] = idbGenNext
-  snapScalarsI[552] = idbGenReturn
-  snapScalarsI[553] = idbGenThrow
-  snapScalarsI[554] = idbAsyncResumeF
-  snapScalarsI[555] = idbAsyncResumeR
-  snapScalarsI[556] = idbTokAsyncIterInit
-  snapScalarsI[557] = idbTokAsyncIterClose
-  snapScalarsI[558] = idbTokCheckIterResult
-  snapScalarsI[559] = idbAsyncIterNext
-  snapScalarsI[560] = idbAsyncIterReturn
-  snapScalarsI[561] = idbAsyncIterThrow
-  snapScalarsI[562] = idbAsyncFromSyncNext
-  snapScalarsI[563] = idbAsyncFromSyncReturn
-  snapScalarsI[564] = idbAsyncFromSyncThrow
-  snapScalarsI[565] = idbAsyncIterReturnThis
-  snapScalarsI[566] = idbIterResultF
-  snapScalarsI[567] = idbIterResultR
-  snapScalarsI[568] = protoAsyncIter
-  snapScalarsI[569] = callThrew
-  snapScalarsI[570] = curReaction
-  snapScalarsI[571] = coroResVal
-  snapScalarsI[572] = delegateMode
-  snapScalarsI[573] = delegateVal
-  snapScalarsI[574] = iterMsgCannotRead
-  snapScalarsI[575] = cy
-  snapScalarsI[576] = cm
-  snapScalarsI[577] = cd
-  snapScalarsI[578] = fYear
-  snapScalarsI[579] = fMonth
-  snapScalarsI[580] = fDay
-  snapScalarsI[581] = fHour
-  snapScalarsI[582] = fMin
-  snapScalarsI[583] = fSec
-  snapScalarsI[584] = fMs
-  snapScalarsI[585] = fWday
-  snapScalarsI[586] = pOff
-  snapScalarsI[587] = pLen
-  snapScalarsI[588] = pPos
-  snapScalarsI[589] = fieldBad
-  snapScalarsI[590] = exclN
-  snapScalarsI[591] = idbProxy
-  snapScalarsI[592] = idbProxyRevocable
-  snapScalarsI[593] = idbProxyRevoke
-  snapScalarsI[594] = idbReflectGet
-  snapScalarsI[595] = idbReflectSet
-  snapScalarsI[596] = idbReflectHas
-  snapScalarsI[597] = idbReflectDelete
-  snapScalarsI[598] = idbReflectOwnKeys
-  snapScalarsI[599] = idbReflectApply
-  snapScalarsI[600] = idbReflectConstruct
-  snapScalarsI[601] = idbReflectGetDesc
-  snapScalarsI[602] = idbReflectDefine
-  snapScalarsI[603] = idbReflectGetProto
-  snapScalarsI[604] = idbReflectSetProto
-  snapScalarsI[605] = idbReflectIsExt
-  snapScalarsI[606] = idbReflectPreventExt
-  snapScalarsI[607] = idbTokHost
-  snapScalarsI[608] = idbSuperGet
-  snapScalarsI[609] = idbSuperCall
-  snapScalarsI[610] = idbSuperSet
-  snapScalarsI[611] = cbThisT
-  snapScalarsI[612] = cbThisO
-  snapScalarsI[613] = scAT
-  snapScalarsI[614] = scAO
-  snapScalarsI[615] = scBT
-  snapScalarsI[616] = scBO
-  snapScalarsI[617] = normTmpN
-  snapScalarsI[618] = normForm
-  snapScalarsI[619] = normOutN
-  snapScalarsI[620] = normCompat
-  snapScalarsI[621] = jpLen
-  snapScalarsI[622] = jpPos
-  snapScalarsI[623] = RX_STEP_LIMIT
-  snapScalarsI[624] = rxCacheLen
-  snapScalarsI[625] = rxCacheMask
-  snapScalarsI[626] = rxPOff
-  snapScalarsI[627] = rxPLen
-  snapScalarsI[628] = rxPPos
-  snapScalarsI[629] = rxMask
-  snapScalarsI[630] = rxErrReason
-  snapScalarsI[631] = rxAstN
-  snapScalarsI[632] = rxGroupTotal
-  snapScalarsI[633] = rxGroupN
-  snapScalarsI[634] = rxHasNamed
-  snapScalarsI[635] = rxDepth
-  snapScalarsI[636] = rxClsN
-  snapScalarsI[637] = rxClsRangeN
-  snapScalarsI[638] = rxProgN
-  snapScalarsI[639] = rxProgressN
-  snapScalarsI[640] = rxSlotN
-  snapScalarsI[641] = rxFirstKind
-  snapScalarsI[642] = rxFirstData
-  snapScalarsI[643] = rxAnchorBol
-  snapScalarsI[644] = rxRequiredChar
-  snapScalarsI[645] = rxStrOff
-  snapScalarsI[646] = rxStrLen
-  snapScalarsI[647] = rxStrId
-  snapScalarsI[648] = rxSteps
-  snapScalarsI[649] = rxStepErr
-  snapScalarsI[650] = rxStN
-  snapScalarsI[651] = rxCapTop
-  snapScalarsI[652] = rxResStart
-  snapScalarsI[653] = rxResEnd
-  snapScalarsI[654] = rxRunEnd
-  snapScalarsI[655] = rxGRMin
-  snapScalarsI[656] = rxGRMax
-  snapScalarsI[657] = rxInitThis
-  snapScalarsI[658] = idbRegExp
-  snapScalarsI[659] = idbRegExpExec
-  snapScalarsI[660] = idbRegExpTest
-  snapScalarsI[661] = idbRegExpToString
-  snapScalarsI[662] = idbMatch
-  snapScalarsI[663] = idbMatchAll
-  snapScalarsI[664] = idbSearch
-  snapScalarsI[665] = idbReplaceAll
-  snapScalarsI[666] = idbSymbol
-  snapScalarsI[667] = idbSymbolFor
-  snapScalarsI[668] = idbSymbolKeyFor
-  snapScalarsI[669] = idbSymToString
-  snapScalarsI[670] = idbSymValueOf
-  snapScalarsI[671] = idbSymDescGet
-  snapScalarsI[672] = idbSymToPrim
-  snapScalarsI[673] = idbObjToString
-  snapScalarsI[674] = idbDefineProperty
-  snapScalarsI[675] = idbDefineProperties
-  snapScalarsI[676] = idbGetOwnDesc
-  snapScalarsI[677] = idbGetOwnDescs
-  snapScalarsI[678] = idbGetOwnNames
-  snapScalarsI[679] = idbGetOwnSymbols
+  snapScalarsI[510] = idbDateGetUTCDay
+  snapScalarsI[511] = idbDateGetUTCHours
+  snapScalarsI[512] = idbDateGetUTCMinutes
+  snapScalarsI[513] = idbDateGetUTCSeconds
+  snapScalarsI[514] = idbDateGetUTCMs
+  snapScalarsI[515] = idbDateGetTzOffset
+  snapScalarsI[516] = idbDateToISOString
+  snapScalarsI[517] = idbDateToDateString
+  snapScalarsI[518] = idbDateToTimeString
+  snapScalarsI[519] = idbDateToJSON
+  snapScalarsI[520] = idbDateSetTime
+  snapScalarsI[521] = idbDateToString
+  snapScalarsI[522] = idbDateValueOf
+  snapScalarsI[523] = idbWeakMapCtor
+  snapScalarsI[524] = idbWeakSetCtor
+  snapScalarsI[525] = idbWeakRefCtor
+  snapScalarsI[526] = idbWeakRefDeref
+  snapScalarsI[527] = idbFinalizationRegistryCtor
+  snapScalarsI[528] = idbFRRegister
+  snapScalarsI[529] = idbFRUnregister
+  snapScalarsI[530] = idbEval
+  snapScalarsI[531] = idbFunction
+  snapScalarsI[532] = idbNormalize
+  snapScalarsI[533] = idbFromAsync
+  snapScalarsI[534] = fromAsyncFnVal
+  snapScalarsI[535] = evalCompDepth
+  snapScalarsI[536] = evalForceStrict
+  snapScalarsI[537] = evalNoVarHoist
+  snapScalarsI[538] = evalNoArguments
+  snapScalarsI[539] = evalVarGlobalDepth
+  snapScalarsI[540] = idbTokEvalVar
+  snapScalarsI[541] = evDescPc
+  snapScalarsI[542] = evCallerBase
+  snapScalarsI[543] = evCallerEnv
+  snapScalarsI[544] = evThisT
+  snapScalarsI[545] = evThisO
+  snapScalarsI[546] = idbDateSetFullYear
+  snapScalarsI[547] = idbDateSetYear
+  snapScalarsI[548] = idbDateSetMonth
+  snapScalarsI[549] = idbDateSetDate
+  snapScalarsI[550] = idbDateSetHours
+  snapScalarsI[551] = idbDateSetMinutes
+  snapScalarsI[552] = idbDateSetSeconds
+  snapScalarsI[553] = idbDateSetMs
+  snapScalarsI[554] = idbDateSetUTCFullYear
+  snapScalarsI[555] = idbDateSetUTCMonth
+  snapScalarsI[556] = idbDateSetUTCDate
+  snapScalarsI[557] = idbDateSetUTCHours
+  snapScalarsI[558] = idbDateSetUTCMinutes
+  snapScalarsI[559] = idbDateSetUTCSeconds
+  snapScalarsI[560] = idbDateSetUTCMs
+  snapScalarsI[561] = idbGenNext
+  snapScalarsI[562] = idbGenReturn
+  snapScalarsI[563] = idbGenThrow
+  snapScalarsI[564] = idbAsyncResumeF
+  snapScalarsI[565] = idbAsyncResumeR
+  snapScalarsI[566] = idbTokAsyncIterInit
+  snapScalarsI[567] = idbTokAsyncIterClose
+  snapScalarsI[568] = idbTokCheckIterResult
+  snapScalarsI[569] = idbAsyncIterNext
+  snapScalarsI[570] = idbAsyncIterReturn
+  snapScalarsI[571] = idbAsyncIterThrow
+  snapScalarsI[572] = idbAsyncFromSyncNext
+  snapScalarsI[573] = idbAsyncFromSyncReturn
+  snapScalarsI[574] = idbAsyncFromSyncThrow
+  snapScalarsI[575] = idbAsyncIterReturnThis
+  snapScalarsI[576] = idbIterResultF
+  snapScalarsI[577] = idbIterResultR
+  snapScalarsI[578] = protoAsyncIter
+  snapScalarsI[579] = callThrew
+  snapScalarsI[580] = curReaction
+  snapScalarsI[581] = coroResVal
+  snapScalarsI[582] = delegateMode
+  snapScalarsI[583] = delegateVal
+  snapScalarsI[584] = mcUsed
+  snapScalarsI[585] = mcEpoch
+  snapScalarsI[586] = mcRebuilding
+  snapScalarsI[587] = iterMsgCannotRead
+  snapScalarsI[588] = cy
+  snapScalarsI[589] = cm
+  snapScalarsI[590] = cd
+  snapScalarsI[591] = fYear
+  snapScalarsI[592] = fMonth
+  snapScalarsI[593] = fDay
+  snapScalarsI[594] = fHour
+  snapScalarsI[595] = fMin
+  snapScalarsI[596] = fSec
+  snapScalarsI[597] = fMs
+  snapScalarsI[598] = fWday
+  snapScalarsI[599] = pOff
+  snapScalarsI[600] = pLen
+  snapScalarsI[601] = pPos
+  snapScalarsI[602] = fieldBad
+  snapScalarsI[603] = exclN
+  snapScalarsI[604] = idbProxy
+  snapScalarsI[605] = idbProxyRevocable
+  snapScalarsI[606] = idbProxyRevoke
+  snapScalarsI[607] = idbReflectGet
+  snapScalarsI[608] = idbReflectSet
+  snapScalarsI[609] = idbReflectHas
+  snapScalarsI[610] = idbReflectDelete
+  snapScalarsI[611] = idbReflectOwnKeys
+  snapScalarsI[612] = idbReflectApply
+  snapScalarsI[613] = idbReflectConstruct
+  snapScalarsI[614] = idbReflectGetDesc
+  snapScalarsI[615] = idbReflectDefine
+  snapScalarsI[616] = idbReflectGetProto
+  snapScalarsI[617] = idbReflectSetProto
+  snapScalarsI[618] = idbReflectIsExt
+  snapScalarsI[619] = idbReflectPreventExt
+  snapScalarsI[620] = idbTokHost
+  snapScalarsI[621] = idbSuperGet
+  snapScalarsI[622] = idbSuperCall
+  snapScalarsI[623] = idbSuperSet
+  snapScalarsI[624] = cbThisT
+  snapScalarsI[625] = cbThisO
+  snapScalarsI[626] = scAT
+  snapScalarsI[627] = scAO
+  snapScalarsI[628] = scBT
+  snapScalarsI[629] = scBO
+  snapScalarsI[630] = normTmpN
+  snapScalarsI[631] = normForm
+  snapScalarsI[632] = normOutN
+  snapScalarsI[633] = normCompat
+  snapScalarsI[634] = jpLen
+  snapScalarsI[635] = jpPos
+  snapScalarsI[636] = RX_STEP_LIMIT
+  snapScalarsI[637] = rxCacheLen
+  snapScalarsI[638] = rxCacheMask
+  snapScalarsI[639] = rxPOff
+  snapScalarsI[640] = rxPLen
+  snapScalarsI[641] = rxPPos
+  snapScalarsI[642] = rxMask
+  snapScalarsI[643] = rxErrReason
+  snapScalarsI[644] = rxAstN
+  snapScalarsI[645] = rxGroupTotal
+  snapScalarsI[646] = rxGroupN
+  snapScalarsI[647] = rxHasNamed
+  snapScalarsI[648] = rxDepth
+  snapScalarsI[649] = rxClsN
+  snapScalarsI[650] = rxClsRangeN
+  snapScalarsI[651] = rxProgN
+  snapScalarsI[652] = rxProgressN
+  snapScalarsI[653] = rxSlotN
+  snapScalarsI[654] = rxFirstKind
+  snapScalarsI[655] = rxFirstData
+  snapScalarsI[656] = rxAnchorBol
+  snapScalarsI[657] = rxRequiredChar
+  snapScalarsI[658] = rxStrOff
+  snapScalarsI[659] = rxStrLen
+  snapScalarsI[660] = rxStrId
+  snapScalarsI[661] = rxSteps
+  snapScalarsI[662] = rxStepErr
+  snapScalarsI[663] = rxStN
+  snapScalarsI[664] = rxCapTop
+  snapScalarsI[665] = rxResStart
+  snapScalarsI[666] = rxResEnd
+  snapScalarsI[667] = rxRunEnd
+  snapScalarsI[668] = rxGRMin
+  snapScalarsI[669] = rxGRMax
+  snapScalarsI[670] = rxInitThis
+  snapScalarsI[671] = idbRegExp
+  snapScalarsI[672] = idbRegExpExec
+  snapScalarsI[673] = idbRegExpTest
+  snapScalarsI[674] = idbRegExpToString
+  snapScalarsI[675] = idbMatch
+  snapScalarsI[676] = idbMatchAll
+  snapScalarsI[677] = idbSearch
+  snapScalarsI[678] = idbReplaceAll
+  snapScalarsI[679] = idbSymbol
 }
 fn jsSnapScalarsI4Restore() {
-  idbDateSetTime = snapScalarsI[510]
-  idbDateToString = snapScalarsI[511]
-  idbDateValueOf = snapScalarsI[512]
-  idbWeakMapCtor = snapScalarsI[513]
-  idbWeakSetCtor = snapScalarsI[514]
-  idbWeakRefCtor = snapScalarsI[515]
-  idbWeakRefDeref = snapScalarsI[516]
-  idbFinalizationRegistryCtor = snapScalarsI[517]
-  idbFRRegister = snapScalarsI[518]
-  idbFRUnregister = snapScalarsI[519]
-  idbEval = snapScalarsI[520]
-  idbFunction = snapScalarsI[521]
-  idbNormalize = snapScalarsI[522]
-  idbFromAsync = snapScalarsI[523]
-  fromAsyncFnVal = snapScalarsI[524]
-  evalCompDepth = snapScalarsI[525]
-  evalForceStrict = snapScalarsI[526]
-  evalNoVarHoist = snapScalarsI[527]
-  evalNoArguments = snapScalarsI[528]
-  evalVarGlobalDepth = snapScalarsI[529]
-  idbTokEvalVar = snapScalarsI[530]
-  evDescPc = snapScalarsI[531]
-  evCallerBase = snapScalarsI[532]
-  evCallerEnv = snapScalarsI[533]
-  evThisT = snapScalarsI[534]
-  evThisO = snapScalarsI[535]
-  idbDateSetFullYear = snapScalarsI[536]
-  idbDateSetYear = snapScalarsI[537]
-  idbDateSetMonth = snapScalarsI[538]
-  idbDateSetDate = snapScalarsI[539]
-  idbDateSetHours = snapScalarsI[540]
-  idbDateSetMinutes = snapScalarsI[541]
-  idbDateSetSeconds = snapScalarsI[542]
-  idbDateSetMs = snapScalarsI[543]
-  idbDateSetUTCFullYear = snapScalarsI[544]
-  idbDateSetUTCMonth = snapScalarsI[545]
-  idbDateSetUTCDate = snapScalarsI[546]
-  idbDateSetUTCHours = snapScalarsI[547]
-  idbDateSetUTCMinutes = snapScalarsI[548]
-  idbDateSetUTCSeconds = snapScalarsI[549]
-  idbDateSetUTCMs = snapScalarsI[550]
-  idbGenNext = snapScalarsI[551]
-  idbGenReturn = snapScalarsI[552]
-  idbGenThrow = snapScalarsI[553]
-  idbAsyncResumeF = snapScalarsI[554]
-  idbAsyncResumeR = snapScalarsI[555]
-  idbTokAsyncIterInit = snapScalarsI[556]
-  idbTokAsyncIterClose = snapScalarsI[557]
-  idbTokCheckIterResult = snapScalarsI[558]
-  idbAsyncIterNext = snapScalarsI[559]
-  idbAsyncIterReturn = snapScalarsI[560]
-  idbAsyncIterThrow = snapScalarsI[561]
-  idbAsyncFromSyncNext = snapScalarsI[562]
-  idbAsyncFromSyncReturn = snapScalarsI[563]
-  idbAsyncFromSyncThrow = snapScalarsI[564]
-  idbAsyncIterReturnThis = snapScalarsI[565]
-  idbIterResultF = snapScalarsI[566]
-  idbIterResultR = snapScalarsI[567]
-  protoAsyncIter = snapScalarsI[568]
-  callThrew = snapScalarsI[569]
-  curReaction = snapScalarsI[570]
-  coroResVal = snapScalarsI[571]
-  delegateMode = snapScalarsI[572]
-  delegateVal = snapScalarsI[573]
-  iterMsgCannotRead = snapScalarsI[574]
-  cy = snapScalarsI[575]
-  cm = snapScalarsI[576]
-  cd = snapScalarsI[577]
-  fYear = snapScalarsI[578]
-  fMonth = snapScalarsI[579]
-  fDay = snapScalarsI[580]
-  fHour = snapScalarsI[581]
-  fMin = snapScalarsI[582]
-  fSec = snapScalarsI[583]
-  fMs = snapScalarsI[584]
-  fWday = snapScalarsI[585]
-  pOff = snapScalarsI[586]
-  pLen = snapScalarsI[587]
-  pPos = snapScalarsI[588]
-  fieldBad = snapScalarsI[589]
-  exclN = snapScalarsI[590]
-  idbProxy = snapScalarsI[591]
-  idbProxyRevocable = snapScalarsI[592]
-  idbProxyRevoke = snapScalarsI[593]
-  idbReflectGet = snapScalarsI[594]
-  idbReflectSet = snapScalarsI[595]
-  idbReflectHas = snapScalarsI[596]
-  idbReflectDelete = snapScalarsI[597]
-  idbReflectOwnKeys = snapScalarsI[598]
-  idbReflectApply = snapScalarsI[599]
-  idbReflectConstruct = snapScalarsI[600]
-  idbReflectGetDesc = snapScalarsI[601]
-  idbReflectDefine = snapScalarsI[602]
-  idbReflectGetProto = snapScalarsI[603]
-  idbReflectSetProto = snapScalarsI[604]
-  idbReflectIsExt = snapScalarsI[605]
-  idbReflectPreventExt = snapScalarsI[606]
-  idbTokHost = snapScalarsI[607]
-  idbSuperGet = snapScalarsI[608]
-  idbSuperCall = snapScalarsI[609]
-  idbSuperSet = snapScalarsI[610]
-  cbThisT = snapScalarsI[611]
-  cbThisO = snapScalarsI[612]
-  scAT = snapScalarsI[613]
-  scAO = snapScalarsI[614]
-  scBT = snapScalarsI[615]
-  scBO = snapScalarsI[616]
-  normTmpN = snapScalarsI[617]
-  normForm = snapScalarsI[618]
-  normOutN = snapScalarsI[619]
-  normCompat = snapScalarsI[620]
-  jpLen = snapScalarsI[621]
-  jpPos = snapScalarsI[622]
-  RX_STEP_LIMIT = snapScalarsI[623]
-  rxCacheLen = snapScalarsI[624]
-  rxCacheMask = snapScalarsI[625]
-  rxPOff = snapScalarsI[626]
-  rxPLen = snapScalarsI[627]
-  rxPPos = snapScalarsI[628]
-  rxMask = snapScalarsI[629]
-  rxErrReason = snapScalarsI[630]
-  rxAstN = snapScalarsI[631]
-  rxGroupTotal = snapScalarsI[632]
-  rxGroupN = snapScalarsI[633]
-  rxHasNamed = snapScalarsI[634]
-  rxDepth = snapScalarsI[635]
-  rxClsN = snapScalarsI[636]
-  rxClsRangeN = snapScalarsI[637]
-  rxProgN = snapScalarsI[638]
-  rxProgressN = snapScalarsI[639]
-  rxSlotN = snapScalarsI[640]
-  rxFirstKind = snapScalarsI[641]
-  rxFirstData = snapScalarsI[642]
-  rxAnchorBol = snapScalarsI[643]
-  rxRequiredChar = snapScalarsI[644]
-  rxStrOff = snapScalarsI[645]
-  rxStrLen = snapScalarsI[646]
-  rxStrId = snapScalarsI[647]
-  rxSteps = snapScalarsI[648]
-  rxStepErr = snapScalarsI[649]
-  rxStN = snapScalarsI[650]
-  rxCapTop = snapScalarsI[651]
-  rxResStart = snapScalarsI[652]
-  rxResEnd = snapScalarsI[653]
-  rxRunEnd = snapScalarsI[654]
-  rxGRMin = snapScalarsI[655]
-  rxGRMax = snapScalarsI[656]
-  rxInitThis = snapScalarsI[657]
-  idbRegExp = snapScalarsI[658]
-  idbRegExpExec = snapScalarsI[659]
-  idbRegExpTest = snapScalarsI[660]
-  idbRegExpToString = snapScalarsI[661]
-  idbMatch = snapScalarsI[662]
-  idbMatchAll = snapScalarsI[663]
-  idbSearch = snapScalarsI[664]
-  idbReplaceAll = snapScalarsI[665]
-  idbSymbol = snapScalarsI[666]
-  idbSymbolFor = snapScalarsI[667]
-  idbSymbolKeyFor = snapScalarsI[668]
-  idbSymToString = snapScalarsI[669]
-  idbSymValueOf = snapScalarsI[670]
-  idbSymDescGet = snapScalarsI[671]
-  idbSymToPrim = snapScalarsI[672]
-  idbObjToString = snapScalarsI[673]
-  idbDefineProperty = snapScalarsI[674]
-  idbDefineProperties = snapScalarsI[675]
-  idbGetOwnDesc = snapScalarsI[676]
-  idbGetOwnDescs = snapScalarsI[677]
-  idbGetOwnNames = snapScalarsI[678]
-  idbGetOwnSymbols = snapScalarsI[679]
+  idbDateGetUTCDay = snapScalarsI[510]
+  idbDateGetUTCHours = snapScalarsI[511]
+  idbDateGetUTCMinutes = snapScalarsI[512]
+  idbDateGetUTCSeconds = snapScalarsI[513]
+  idbDateGetUTCMs = snapScalarsI[514]
+  idbDateGetTzOffset = snapScalarsI[515]
+  idbDateToISOString = snapScalarsI[516]
+  idbDateToDateString = snapScalarsI[517]
+  idbDateToTimeString = snapScalarsI[518]
+  idbDateToJSON = snapScalarsI[519]
+  idbDateSetTime = snapScalarsI[520]
+  idbDateToString = snapScalarsI[521]
+  idbDateValueOf = snapScalarsI[522]
+  idbWeakMapCtor = snapScalarsI[523]
+  idbWeakSetCtor = snapScalarsI[524]
+  idbWeakRefCtor = snapScalarsI[525]
+  idbWeakRefDeref = snapScalarsI[526]
+  idbFinalizationRegistryCtor = snapScalarsI[527]
+  idbFRRegister = snapScalarsI[528]
+  idbFRUnregister = snapScalarsI[529]
+  idbEval = snapScalarsI[530]
+  idbFunction = snapScalarsI[531]
+  idbNormalize = snapScalarsI[532]
+  idbFromAsync = snapScalarsI[533]
+  fromAsyncFnVal = snapScalarsI[534]
+  evalCompDepth = snapScalarsI[535]
+  evalForceStrict = snapScalarsI[536]
+  evalNoVarHoist = snapScalarsI[537]
+  evalNoArguments = snapScalarsI[538]
+  evalVarGlobalDepth = snapScalarsI[539]
+  idbTokEvalVar = snapScalarsI[540]
+  evDescPc = snapScalarsI[541]
+  evCallerBase = snapScalarsI[542]
+  evCallerEnv = snapScalarsI[543]
+  evThisT = snapScalarsI[544]
+  evThisO = snapScalarsI[545]
+  idbDateSetFullYear = snapScalarsI[546]
+  idbDateSetYear = snapScalarsI[547]
+  idbDateSetMonth = snapScalarsI[548]
+  idbDateSetDate = snapScalarsI[549]
+  idbDateSetHours = snapScalarsI[550]
+  idbDateSetMinutes = snapScalarsI[551]
+  idbDateSetSeconds = snapScalarsI[552]
+  idbDateSetMs = snapScalarsI[553]
+  idbDateSetUTCFullYear = snapScalarsI[554]
+  idbDateSetUTCMonth = snapScalarsI[555]
+  idbDateSetUTCDate = snapScalarsI[556]
+  idbDateSetUTCHours = snapScalarsI[557]
+  idbDateSetUTCMinutes = snapScalarsI[558]
+  idbDateSetUTCSeconds = snapScalarsI[559]
+  idbDateSetUTCMs = snapScalarsI[560]
+  idbGenNext = snapScalarsI[561]
+  idbGenReturn = snapScalarsI[562]
+  idbGenThrow = snapScalarsI[563]
+  idbAsyncResumeF = snapScalarsI[564]
+  idbAsyncResumeR = snapScalarsI[565]
+  idbTokAsyncIterInit = snapScalarsI[566]
+  idbTokAsyncIterClose = snapScalarsI[567]
+  idbTokCheckIterResult = snapScalarsI[568]
+  idbAsyncIterNext = snapScalarsI[569]
+  idbAsyncIterReturn = snapScalarsI[570]
+  idbAsyncIterThrow = snapScalarsI[571]
+  idbAsyncFromSyncNext = snapScalarsI[572]
+  idbAsyncFromSyncReturn = snapScalarsI[573]
+  idbAsyncFromSyncThrow = snapScalarsI[574]
+  idbAsyncIterReturnThis = snapScalarsI[575]
+  idbIterResultF = snapScalarsI[576]
+  idbIterResultR = snapScalarsI[577]
+  protoAsyncIter = snapScalarsI[578]
+  callThrew = snapScalarsI[579]
+  curReaction = snapScalarsI[580]
+  coroResVal = snapScalarsI[581]
+  delegateMode = snapScalarsI[582]
+  delegateVal = snapScalarsI[583]
+  mcUsed = snapScalarsI[584]
+  mcEpoch = snapScalarsI[585]
+  mcRebuilding = snapScalarsI[586]
+  iterMsgCannotRead = snapScalarsI[587]
+  cy = snapScalarsI[588]
+  cm = snapScalarsI[589]
+  cd = snapScalarsI[590]
+  fYear = snapScalarsI[591]
+  fMonth = snapScalarsI[592]
+  fDay = snapScalarsI[593]
+  fHour = snapScalarsI[594]
+  fMin = snapScalarsI[595]
+  fSec = snapScalarsI[596]
+  fMs = snapScalarsI[597]
+  fWday = snapScalarsI[598]
+  pOff = snapScalarsI[599]
+  pLen = snapScalarsI[600]
+  pPos = snapScalarsI[601]
+  fieldBad = snapScalarsI[602]
+  exclN = snapScalarsI[603]
+  idbProxy = snapScalarsI[604]
+  idbProxyRevocable = snapScalarsI[605]
+  idbProxyRevoke = snapScalarsI[606]
+  idbReflectGet = snapScalarsI[607]
+  idbReflectSet = snapScalarsI[608]
+  idbReflectHas = snapScalarsI[609]
+  idbReflectDelete = snapScalarsI[610]
+  idbReflectOwnKeys = snapScalarsI[611]
+  idbReflectApply = snapScalarsI[612]
+  idbReflectConstruct = snapScalarsI[613]
+  idbReflectGetDesc = snapScalarsI[614]
+  idbReflectDefine = snapScalarsI[615]
+  idbReflectGetProto = snapScalarsI[616]
+  idbReflectSetProto = snapScalarsI[617]
+  idbReflectIsExt = snapScalarsI[618]
+  idbReflectPreventExt = snapScalarsI[619]
+  idbTokHost = snapScalarsI[620]
+  idbSuperGet = snapScalarsI[621]
+  idbSuperCall = snapScalarsI[622]
+  idbSuperSet = snapScalarsI[623]
+  cbThisT = snapScalarsI[624]
+  cbThisO = snapScalarsI[625]
+  scAT = snapScalarsI[626]
+  scAO = snapScalarsI[627]
+  scBT = snapScalarsI[628]
+  scBO = snapScalarsI[629]
+  normTmpN = snapScalarsI[630]
+  normForm = snapScalarsI[631]
+  normOutN = snapScalarsI[632]
+  normCompat = snapScalarsI[633]
+  jpLen = snapScalarsI[634]
+  jpPos = snapScalarsI[635]
+  RX_STEP_LIMIT = snapScalarsI[636]
+  rxCacheLen = snapScalarsI[637]
+  rxCacheMask = snapScalarsI[638]
+  rxPOff = snapScalarsI[639]
+  rxPLen = snapScalarsI[640]
+  rxPPos = snapScalarsI[641]
+  rxMask = snapScalarsI[642]
+  rxErrReason = snapScalarsI[643]
+  rxAstN = snapScalarsI[644]
+  rxGroupTotal = snapScalarsI[645]
+  rxGroupN = snapScalarsI[646]
+  rxHasNamed = snapScalarsI[647]
+  rxDepth = snapScalarsI[648]
+  rxClsN = snapScalarsI[649]
+  rxClsRangeN = snapScalarsI[650]
+  rxProgN = snapScalarsI[651]
+  rxProgressN = snapScalarsI[652]
+  rxSlotN = snapScalarsI[653]
+  rxFirstKind = snapScalarsI[654]
+  rxFirstData = snapScalarsI[655]
+  rxAnchorBol = snapScalarsI[656]
+  rxRequiredChar = snapScalarsI[657]
+  rxStrOff = snapScalarsI[658]
+  rxStrLen = snapScalarsI[659]
+  rxStrId = snapScalarsI[660]
+  rxSteps = snapScalarsI[661]
+  rxStepErr = snapScalarsI[662]
+  rxStN = snapScalarsI[663]
+  rxCapTop = snapScalarsI[664]
+  rxResStart = snapScalarsI[665]
+  rxResEnd = snapScalarsI[666]
+  rxRunEnd = snapScalarsI[667]
+  rxGRMin = snapScalarsI[668]
+  rxGRMax = snapScalarsI[669]
+  rxInitThis = snapScalarsI[670]
+  idbRegExp = snapScalarsI[671]
+  idbRegExpExec = snapScalarsI[672]
+  idbRegExpTest = snapScalarsI[673]
+  idbRegExpToString = snapScalarsI[674]
+  idbMatch = snapScalarsI[675]
+  idbMatchAll = snapScalarsI[676]
+  idbSearch = snapScalarsI[677]
+  idbReplaceAll = snapScalarsI[678]
+  idbSymbol = snapScalarsI[679]
 }
 fn jsSnapScalarsI5Save() {
-  snapScalarsI[680] = idbSeal
-  snapScalarsI[681] = idbPreventExt
-  snapScalarsI[682] = idbIsFrozen
-  snapScalarsI[683] = idbIsSealed
-  snapScalarsI[684] = idbIsExtensible
-  snapScalarsI[685] = idbHasOwnStatic
-  snapScalarsI[686] = idbPropIsEnum
-  snapScalarsI[687] = idbTokDefine
-  snapScalarsI[688] = idbTokTemplate
-  snapScalarsI[689] = idbTokPriv
-  snapScalarsI[690] = tplCacheObj
-  snapScalarsI[691] = idbTokIterInit
-  snapScalarsI[692] = idbTokIterStep
-  snapScalarsI[693] = idbTokIterRest
-  snapScalarsI[694] = idbTokIterClose
-  snapScalarsI[695] = idbTokIterGuard
-  snapScalarsI[696] = idbIterReturnThis
-  snapScalarsI[697] = idbStrIter
-  snapScalarsI[698] = idbProtoGet
-  snapScalarsI[699] = idbProtoSet
-  snapScalarsI[700] = idbSetProtoOf
-  snapScalarsI[701] = jsInited
-  snapScalarsI[702] = modResVisitN
-  snapScalarsI[703] = idbModDynF
-  snapScalarsI[704] = idbModDynR
+  snapScalarsI[680] = idbSymbolFor
+  snapScalarsI[681] = idbSymbolKeyFor
+  snapScalarsI[682] = idbSymToString
+  snapScalarsI[683] = idbSymValueOf
+  snapScalarsI[684] = idbSymDescGet
+  snapScalarsI[685] = idbSymToPrim
+  snapScalarsI[686] = idbObjToString
+  snapScalarsI[687] = idbDefineProperty
+  snapScalarsI[688] = idbDefineProperties
+  snapScalarsI[689] = idbGetOwnDesc
+  snapScalarsI[690] = idbGetOwnDescs
+  snapScalarsI[691] = idbGetOwnNames
+  snapScalarsI[692] = idbGetOwnSymbols
+  snapScalarsI[693] = idbSeal
+  snapScalarsI[694] = idbPreventExt
+  snapScalarsI[695] = idbIsFrozen
+  snapScalarsI[696] = idbIsSealed
+  snapScalarsI[697] = idbIsExtensible
+  snapScalarsI[698] = idbHasOwnStatic
+  snapScalarsI[699] = idbPropIsEnum
+  snapScalarsI[700] = idbTokDefine
+  snapScalarsI[701] = idbTokTemplate
+  snapScalarsI[702] = idbTokPriv
+  snapScalarsI[703] = tplCacheObj
+  snapScalarsI[704] = idbTokIterInit
+  snapScalarsI[705] = idbTokIterStep
+  snapScalarsI[706] = idbTokIterRest
+  snapScalarsI[707] = idbTokIterClose
+  snapScalarsI[708] = idbTokIterGuard
+  snapScalarsI[709] = idbIterReturnThis
+  snapScalarsI[710] = idbStrIter
+  snapScalarsI[711] = idbProtoGet
+  snapScalarsI[712] = idbProtoSet
+  snapScalarsI[713] = idbSetProtoOf
+  snapScalarsI[714] = jsInited
+  snapScalarsI[715] = modResVisitN
+  snapScalarsI[716] = idbModDynF
+  snapScalarsI[717] = idbModDynR
 }
 fn jsSnapScalarsI5Restore() {
-  idbSeal = snapScalarsI[680]
-  idbPreventExt = snapScalarsI[681]
-  idbIsFrozen = snapScalarsI[682]
-  idbIsSealed = snapScalarsI[683]
-  idbIsExtensible = snapScalarsI[684]
-  idbHasOwnStatic = snapScalarsI[685]
-  idbPropIsEnum = snapScalarsI[686]
-  idbTokDefine = snapScalarsI[687]
-  idbTokTemplate = snapScalarsI[688]
-  idbTokPriv = snapScalarsI[689]
-  tplCacheObj = snapScalarsI[690]
-  idbTokIterInit = snapScalarsI[691]
-  idbTokIterStep = snapScalarsI[692]
-  idbTokIterRest = snapScalarsI[693]
-  idbTokIterClose = snapScalarsI[694]
-  idbTokIterGuard = snapScalarsI[695]
-  idbIterReturnThis = snapScalarsI[696]
-  idbStrIter = snapScalarsI[697]
-  idbProtoGet = snapScalarsI[698]
-  idbProtoSet = snapScalarsI[699]
-  idbSetProtoOf = snapScalarsI[700]
-  jsInited = snapScalarsI[701]
-  modResVisitN = snapScalarsI[702]
-  idbModDynF = snapScalarsI[703]
-  idbModDynR = snapScalarsI[704]
+  idbSymbolFor = snapScalarsI[680]
+  idbSymbolKeyFor = snapScalarsI[681]
+  idbSymToString = snapScalarsI[682]
+  idbSymValueOf = snapScalarsI[683]
+  idbSymDescGet = snapScalarsI[684]
+  idbSymToPrim = snapScalarsI[685]
+  idbObjToString = snapScalarsI[686]
+  idbDefineProperty = snapScalarsI[687]
+  idbDefineProperties = snapScalarsI[688]
+  idbGetOwnDesc = snapScalarsI[689]
+  idbGetOwnDescs = snapScalarsI[690]
+  idbGetOwnNames = snapScalarsI[691]
+  idbGetOwnSymbols = snapScalarsI[692]
+  idbSeal = snapScalarsI[693]
+  idbPreventExt = snapScalarsI[694]
+  idbIsFrozen = snapScalarsI[695]
+  idbIsSealed = snapScalarsI[696]
+  idbIsExtensible = snapScalarsI[697]
+  idbHasOwnStatic = snapScalarsI[698]
+  idbPropIsEnum = snapScalarsI[699]
+  idbTokDefine = snapScalarsI[700]
+  idbTokTemplate = snapScalarsI[701]
+  idbTokPriv = snapScalarsI[702]
+  tplCacheObj = snapScalarsI[703]
+  idbTokIterInit = snapScalarsI[704]
+  idbTokIterStep = snapScalarsI[705]
+  idbTokIterRest = snapScalarsI[706]
+  idbTokIterClose = snapScalarsI[707]
+  idbTokIterGuard = snapScalarsI[708]
+  idbIterReturnThis = snapScalarsI[709]
+  idbStrIter = snapScalarsI[710]
+  idbProtoGet = snapScalarsI[711]
+  idbProtoSet = snapScalarsI[712]
+  idbSetProtoOf = snapScalarsI[713]
+  jsInited = snapScalarsI[714]
+  modResVisitN = snapScalarsI[715]
+  idbModDynF = snapScalarsI[716]
+  idbModDynR = snapScalarsI[717]
 }
 fn jsSnapScalarsISave() {
   jsSnapScalarsI1Save()
@@ -31560,6 +31752,9 @@ fn jsSnapFixups() {
   for i in 0..CAP_OBJ { oMark[i] = 0 }
   for i in 0..CAP_ENV { eMark[i] = 0 }
   for i in 0..CAP_REACT { rMark[i] = 0 }
+  for i in 0..262144 { mcGen[i] = 0 }
+  for i in 0..CAP_OBJ { mapEpoch[i] = 0 }
+  mcEpoch = 1; mcUsed = 0;
 }
 // Stream current realm state to the host blob. Returns bytes
 // written, or -1 on short write. Task boundary only.
@@ -32863,7 +33058,7 @@ fn jsEvalClassicAwaitInner(src:[]u8) -> bool !io {
 fn jsMaybeGc() !io {
   // only at true task boundaries: nested drains inside an
   // eval/module/classic-await run with Tok-local ids unrooted
-  if jsInEval == 0 && gcAllocCounter > 8192 { gc() }
+  if jsInEval == 0 && gcAllocCounter > 65536 { gc() }
 }
 fn jsDrainJobs() -> i64 !io {
   jsInit()

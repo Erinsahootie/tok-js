@@ -98,6 +98,7 @@ FULL = {
 # return with the scalars; marks + JIT + IC/OSR state are
 # cleared in jsSnapFixups.
 SKIP = {
+    "mcObj", "mcIdx", "mcGen", "mapEpoch",
     "snapScalarsI", "snapScalarsF",
     "sb", "sMark", "vMark", "cMark", "oMark", "eMark", "rMark",
     "fJit", "fCalls", "fHasLoop",
