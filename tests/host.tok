@@ -198,6 +198,153 @@ fn main() -> i64 !io {
     jsLastErrorKind() == 3)
   jsSetDeadlineMs(0)
   check("good after await deadline", jsEval("6 * 7") && jsCompletionNum() == 42.0)
+  // ---- realm reset (flip blocker 1): fresh realm, same process ----
+  check("reset pollute", jsEval(
+    "globalThis.__leak = 1; var leakVar = 2;Object.defineProperty(globalThis, '__nc', {value: 3});Object.prototype.__polluted = 4;Array.prototype.__polluted = 5;Object.freeze(Object);globalThis.__sym = Symbol.for('leak');function hot(n) { var s = 0; for (var i = 0; i < n; i++) s += i; return s; }globalThis.__hot = hot(1000000);"))
+  check("reset mod define", jsModuleDefine("https://x.test/reset.mjs",
+    "globalThis.__modRuns = (globalThis.__modRuns || 0) + 1; export const n = 7;"))
+  check("reset mod eval", jsModuleEval("https://x.test/reset.mjs") &&
+    jsEval("__modRuns === 1"))
+  usedBefore := jsMemoryUsed()
+  jsReset()
+  check("reset globals fresh", jsEval(
+    "typeof globalThis.__leak === 'undefined' && typeof leakVar === 'undefined' &&typeof globalThis.__nc === 'undefined' && typeof globalThis.__hot === 'undefined'"))
+  check("reset proto fresh", jsEval(
+    "({}).__polluted === undefined && [].__polluted === undefined &&!Object.isFrozen(Object)"))
+  check("reset builtins work", jsEval(
+    "[3,1,2].sort().join(',') === '1,2,3' && JSON.stringify({a:1}) === '{\"a\":1}' &&Math.max(1,9,2) === 9 && 'abc'.toUpperCase() === 'ABC'"))
+  check("reset mod redefine", jsModuleDefine("https://x.test/reset.mjs",
+    "globalThis.__modRuns = (globalThis.__modRuns || 0) + 1; export const n = 7;"))
+  check("reset mod re-evaluates", jsModuleEval("https://x.test/reset.mjs") &&
+    jsEval("__modRuns === 1"))
+  check("reset jit recompiles", jsEval(
+    "function hot(n) { var s = 0; for (var i = 0; i < n; i++) s += i; return s; } hot(1000000)") &&
+    jsCompletionNum() == 499999500000.0)
+  print("  memory before/after reset: "); print(usedBefore)
+  print(" / "); print(jsMemoryUsed()); print("\n")
+  // long session: 100 navigations, each allocating + JIT-compiling,
+  // must not exhaust pools/arena (counters rewind every reset)
+  navOk := true
+  for nav in 0..100 {
+    jsReset()
+    if !jsEval("globalThis.__nav = 1; var a = []; for (var i = 0; i < 2000; i++) a.push({x: i, s: 'str' + i}); function f(n) { var s = 0; for (var i = 0; i < n; i++) s += i * 2; return s; } globalThis.__sum = f(200000);") { navOk = false }
+    if !jsEval("__sum === 39999800000 && typeof __leak === 'undefined'") {
+      navOk = false
+    }
+  }
+  check("100 resets no exhaustion", navOk)
+  check("good after resets", jsEval("6 * 7") && jsCompletionNum() == 42.0)
+  // ---- stage A: host callback ABI (by handle, no eval) ----
+  check("cb define", jsEval(
+    "globalThis.__cbN = 0; globalThis.__cb = function(a, b, c) { __cbN += a; return b + ':' + c.x + ':' + __cbN; };"))
+  cb := jsHostResolve("__cb")
+  check("cb resolve", cb >= 0)
+  check("cb resolve missing", jsHostResolve("__nope") == -1)
+  // warm up (interns json key, JIT) then snapshot pools
+  for w in 0..10 {
+    jsHostPrepare()
+    base := jsHostPushCallee(cb)
+    jsHostPushNum(1.0); jsHostPushStr("raf"); jsHostPushJson("{\"x\":7}")
+    jsHostFinish(jsHostInvoke(base, 3, 0) == false)
+  }
+  check("cb completion", jsCompletionTag() == T_STR)
+  fn0 := jsPoolStat(0); code0 := jsPoolStat(1)
+  bp0 := jsPoolStat(2); consts0 := jsPoolStat(4)
+  cbOk := true
+  for w in 0..10000 {
+    if !jsHostPrepare() { cbOk = false }
+    base2 := jsHostPushCallee(cb)
+    jsHostPushNum(1.0); jsHostPushStr("raf"); jsHostPushJson("{\"x\":7}")
+    if !jsHostFinish(jsHostInvoke(base2, 3, 0) == false) { cbOk = false }
+  }
+  check("cb 10k ok", cbOk)
+  print("  cb pool delta fn/code/bp/consts: ")
+  print(jsPoolStat(0) - fn0); print("/")
+  print(jsPoolStat(1) - code0); print("/")
+  print(jsPoolStat(2) - bp0); print("/")
+  print(jsPoolStat(4) - consts0); print("\n")
+  // fn/code/consts exactly zero; bp bounded by the task-boundary
+  // GC threshold (was +800000 before it, unbounded to cap)
+  check("cb 10k zero pool burn", jsPoolStat(0) == fn0 &&
+        jsPoolStat(1) == code0 && jsPoolStat(2) - bp0 < 131072 &&
+        jsPoolStat(4) == consts0)
+  check("cb count", jsEval("__cbN === 10010"))
+  // throwing callback: kind 1, realm survives, microtasks on success
+  check("cb throw define", jsEval(
+    "globalThis.__cbThrow = function() { throw new Error('cb boom'); };globalThis.__cbJob = function() { Promise.resolve().then(() => { globalThis.__cbJobRan = true; }); return 5; };"))
+  cbT := jsHostResolve("__cbThrow")
+  jsHostPrepare()
+  baseT := jsHostPushCallee(cbT)
+  check("cb throw finish false",
+        !jsHostFinish(jsHostInvoke(baseT, 0, 0) == false))
+  check("cb throw kind 1", jsLastErrorKind() == 1)
+  print("  err: "); print(errText()); print("\n")
+  cbJ := jsHostResolve("__cbJob")
+  jsHostPrepare()
+  baseJ := jsHostPushCallee(cbJ)
+  check("cb job ok", jsHostFinish(jsHostInvoke(baseJ, 0, 0) == false))
+  check("cb job drained", jsEval("__cbJobRan === true"))
+  check("cb stringify", jsEval(
+    "globalThis.__cbObj = function() { return {a: [1, 2]}; };"))
+  cbO := jsHostResolve("__cbObj")
+  jsHostPrepare()
+  baseO := jsHostPushCallee(cbO)
+  check("cb stringify ok",
+        jsHostFinish(jsHostInvoke(baseO, 0, 1) == false) &&
+        jsCompletionTag() == T_STR)
+  // page overwriting the global cannot hijack the handle
+  check("cb hijack attempt", jsEval(
+    "__cb = function() { return 'hijacked'; };"))
+  jsHostPrepare()
+  baseH := jsHostPushCallee(cb)
+  jsHostPushNum(0.0); jsHostPushStr("raf"); jsHostPushJson("{\"x\":7}")
+  jsHostFinish(jsHostInvoke(baseH, 3, 0) == false)
+  check("cb handle immune", jsEval("__cbN === 10010"))
+  // ---- stage B/F: exhaustion is a clean error, realm survives ----
+  check("jit recursion RangeError", jsEval(
+    "function __rec(n) { return __rec(n + 1) + 1; }var __recErr = ''; try { __rec(0); } catch (e) { __recErr = e.name; }__recErr === 'RangeError'"))
+  check("sb overflow RangeError", jsEval(
+    "var __s = 'x'; var __sbErr = '';try { for (var i = 0; i < 30; i++) __s += __s; }catch (e) { __sbErr = e.name; } __sbErr === 'RangeError'"))
+  check("shape exhaustion RangeError, no lost prop", jsEval(
+    "var __n = 0; var __shErr = '';try { for (var i = 0; i < 40000; i++) { var o = {}; o['k' + i] = i; if (o['k' + i] !== i) throw new Error('lost'); __n++; } }catch (e) { __shErr = e.name; }__shErr === 'RangeError' && __n > 9000"))
+  jsReset()
+  check("good after shape reset", jsEval("6 * 7") &&
+        jsCompletionNum() == 42.0)
+  // token cap: 20000 statements = 40000 tokens > CAP_TOK
+  bigSrc := alloc(u8, 40000)
+  for i in 0..20000 { bigSrc[2 * i] = '1'; bigSrc[2 * i + 1] = ';' }
+  check("token cap returns false", !jsEval(bigSrc))
+  check("token cap kind 2", jsLastErrorKind() == 2)
+  print("  err: "); print(errText()); print("\n")
+  check("good after token cap", jsEval("6 * 7") &&
+        jsCompletionNum() == 42.0)
+  // fn/code caps via repeated evals: structured error, then reset
+  capHit := false
+  for i in 0..30000 {
+    if !jsEval("function __capFn() { return 1; }") {
+      capHit = jsLastErrorKind() == 2
+      break
+    }
+  }
+  check("fn/code cap structured", capHit)
+  print("  err: "); print(errText()); print("\n")
+  check("realm survives cap (eval still answers)",
+        jsEval("6 * 7") || jsLastErrorKind() == 2)
+  jsReset()
+  check("good after cap reset", jsEval("6 * 7") &&
+        jsCompletionNum() == 42.0)
+  // bp churn: 20000 x ~4 KiB discarded strings = ~80 MiB through
+  // a 12.5 MiB byte pool (free-list reclamation proof)
+  check("bp churn survives", jsEval(
+    "var __bpOk = true;for (var i = 0; i < 20000; i++) { var s = 'x'.repeat(4096) + i; if (s.length < 4096) __bpOk = false; }__bpOk"))
+  // promise/coroutine churn (REACT/CORO gc-before-die)
+  check("react/coro churn", jsEval(
+    "var __p = 0;(async () => { for (var c = 0; c < 5; c++) { for (var i = 0; i < 4000; i++) { Promise.resolve(i).then(v => { __p += v % 3; }); } await null; } })();async function __af() { return 1; }for (var j = 0; j < 2000; j++) __af();true"))
+  jsDrainJobs()
+  print("  arena_mark: "); print(arena_mark())
+  print(" headroom: "); print(67108864 - arena_mark()); print("\n")
+  check("arena headroom >= 512KiB",
+        67108864 - arena_mark() >= 524288)
   // arena discipline: scratch allocs during evals are freed on
   // exit (static pools leave ~1.3 MiB headroom; closure compiles
   // alone leaked 6 KiB each before the mark/reset wrappers)
@@ -206,6 +353,31 @@ fn main() -> i64 !io {
     jsEval("var af = function(x) { return function(y) { return x + y; }; }; af(1)(2); for (var k in {a: 1}) {}")
   }
   check("arena stable across evals", arena_mark() == mark0)
+  // ---- startup snapshot: save post-init state, pollute, restore
+  jsReset()
+  check("snap prelude-ish eval", jsEval(
+    "var __snapBase = { n: 41 }; function __snapFn(x) { return x + __snapBase.n; } __snapFn(1) === 42"))
+  snapN := jsSnapshotSave()
+  print("  snapshot bytes: "); print(snapN); print("\n")
+  check("snapshot save bytes", snapN > 100000)
+  check("snap pollute", jsEval(
+    "Object.defineProperty(globalThis, '__snapNc', { value: 7, configurable: false }); Object.prototype.__snapPolluted = 9; __snapBase.n = 0; var __snapHot = 0; function __snapLoop() { var s = 0; for (var i = 0; i < 100000; i++) s += i; return s; } __snapHot = __snapLoop(); __snapHot > 0"))
+  snapR := jsSnapshotRestore()
+  check("snapshot restore bytes match", snapR == snapN)
+  check("snap fresh globals", jsEval(
+    "typeof __snapNc === 'undefined' && !('__snapPolluted' in {}) && __snapFn(1) === 42 && typeof __snapLoop === 'undefined'"))
+  check("snap jit recompiles", jsEval(
+    "function __snapLoop2() { var s = 0; for (var i = 0; i < 100000; i++) s += i; return s; } __snapLoop2() === 4999950000"))
+  // 100 restores: bounded, still fresh, no exhaustion
+  snapOk := true
+  for i in 0..100 {
+    jsEval("globalThis.__snapJunk = 123;")
+    if jsSnapshotRestore() != snapN { snapOk = false; break }
+    if !jsEval("typeof __snapJunk === 'undefined' && __snapFn(1) === 42") {
+      snapOk = false; break
+    }
+  }
+  check("100 snapshot restores fresh", snapOk)
   if fails == 0 { print("HOST ALL PASS\n"); ret 0 }
   print("HOST FAILURES: "); print(fails); print("\n")
   ret 1

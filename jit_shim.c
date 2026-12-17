@@ -6,12 +6,33 @@
 #include <stddef.h>
 #include <math.h>
 
+// JIT code registry: realm reset (jsReset) frees every emitted
+// code mapping, or each navigation leaks mmap'd pages. Fixed
+// table; overflow just leaves the extra mappings for process
+// exit (never a crash). Pluto's Rust host mirrors this.
+#define TOK_JIT_MAX 32768
+static void *tok_jit_ptrs[TOK_JIT_MAX];
+static long tok_jit_lens[TOK_JIT_MAX];
+static long tok_jit_count = 0;
 void *tok_jit_alloc(long size) {
     long page = 4096;
     long n = (size + page - 1) / page * page;
     void *p = mmap(NULL, n, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
+    if (p == MAP_FAILED) return NULL;
+    if (tok_jit_count < TOK_JIT_MAX) {
+        tok_jit_ptrs[tok_jit_count] = p;
+        tok_jit_lens[tok_jit_count] = n;
+        tok_jit_count++;
+    }
+    return p;
+}
+long tok_jit_free_all(void) {
+    long freed = tok_jit_count;
+    for (long i = 0; i < tok_jit_count; i++)
+        munmap(tok_jit_ptrs[i], (size_t)tok_jit_lens[i]);
+    tok_jit_count = 0;
+    return freed;
 }
 long tok_jit_seal(void *p, long size) {
     long page = 4096;
@@ -111,4 +132,37 @@ long pluto_host_call(long op, long a, const char *b, long bn,
     (void)op; (void)a; (void)b; (void)bn; (void)c; (void)cn;
     (void)out; (void)cap;
     return -1;
+}
+
+// Startup snapshot blob (flip blocker 1): host-owned buffer the
+// engine streams realm state into (pluto_snap_write) and back
+// out of (pluto_snap_read, sequential cursor). Pluto's Rust host
+// mirrors this with magic/version/build-hash/checksum
+// validation; the CLI shim is a plain growable buffer.
+#include <stdlib.h>
+static unsigned char *snap_buf = NULL;
+static long snap_len = 0;
+static long snap_cap = 0;
+static long snap_cursor = 0;
+long pluto_snap_clear(void) { snap_len = 0; snap_cursor = 0; return 0; }
+long pluto_snap_rewind(void) { snap_cursor = 0; return 0; }
+long pluto_snap_write(const void *ptr, long len) {
+    if (len < 0) return -1;
+    if (snap_len + len > snap_cap) {
+        long cap = snap_cap ? snap_cap : 1048576;
+        while (cap < snap_len + len) cap *= 2;
+        unsigned char *next = realloc(snap_buf, (size_t)cap);
+        if (!next) return -1;
+        snap_buf = next;
+        snap_cap = cap;
+    }
+    memcpy(snap_buf + snap_len, ptr, (size_t)len);
+    snap_len += len;
+    return len;
+}
+long pluto_snap_read(void *ptr, long len) {
+    if (len < 0 || snap_cursor + len > snap_len) return -1;
+    memcpy(ptr, snap_buf + snap_cursor, (size_t)len);
+    snap_cursor += len;
+    return len;
 }

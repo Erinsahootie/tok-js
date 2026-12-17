@@ -44,7 +44,32 @@ kind 6 if still pending on a host event, resuming on resolve +
 drain), `jsDrainJobs() -> i64` to drain the microtask queue
 explicitly (returns how many jobs ran), and
 `jsHasUnhandledRejection() -> bool` (see Promise below). No main-only
-assumptions in the engine.
+assumptions in the engine. **`jsReset()`** gives a fresh realm in the
+same process (navigation): all pools/scalars rewind to pre-init,
+JIT native code is freed (host extern `tok_jit_free_all`, provided
+by `jit_shim.c` and Pluto's Rust host), builtins re-register;
+globals (incl. non-configurable), prototype pollution, evaluated
+modules and symbols are fresh, host budgets and RNG state survive.
+Task-boundary only (dies mid-eval); the host must not hold engine
+ids across a reset (they rewind and would alias), and must re-run
+any prelude it installed. One live realm at a time still —
+simultaneous realms need a process each (Pluto's renderer is
+process-per-tab). Scalar assignments are generated:
+`scripts/gen_js_reset.py` after adding a top-level global
+(`--check` verifies).
+
+**`jsSnapshotSave()` / `jsSnapshotRestore()`** snapshot the
+post-init (+ host prelude) realm to a host-owned byte blob
+and restore it by memcpy, so navigation reset and realm
+creation skip prelude reinstall (~3 ms restore vs ~190 ms
+reinstall, debug). Generated pool/scalar tables
+(`scripts/gen_js_snapshot.py`, drift-guarded: every pool
+classified slice/full/skip); JIT native code is freed on
+restore and recompiles lazily, host budgets/RNG survive,
+host state is never in the blob. The host provides
+`pluto_snap_clear/rewind/write/read` byte-stream externs
+(`jit_shim.c` for the CLI; Pluto validates magic/version/
+build-hash/checksum and persists the blob cross-process).
 
 **Errors return, they don't exit.** Parse errors (including invalid
 regex literals), uncaught exceptions, deadline interrupts and memory
@@ -152,16 +177,21 @@ pattern; the engine itself stays host-agnostic.
   splitting for property/element/env-cell/double storage. Marks are
   epoch-stamped bytes (no O(pool) clear per collection; allocation
   clears the reused id's byte, a full clear happens only on epoch
-  wrap every 255 collections). Collection runs only when a pool or
-  region is exhausted. Profiling the gc bench showed the collector
+  wrap every 255 collections). Collection runs at pool/region
+  exhaustion and at task boundaries (eval/host-call/drain exit)
+  once ~8k bump allocations have accumulated, which bounds
+  high-water growth during host-callback loops; the byte pool is
+  a size-class free-list allocator, so dead string bytes recycle
+  instead of bumping to the cap. Profiling the gc bench showed the collector
   itself was ~5% of the time (15 collections, ~230 mark visits each,
   sweep ~1 iteration per allocation), so there is deliberately no
   generational/incremental tier yet: write barriers everywhere would
   cost more than the sweep they save at these pool sizes. The win
   was allocation-path work (below). Limits, honestly: pauses are
   full mark-sweep over the live graph plus pool sweep, string bytes
-  are never compacted (14 MiB pool), live-object/value/string caps
-  are hard (32k objects), and WeakMap/WeakSet retain entries until
+  are never compacted (12.5 MiB pool, free-list recycled),
+  live-object/value/string caps are hard (32k objects), and
+  WeakMap/WeakSet retain entries until
   deleted (no ephemerons, no FinalizationRegistry). Everything lives
   in Tok's 64 MiB arena — no malloc.
 - **Allocation fast paths**: object literals with all-static keys get
@@ -308,12 +338,18 @@ Promise (see below),
 functions/closures/arrows/default+rest params/`arguments`, classes with
 `extends` (explicit `super()` in constructors, `super.method()` /
 `super.prop` get/set with the receiver as `this`, static super;
-instance/static methods and accessors, computed names), template
-literals (untagged), spread (calls/arrays/objects), optional chaining
+instance/static methods and accessors, computed names, public and
+private fields/methods/accessors incl. static private, static
+blocks, `#x in obj`), template literals incl. tagged templates
+(frozen cooked/raw arrays, `String.raw`), spread
+(calls/arrays/objects), optional chaining
 `a?.b` / `a?.b.c` (whole-chain short-circuit) and optional call
 `a.f?.()` / `f?.()` (arguments unevaluated when short-circuited), `for`/`for-of`/`for-in`/`while`/`do-while`, `switch`, `try`/`catch`/
 `finally`/`throw`, ternary, `===`/`==`, `instanceof`, `in`, `typeof`,
-`delete`, compound assignment, `++`/`--` everywhere, labels not included.
+`delete`, compound and logical assignment (`||=`/`&&=`/`??=`),
+`++`/`--` everywhere, labels with `break`/`continue label`,
+direct/indirect `eval` and the `Function` constructor, TDZ for
+`let`/`const`/class bindings.
 
 Builtins: `console.log/error/warn`, `Math.*`, Array
 push/pop/shift/unshift/slice/splice/join/indexOf/includes/map/filter/reduce/
@@ -340,15 +376,22 @@ then/catch/finally, resolve/reject, all/race/allSettled/any, thenable
 assimilation), Map/Set/WeakMap/WeakSet, Date (see below), Array
 keys/values/entries iterators.
 
-Not supported yet: private fields (`#x`), logical assignment
-(`||=`/`&&=`/`??=`), tagged templates, labels, `eval`, TypedArrays,
-`String.prototype.normalize`, WeakRef, structuredClone, Temporal,
-decorators, `Array.fromAsync`. (Pluto probe standings, final stage D 2026-12-15: tok-js realm
-**13/16** vs QuickJS 14/16 on `probe.rs` — modules, top-level
-await and the async rows now run in-realm; only Temporal,
-decorators (absent in both) and `Array.fromAsync` (QuickJS-only)
-fail. Curated Test262-style subset 41/48 vs QuickJS 46/48,
-failures exactly the list above minus eval/labels.)
+Also landed (parse-gaps stage, 2026-12-16):
+`String.prototype.normalize` (Unicode 17.0.0 tables; full
+code-point sweep identical to Node 24), WeakRef /
+FinalizationRegistry (bookkeeping and validation spec-shaped;
+targets are stored strongly, so `deref()` never returns
+`undefined` from collection and cleanup callbacks never fire),
+and `Array.fromAsync`. Not supported yet: Temporal and
+decorators (absent in QuickJS too — clean SyntaxError /
+`undefined`, Pluto stays on tok-js), and sloppy `with`
+(clean SyntaxError so Pluto deopts that script to QuickJS).
+TypedArrays/DataView and structuredClone live in Pluto's JS
+prelude, not the engine. (Pluto probe standings, parse-gaps
+stage 2026-12-16: tok-js realm **14/16** vs QuickJS 14/16 on
+`probe.rs` — only Temporal and decorators fail, in both
+engines. Curated Test262-style subset **48/48** vs QuickJS
+46/48; QuickJS fails the weakref and structuredClone rows.)
 
 ## Async functions, generators, async generators
 
@@ -485,9 +528,10 @@ Node without `type: module`).
 
 Caps (arena-funded, like the coroutine cap): 256 modules per realm,
 2048 entries in each of the dependency/import/export pools, 256
-aliases. Known gaps: no TDZ (reading an exported `let`/`const`/class
-before its initializer runs yields `undefined`, not a
-ReferenceError — visible in circular imports), `const` reassignment
+aliases. Known gaps: module-binding TDZ is approximated by the
+lexical TDZ (reading an exported `let`/`const`/class before
+its initializer runs throws ReferenceError in most paths;
+circular-import corners may differ), `const` reassignment
 is not generally enforced, import attributes are rejected as
 unsupported, `import.meta` exposes only `url`, and strict-mode
 early errors beyond the ones listed above are not exhaustive.
@@ -829,10 +873,10 @@ replay, circular imports, module deadline; classic-await
 semantics and arena stability across evals).
 Benchmarks verify identical output vs Node.
 
-## Final standings (stage D, 2026-12-15, local only — not pushed)
+## Final standings (parse-gaps stage, 2026-12-16, local only — not pushed)
 
 What tok-js is now: a complete-enough JavaScript engine + baseline
-x86-64 JIT in one 27,626-line Tok file, 1.54 MB binary, ~5 ms
+x86-64 JIT in one 33,173-line Tok file, ~5 ms
 startup, embeddable behind Pluto's `JsEngine` trait
 (`TokJsRealm`, feature `tok-js`, off by default; QuickJS remains
 Pluto's default and deopt path). Surface: lexer/Pratt parser,
@@ -843,45 +887,59 @@ Promise/async/generators/async-generators, ES modules (live
 bindings, TLA, dynamic import, import.meta.url) wired into the
 realm from Pluto's `ModuleSources`, classic-await, Map/Set/
 WeakMap/WeakSet, Date, RegExp, Symbol, BigInt, Proxy/Reflect,
-JSON, DOM family 1 in Pluto (window/document/location/navigator
-over a host bridge + JS prelude). Proof: differential vs Node
-36/36, host ABI test all-pass, Pluto probe **13/16** vs QuickJS
-14/16, curated Test262-style subset **41/48** vs QuickJS 46/48,
+JSON, private fields, logical assignment, tagged templates,
+labels, eval/Function, TDZ, String.normalize, WeakRef/
+FinalizationRegistry, Array.fromAsync, and the full DOM
+binding families in Pluto over a host bridge + JS prelude.
+Proof: differential vs Node 37/37, host ABI 137 checks
+all-pass, Pluto probe **14/16** vs QuickJS 14/16, curated
+Test262-style subset **48/48** vs QuickJS 46/48,
 bench table above (wall geomean 0.64x vs Node, compute 2.92x;
 vs QuickJS 1.9–23x on tok_bench shapes).
 
 Honest remaining gaps, and why they remain:
 
-- **Engine surface:** TypedArrays/DataView, class private fields,
-  tagged templates, logical assignment (`||=`/`&&=`/`??=`),
-  `String.prototype.normalize`, WeakRef/FinalizationRegistry,
-  structuredClone, Temporal, decorators, `Array.fromAsync`,
-  labels, `eval`. Each is a bounded stage; none was on the
-  embedding critical path, and the probe/subset failure lists
-  assert them so they cannot drift silently.
+- **Engine surface:** Temporal and decorators (absent in
+  QuickJS too), sloppy `with` (clean SyntaxError, Pluto
+  deopts to QuickJS), AsyncFunction/GeneratorFunction
+  constructors. TypedArrays/DataView and structuredClone are
+  Pluto-prelude surface, not engine surface. Documented
+  divergences: sloppy direct-eval `var`/function declarations
+  leak to the global object instead of the caller's variable
+  environment; WeakRef/FinalizationRegistry targets are
+  stored strongly (no collection, no cleanup callbacks);
+  tagged-template strings arrays are content-cached, so
+  distinct sites with identical content share one array;
+  `await`/`yield`/`super`/`new.target` inside eval are clean
+  SyntaxErrors; TDZ error messages do not name the binding;
+  Function `length` counts default/rest parameters.
 - **Arena caps (the hard ceiling):** everything lives in Tok's
-  64 MiB arena; static pools leave ~1.3 MiB scratch headroom
-  (now mark/reset-disciplined), live caps are real (32k objects,
-  256 modules, 1024 coroutines, ~12.25 MiB string bytes, 4096
-  functions, 128k bytecode ops), string bytes never compact,
-  WeakMap/WeakSet retain, and arena exhaustion / internal
-  invariants still exit the process instead of returning. A
-  production page realm needs either bigger/funded pools or a
-  context-struct refactor; one realm per process, no reset, so
-  navigations reuse globals/modules (dedup by URL).
-- **Semantics approximations:** no module TDZ, `const`
+  64 MiB arena; static pools leave 528,384 B scratch headroom
+  (mark/reset-disciplined), live caps are real (32k objects,
+  1024 modules, 4096 coroutines, 12.5 MiB string bytes, 8192
+  functions, 229376 bytecode ops, 16384 shapes, 32768 symbols).
+  Compile-time cap exhaustion is a structured parse error
+  (`(tok-js pool cap)` marker, realm survives, host can deopt);
+  shape/string-length/JIT-recursion caps are clean RangeErrors;
+  live-set exhaustion after GC and arena exhaustion still exit
+  the process. Source lexes over the host slice (only interned
+  strings copy into the byte pool), host callbacks dispatch by
+  GC-rooted handle (`jsHostResolve`/`jsHostInvoke`, no eval
+  snippets), and `jsReset` gives a fresh realm in-process, so
+  navigations do not accumulate pools.
+- **Semantics approximations:** module TDZ corners, `const`
   reassignment not generally enforced, import attributes
   rejected, `import.meta` url only, import-map scopes/prefix
   mappings unhonoured in the realm, RegExp over UTF-8 bytes
   (no `\p{...}`, ASCII case folding), Promise species/statics
   validation, Map/Set linear lookup, sort insertion sort,
   deadline not checked inside long builtin loops (regex/sort).
-- **Pluto side:** DOM families past family 1 (node tree,
-  constructors, timers, history, storage, fetch — the 17
-  rquickjs-coupled binding files), production wiring of
-  `TokDomState` from the tab `DomHost` + navigation drain,
-  bytecode cache (honest deopt; cache source hash instead),
-  default flip only when binding tests pass on tok-js.
+- **Pluto side:** DOM binding families, production wiring,
+  realm reset, pool/GC discipline, startup snapshot and
+  whole-tab deopt to QuickJS have landed locally in Pluto
+  (see its `TOK-JS-EMBEDDING.md`); QuickJS is still the
+  default. Remaining flip blockers are ranked there
+  (live-set caps, worker/service-worker realms, WPT A/B).
 
 Push order reminder: tok-lang is already pushed; **tok-js first,
 then Pluto, each only on Erin's word**. Nothing in this stage is
