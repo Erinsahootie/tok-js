@@ -1,0 +1,11 @@
+Bun.build NotSupportedError
+Bun.connect NotSupportedError
+Transpiler-ts NotSupportedError
+Transpiler-jsx NotSupportedError
+Deno.connect NotSupportedError
+Deno.listen NotSupportedError
+Deno.dlopen NotSupportedError
+Deno.watchFs NotSupportedError
+versions-honest true true true
+permission-revoke-bound granted
+require-bun true function function

@@ -1,0 +1,19 @@
+args ["alpha","beta"]
+pid number true number true
+version-keys deno,typescript,v8 string 3
+build x86_64 linux unknown gnu false string
+cwd string true
+env hello-rt4 true object
+env-set set-value
+env-del false undefined
+mainModule true true
+execPath string true
+exit-type function function
+uid-gid number number
+hostname string true
+osRelease string
+isatty false
+noColor boolean
+seekmode 0 1 2
+chdir /tmp
+chdir-back true

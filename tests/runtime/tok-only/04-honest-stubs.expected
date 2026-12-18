@@ -1,0 +1,5 @@
+subtle-encrypt NotSupportedError
+quota QuotaExceededError
+get-body TypeError
+file-scheme TypeError
+byte-stream TypeError

@@ -1,0 +1,7 @@
+addr 127.0.0.1 true tcp 127.0.0.1 true
+server-shape function function function function
+get 200 hi /abc
+echo 200 POST:payload:127.0.0.1
+shutdown true
+handler-form 200 handler-form
+abort-finished true

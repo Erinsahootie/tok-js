@@ -4,24 +4,118 @@ A JavaScript engine written in [Tok](https://github.com/Erinsahootie/tok-lang),
 built to be fast and embeddable — the long-term home is Pluto (Joel's
 from-scratch Rust browser), where tok-js replaces QuickJS-NG and brings a JIT.
 
-`js.tok` is the whole engine (27,626 lines of Tok, one file). `cli.tok` is a
-3-line CLI wrapper. `jit_shim.c` is a small host trampoline (see JIT below).
+`js.tok` is the whole engine (one Tok file). `cli.tok` is the CLI
+host: it installs the runtime prelude (`runtime/prelude.js`
+WinterTC core + `runtime/node_compat.js` Node compat spliced
+into the same closure at build time) and drives the event loop.
+`jit_shim.c` is the C host shim (JIT trampoline + CLI host ops
+9000–9099: clock, sleep, random, fetch via libcurl, compression
+via zlib, process/fs/dns/signals for Node compat).
 
 ## Build & run
 
 ```sh
 ./build.sh                 # tokc cli.tok -> tok-js.s, clang + shim -> tok-js.elf
-./tok-js.elf file.js       # classic script (dynamic import() of
-                           # relative .mjs files also works)
-./tok-js.elf file.mjs      # ES module; relative imports resolve
-                           # against the importing file
-./tok-js.elf -e 'console.log(1+2)'
+./tok-js.elf file.js       # CommonJS (require/module/__dirname),
+                           # or ES module if it uses import/export
+./tok-js.elf file.mjs      # ES module; node:/bare/relative imports
+./tok-js.elf file.cjs      # CommonJS
+./tok-js.elf -e 'console.log(process.platform)' [args...]
 python3 tests/run.py       # differential tests vs Node
+python3 tests/runtime/run.py  # WinterTC + Node compat vs Node + Bun
 python3 bench/run.py       # benchmarks vs Node
 ```
 
-Binary is 1.54 MB. Startup is ~5 ms median (empty `-e`; Node v24
-measures ~86 ms on the same box) — no JIT warmup, no snapshot.
+Binary is ~2.3 MB. Startup was ~65 ms after RT1 (empty `-e`,
+sandbox); the RT4 Node-compat layer roughly doubles the prelude
+(~385 KB of JS parsed/compiled per run, ~0.45 s user time
+measured on a loaded sandbox) — lazy-loading it or a startup
+snapshot is the obvious follow-up. No JIT warmup, no snapshot.
+
+## CLI runtime (WinterTC core, RT1 2026-12-18)
+
+The CLI is a WinterTC / ECMA-429-shaped local runtime, not just
+a bare engine. `cli.tok` installs `runtime/prelude.js` (embedded
+into the C shim by `scripts/gen_runtime_prelude.py` at build
+time) before user code; the prelude captures the `__tokHost`
+bridge (CLI ops 9000–9099 in `jit_shim.c`) and deletes the
+global, so scripts cannot reach host ops directly. The event
+loop runs one macrotask per host call (`__tokLoopStep`, captured
+by handle before user code), with the engine draining
+microtasks between tasks; timers, channel messages and fetch
+completions keep the process alive until drained, then it
+exits 0. Uncaught throws and unhandled rejections exit 1
+(rejection events fire first; `preventDefault()` keeps the
+process alive, Deno-shaped).
+
+Present: console (format specifiers, count/time/group/table/
+assert/dir/trace), timers, `atob`/`btoa`, TextEncoder/Decoder
+(+ streams), typed arrays / ArrayBuffer / DataView,
+`structuredClone`, URL/URLSearchParams/URLPattern,
+Headers/Request/Response/`fetch` (real network via libcurl on
+a worker thread; `data:`/`blob:` too), Blob/File/FormData,
+AbortController/AbortSignal, Event/EventTarget/CustomEvent/
+MessageEvent/ErrorEvent/PromiseRejectionEvent, DOMException
+(`instanceof Error`), Crypto (`getRandomValues`, `randomUUID`,
+`subtle.digest` SHA-1/256/384/512), performance.now/timeOrigin
++ mark/measure, `navigator.userAgent` (`tok-js/0.2.0`),
+MessageChannel/MessagePort, BroadcastChannel (same-process),
+Readable/Writable/Transform streams, Compression/
+DecompressionStream (zlib), `self`, `reportError`, `onerror`/
+`onunhandledrejection`/`onrejectionhandled`.
+
+Honest partials: no WebAssembly (RT3 decision), BYOB readers
+throw TypeError, SubtleCrypto beyond digest is
+NotSupportedError, fetch/compression bodies are buffered whole
+(not incremental), URLPattern grammar is the common subset,
+no IDNA/punycode, `console.trace` has no stack (engine keeps
+none). The CLI is a local runtime: fetch/network are host
+powers by design, no sandbox claim.
+
+## Node compat (RT4, 2026-12-18, CLI only)
+
+`runtime/node_compat.js` is spliced into the prelude closure by
+`scripts/gen_runtime_prelude.py`, sharing host ops (9010–9099),
+timers, typed arrays and inspect with the WinterTC layer.
+Present: `process` (argv/env/cwd/chdir/exit/exitCode/platform/
+arch/version/versions/pid/ppid/stdin/stdout/stderr/nextTick/
+hrtime/memoryUsage/cpuUsage/uptime/kill/umask, exit/beforeExit/
+uncaughtException/unhandledRejection/warning/signal events),
+`Buffer` (Uint8Array subclass; utf8/utf16le/latin1/ascii/base64/
+base64url/hex, alloc/concat/slice-sharing/int+float+BigInt
+read/write), `setImmediate` + Timeout objects (ref/unref/
+hasRef/refresh; timers now return objects like Node/Bun, not
+WinterTC numbers), CommonJS `require` (relative/absolute/bare
+`node_modules` walk, package.json `main`/`exports` conditions,
+JSON, cache, circular partial exports, `module`/`exports`/
+`__dirname`/`__filename`, `createRequire`), ESM `node:` and
+bare specifiers + CJS/JSON interop + `import.meta.url` as a
+`file://` URL, and builtins: fs (sync/callback/promises,
+streams, Stats/Dirent, FileHandle basics), path (posix + win32
+shape), os, events/EventEmitter, stream (Readable/Writable/
+Duplex/Transform/PassThrough/pipeline/finished/from, async
+iteration), util (format/inspect/promisify/callbackify/types),
+url (fileURLToPath/pathToFileURL), timers + timers/promises,
+assert, querystring, string_decoder, zlib (sync/callback/
+streams over host zlib), crypto random family, dns.lookup,
+http/https client (via fetch; servers are stubs), tty,
+readline basics, vm runInThisContext/Script, module,
+worker_threads/async_hooks/perf_hooks shapes.
+
+Honest stubs (`ERR_NOT_IMPLEMENTED`, never silent): 
+child_process, net/http/https servers, tls/http2/dgram/cluster,
+crypto hashes/ciphers, fs.watch, vm contexts, Worker. Async fs
+is callback-queued but the IO is synchronous on the main
+thread (no threadpool). `require()` of an ES module throws
+`ERR_REQUIRE_ESM`; non-literal dynamic `import()` of a
+not-yet-loaded file cannot resolve (no engine host-retry hook;
+literal dynamic imports are prefetched). `process.versions.node`
+reports the tok-js version, not a Node version. Page scope in
+Pluto gains none of this — Pluto keeps its own prelude and
+never links the CLI shim; RT4's only `js.tok` changes are a
+`var`-hoisting fix (block/for `var` now binds the function
+slot, exposed by the CJS wrapper) and a `CAP_STR` raise.
+Detail + differential counts: `docs/RUNTIME-COMPAT.md` RT4.
 
 ## Embedding (the Pluto shape)
 
@@ -96,7 +190,7 @@ without trailing newline, to the host extern
 4 error); `jit_shim.c` prints it (warn/error to stderr, like Node),
 Pluto captures it.
 
-**Arena discipline:** built with `tokc --arena-mib 256` (Pluto's
+**Arena discipline:** built with `tokc --arena-mib 288` (Pluto's
 build.rs and build.sh both pass it); static pools ~247 MiB leave
 ~9 MiB of scratch headroom, so scratch `alloc()`s during compilation and
 execution (closure capture tables, inspect buffers, host-string
@@ -131,8 +225,9 @@ family objects over it, so identity (`window === globalThis`,
 `window.location === document.location`), live getters, navigation
 recording and host-fired events all live in the prelude + Rust host
 state, not in the engine. The CLI shim provides inert host defaults
-(empty title, `about:blank`, online) and installs no prelude, so the
-CLI has no `window`/`document`. Later DOM families reuse the bridge
+(empty title, `about:blank`, online) for those ops and installs
+its own runtime prelude instead (above), so the CLI has no
+`window`/`document`. Later DOM families reuse the bridge
 pattern; the engine itself stays host-agnostic.
 
 ## Architecture
@@ -197,7 +292,7 @@ pattern; the engine itself stays host-agnostic.
 values, 262k strings, 24 MiB string bytes), and
   WeakMap/WeakSet retain entries until
   deleted (no ephemerons, no FinalizationRegistry). Everything lives
-  in Tok's 256 MiB arena (`--arena-mib 256`) — no malloc.
+  in Tok's 288 MiB arena (`--arena-mib 256`) — no malloc.
 - **Allocation fast paths**: object literals with all-static keys get
   their final hidden class at compile time and allocate object + prop
   region once, storing values straight into slots (duplicate keys
@@ -226,6 +321,19 @@ values, 262k strings, 24 MiB string bytes), and
   prefilters, and a one-entry compiled-program cache.
 
 ## JIT (stage 2, x86-64)
+
+The JIT emits x86-64 only. `jsSetJitEnabled(0)` /
+`jsJitEnabled()` gate every JIT entry point (function tier,
+loop OSR, array-callback batch) for interpreter-only hosts;
+the interpreter is the full numeric fallback, differentially
+proven against Node with the JIT forced off
+(`TOK_JS_NO_JIT=1`, differential suite all-pass both ways).
+Hosts must call it before evaluating code on non-x86-64:
+the CLI does so via `tok_jit_supported()` in `jit_shim.c`
+(1 on `__x86_64__`, else 0), so the riscv64-linux build runs
+interpreter-only by default. Default is on, so Pluto/CLI on
+x86-64 are unchanged. The flag is a host/architecture
+property: not reset by realm reset, not in snapshots.
 
 Hot functions and hot loops compile to native code, emitted byte-by-byte
 from Tok (no bit ops in Tok — immediates are encoded with division/modulo):
@@ -390,8 +498,9 @@ and `Array.fromAsync`. Not supported yet: Temporal and
 decorators (absent in QuickJS too — clean SyntaxError /
 `undefined`, Pluto stays on tok-js), and sloppy `with`
 (clean SyntaxError so Pluto deopts that script to QuickJS).
-TypedArrays/DataView and structuredClone live in Pluto's JS
-prelude, not the engine. (Pluto probe standings, parse-gaps
+TypedArrays/DataView and structuredClone live in JS preludes
+(Pluto's and the CLI runtime's), not the engine. (Pluto probe
+standings, parse-gaps
 stage 2026-12-16: tok-js realm **14/16** vs QuickJS 14/16 on
 `probe.rs` — only Temporal and decorators fail, in both
 engines. Curated Test262-style subset **48/48** vs QuickJS
@@ -887,7 +996,7 @@ startup, embeddable behind Pluto's `JsEngine` trait
 (`TokJsRealm`, feature `tok-js`, off by default; QuickJS remains
 Pluto's default and deopt path). Surface: lexer/Pratt parser,
 bytecode VM with hidden classes + inline caches + elements kinds,
-rope/UTF-16 strings, mark-sweep GC in a 256 MiB arena, closures
+rope/UTF-16 strings, mark-sweep GC in a 288 MiB arena, closures
 with escape analysis, classes/`super`/accessors/descriptors,
 Promise/async/generators/async-generators, ES modules (live
 bindings, TLA, dynamic import, import.meta.url) wired into the
@@ -920,7 +1029,7 @@ Honest remaining gaps, and why they remain:
   SyntaxErrors; TDZ error messages do not name the binding;
   Function `length` counts default/rest parameters.
 - **Arena caps (the hard ceiling):** everything lives in Tok's
-  256 MiB arena (`tokc --arena-mib 256`, host-set budget);
+  288 MiB arena (`tokc --arena-mib 288`, host-set budget);
   static pools ~247 MiB leave ~9 MiB scratch headroom
   (mark/reset-disciplined), live caps are real (262k objects,
   1.31M values, 2M prop/element slots, 4M packed doubles,

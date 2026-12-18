@@ -1,0 +1,24 @@
+perm-read granted true
+perm-write granted true
+perm-net granted true
+perm-env granted true
+perm-run granted true
+perm-ffi granted true
+perm-sys granted true
+perm-import granted true
+perm-request granted
+perm-path granted
+perm-bogus TypeError The provided value "bogus" is not a valid permission name
+errors-keys AddrInUse,AddrNotAvailable,AlreadyExists,BadResource,BrokenPipe,Busy,ConnectionAborted,ConnectionRefused,ConnectionReset,FilesystemLoop,Http,Interrupted,InvalidData,IsADirectory,NetworkUnreachable,NotADirectory,NotCapable,NotConnected,NotFound,NotSupported,PermissionDenied,TimedOut,UnexpectedEof,WouldBlock,WriteZero
+error-NotFound NotFound msg true
+error-PermissionDenied PermissionDenied msg true
+error-AlreadyExists AlreadyExists msg true
+error-InvalidData InvalidData msg true
+error-TimedOut TimedOut msg true
+error-Interrupted Interrupted msg true
+error-WouldBlock WouldBlock msg true
+error-BadResource BadResource msg true
+error-IsADirectory IsADirectory msg true
+error-NotADirectory NotADirectory msg true
+test-type function
+after-test-registration true

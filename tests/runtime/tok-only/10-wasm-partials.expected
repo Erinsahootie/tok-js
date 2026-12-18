@@ -1,0 +1,8 @@
+simd-validate:false
+shared-memory:throw:TypeError
+memory64-validate:false
+gc-validate:false
+legacy-eh-validate:false
+promising:undefined
+memory-cap:throw:RangeError
+done

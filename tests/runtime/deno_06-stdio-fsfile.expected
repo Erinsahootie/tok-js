@@ -1,0 +1,11 @@
+stdio-rids 0 1 2 function function function function
+deno-stdout
+sync-out
+writeSync-ret 9
+stdin-read 18 "stdin-line\nsecond\n"
+fsfile-read 5 hello
+fsfile-seek 6
+fsfile-read2 4 file
+fsfile-stat 10 true
+create-write 12
+created-text created-data

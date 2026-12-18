@@ -1,2 +1,405 @@
+// tok-js CLI host (RT1 WinterTC + RT4 Node compat, 2026-12-18):
+// installs the runtime prelude (runtime/prelude.js with
+// runtime/node_compat.js spliced in, embedded by build.sh into
+// the C shim) before user code, then drives the event loop one
+// macrotask per host call so the engine drains microtasks
+// between tasks. All CLI-only logic lives here and in
+// jit_shim.c; js.tok stays the shared engine (Pluto links it
+// without any of this, so page realms gain no Node globals).
+//
+// Entry shapes (Node-like): .mjs and module-syntax .js run as
+// ES modules under a file:// specifier (import.meta.url is a
+// URL); .cjs and plain .js run as CommonJS through the
+// prelude's require loader (module/exports/__dirname/
+// __filename); -e runs with the same CJS wrapper. Builtin
+// modules (fs, node:fs, ...) are pre-defined as synthetic ES
+// modules re-exporting the prelude registry, and a literal
+// scan prefetches the import graph (relative, bare
+// node_modules, CJS/JSON interop) through the prelude
+// resolver __tokResolveEsm. Non-literal dynamic import() of a
+// not-yet-loaded file is the known gap (engine has no host
+// retry hook); literal dynamic imports are prefetched.
 use "js.tok"
-fn main() -> i64 !io { ret tokJsMain() }
+
+extern fn tok_cli_prelude(buf:[]u8) -> i64 !io
+extern fn tok_cli_set_main(script:[]u8) -> i64 !io
+extern fn tok_cli_add_arg(arg:[]u8) -> i64 !io
+extern fn tok_cli_get_exit_code() -> i64 !io
+extern fn tok_cli_abspath(path:[]u8, buf:[]u8) -> i64 !io
+extern fn tok_cli_exists(path:[]u8) -> i64 !io
+extern fn getenv(name:i64) -> i64 !io
+
+cliLoopHandle := -1
+cliResolveHandle := -1
+cliBuiltinListHandle := -1
+cliBuiltinSourceHandle := -1
+cliFileUrlHandle := -1
+cliEvalReferrerHandle := -1
+cliRunMainHandle := -1
+cliRunEvalHandle := -1
+cliEmitExitHandle := -1
+
+fn cliReportError() !io {
+  if jsLastErrorKind() == 1 { eprint("Uncaught ") }
+  eprint(sub(jsErrBuf, 0, jsErrLen))
+  eprint("\n")
+}
+
+// Call a prelude entry point with 0..2 string args; returns
+// true on completion, with the string completion (if any)
+// copied into cliCallResult. On throw the engine error buffer
+// is set for cliReportError.
+cliCallResult := sub(bp, 0, 0)
+fn cliCall(handle:i64, argc:i64, a:[]u8, b:[]u8) -> bool !io {
+  cliCallResult = sub(bp, 0, 0)
+  if !jsHostPrepare() { ret false }
+  base := jsHostPushCallee(handle)
+  if argc >= 1 { jsHostPushStr(a) }
+  if argc >= 2 { jsHostPushStr(b) }
+  invoked := jsHostInvoke(base, argc, 0)
+  if invoked && jsCompT == T_STR {
+    f := flattenStr(jsCompO)
+    n := sLen[f]
+    buf := alloc(u8, n)
+    for i in 0..n { buf[i] = bp[sOff[f] + i] }
+    cliCallResult = buf
+  }
+  finished := jsHostFinish(!invoked)
+  ret invoked && finished
+}
+
+fn cliAbsPath(path:[]u8) -> []u8 !io {
+  cap := 8192
+  for true {
+    buf := alloc(u8, cap)
+    n := tok_cli_abspath(path, buf)
+    if n < 0 { ret path }
+    if n > cap { cap = n; continue }
+    ret sub(buf, 0, n)
+  }
+  ret path
+}
+
+// Install the runtime prelude; capture entry points by handle
+// before user code can overwrite the globals, then pre-define
+// every builtin as a synthetic ES module (fs and node:fs).
+fn cliInstallRuntime() -> bool !io {
+  mark := arena_mark()
+  cap := 2097152
+  buf := alloc(u8, cap)
+  n := tok_cli_prelude(buf)
+  if n > cap {
+    eprint("tok-js: runtime prelude too large\n")
+    arena_reset(mark)
+    ret false
+  }
+  ok := jsEval(sub(buf, 0, n))
+  arena_reset(mark)
+  if !ok {
+    eprint("tok-js: runtime prelude failed: ")
+    eprint(sub(jsErrBuf, 0, jsErrLen))
+    eprint("\n")
+    ret false
+  }
+  cliLoopHandle = jsHostResolve("__tokLoopStep")
+  cliResolveHandle = jsHostResolve("__tokResolveEsm")
+  cliBuiltinListHandle = jsHostResolve("__tokBuiltinList")
+  cliBuiltinSourceHandle = jsHostResolve("__tokBuiltinSource")
+  cliFileUrlHandle = jsHostResolve("__tokFileUrl")
+  cliEvalReferrerHandle = jsHostResolve("__tokEvalReferrer")
+  cliRunMainHandle = jsHostResolve("__tokRunMainCjs")
+  cliRunEvalHandle = jsHostResolve("__tokRunEval")
+  cliEmitExitHandle = jsHostResolve("__tokEmitExit")
+  if cliLoopHandle < 0 || cliResolveHandle < 0 ||
+     cliRunMainHandle < 0 {
+    eprint("tok-js: runtime prelude missing entry points\n")
+    ret false
+  }
+  // Builtins are NOT pre-defined here: 110 host calls cost a
+  // GC-bound task each at startup. Literal imports (static or
+  // dynamic) resolve through cliPrefetchGraph / the missing-
+  // specifier backstop; computed-specifier dynamic import of
+  // a builtin is the documented gap.
+  ret true
+}
+
+fn cliEmitExit() !io {
+  // process 'exit' listeners, once (JS guards); ignore errors
+  cliCall(cliEmitExitHandle, 0, "", "")
+}
+
+// Drive timers / immediates / stdin / signals / channel
+// messages / fetch completions until the prelude reports no
+// work (0), an uncaught task error it already printed (2), or
+// the engine reports an unhandled rejection / interrupt
+// through the host-call finish. modulePath non-empty: poll
+// the entry module after each step (top-level await on a
+// timer/fetch); returns 1 while the module is still pending
+// but no work remains (Node exits 0 in that shape too), 0
+// settled ok, -1 module error.
+fn cliEventLoop(modulePath:[]u8) -> i64 !io {
+  for true {
+    if !jsHostPrepare() { cliReportError(); ret -1 }
+    base := jsHostPushCallee(cliLoopHandle)
+    invoked := jsHostInvoke(base, 0, 0)
+    step := 0
+    if invoked { step = i64(jsCompletionNum()) }
+    finished := jsHostFinish(!invoked)
+    if !invoked || !finished {
+      // step == 2 path prints itself and returns normally;
+      // reaching here is an engine-level failure (unhandled
+      // rejection without a process listener, interrupt, OOM)
+      cliReportError()
+      ret -1
+    }
+    if step == 2 { ret -1 }
+    if len(modulePath) > 0 {
+      poll := jsModulePoll(modulePath)
+      if poll < 0 { cliReportError(); ret -1 }
+      if poll == 0 && step == 0 { ret 0 }
+      if poll != 0 && step == 0 { ret 1 }
+    } else if step == 0 {
+      ret 0
+    }
+  }
+  ret 0
+}
+
+fn cliFinish(ok:bool) -> i64 !io {
+  if !ok {
+    cliEmitExit()
+    ret 1
+  }
+  if cliEventLoop("") < 0 {
+    cliEmitExit()
+    ret 1
+  }
+  ret tok_cli_get_exit_code()
+}
+
+// A string literal that could be a module specifier: package
+// name / path characters only, no spaces or interpolation.
+fn cliPlausibleSpecifier(lit:[]u8) -> bool {
+  if len(lit) == 0 || len(lit) > 512 { ret false }
+  for i in 0..len(lit) {
+    c := lit[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') || c == '@' || c == '.' ||
+      c == '_' || c == '-' || c == '/' || c == ':' || c == '~'
+    if !ok { ret false }
+  }
+  ret true
+}
+
+// Prefetch the import graph: scan string literals, ask the
+// prelude resolver for each plausible specifier, define the
+// canonical module and alias the engine-resolved specifier to
+// it, then recurse into its source. The missing-specifier
+// retry in cliRunModuleHost is the backstop.
+fn cliPrefetchGraph(referrer:[]u8, src:[]u8, depth:i64) !io {
+  if depth > 64 { ret }
+  i := 0
+  for i < len(src) {
+    c := src[i]
+    if c == 39 || c == 34 || c == 96 {
+      j := i + 1
+      hasInterp := false
+      for j < len(src) && src[j] != c && src[j] != 10 {
+        if c == 96 && src[j] == '$' && j + 1 < len(src) &&
+           src[j + 1] == '{' { hasInterp = true }
+        j += 1
+      }
+      if j < len(src) && src[j] == c && j > i + 1 && !hasInterp {
+        lit := sub(src, i + 1, j)
+        if cliPlausibleSpecifier(lit) {
+          if cliCall(cliResolveHandle, 2, lit, referrer) &&
+             len(cliCallResult) > 0 {
+            resolved := cliCallResult
+            nl := -1
+            for k in 0..len(resolved) {
+              if resolved[k] == 10 { nl = k; break }
+            }
+            if nl > 0 {
+              spec := sub(resolved, 0, nl)
+              source := sub(resolved, nl + 1, len(resolved))
+              engineResolved := modResolve(internLit(referrer),
+                                            internLit(lit))
+              if engineResolved != 0 {
+                f := flattenStr(engineResolved)
+                rp := sub(bp, sOff[f], sOff[f] + sLen[f])
+                jsModuleAlias(rp, spec)
+              }
+              if modFind(internLit(spec)) < 0 {
+                jsModuleDefine(spec, source)
+                cliPrefetchGraph(spec, source, depth + 1)
+              }
+            }
+          }
+        }
+      }
+      i = j + 1
+      continue
+    }
+    i += 1
+  }
+}
+
+fn cliRunModuleHost(absPath:[]u8, src:[]u8) -> i64 !io {
+  if !cliCall(cliFileUrlHandle, 1, absPath, "") {
+    cliReportError()
+    ret 1
+  }
+  spec := cliCallResult
+  jsModuleDefine(spec, src)
+  cliPrefetchGraph(spec, src, 0)
+  for tries in 0..256 {
+    if jsModuleEval(spec) {
+      if cliEventLoop("") < 0 {
+        cliEmitExit()
+        ret 1
+      }
+      ret tok_cli_get_exit_code()
+    }
+    if jsModMissing != 0 {
+      f := flattenStr(jsModMissing)
+      missing := sub(bp, sOff[f], sOff[f] + sLen[f])
+      referrer := spec
+      if jsModMissingFrom != 0 {
+        rf := flattenStr(jsModMissingFrom)
+        referrer = sub(bp, sOff[rf], sOff[rf] + sLen[rf])
+      }
+      // copy out of the string pool before the host call
+      missingCopy := alloc(u8, len(missing))
+      for i in 0..len(missing) { missingCopy[i] = missing[i] }
+      referrerCopy := alloc(u8, len(referrer))
+      for i in 0..len(referrer) { referrerCopy[i] = referrer[i] }
+      if cliCall(cliResolveHandle, 2, missingCopy, referrerCopy) &&
+         len(cliCallResult) > 0 {
+        resolved := cliCallResult
+        nl := -1
+        for k in 0..len(resolved) {
+          if resolved[k] == 10 { nl = k; break }
+        }
+        if nl > 0 {
+          target := sub(resolved, 0, nl)
+          source := sub(resolved, nl + 1, len(resolved))
+          jsModuleAlias(missingCopy, target)
+          if modFind(internLit(target)) < 0 {
+            jsModuleDefine(target, source)
+            cliPrefetchGraph(target, source, 0)
+          }
+          continue
+        }
+      }
+    }
+    if jsLastErrorKind() == 6 {
+      // top-level await on a host event (timer/fetch): run
+      // the loop, polling the module between tasks
+      r := cliEventLoop(spec)
+      if r < 0 {
+        cliEmitExit()
+        ret 1
+      }
+      ret tok_cli_get_exit_code()
+    }
+    cliReportError()
+    cliEmitExit()
+    ret 1
+  }
+  eprint("tok-js: module graph too large\n")
+  ret 1
+}
+
+fn cliRunCjs(absPath:[]u8, src:[]u8) -> i64 !io {
+  if cliCall(cliFileUrlHandle, 1, absPath, "") {
+    cliPrefetchGraph(cliCallResult, src, 0)
+  }
+  if !cliCall(cliRunMainHandle, 1, absPath, "") {
+    cliReportError()
+    cliEmitExit()
+    ret 1
+  }
+  ret cliFinish(true)
+}
+
+fn cliRunEval(code:[]u8) -> i64 !io {
+  if cliCall(cliEvalReferrerHandle, 0, "", "") {
+    cliPrefetchGraph(cliCallResult, code, 0)
+  }
+  if !cliCall(cliRunEvalHandle, 1, code, "") {
+    cliReportError()
+    cliEmitExit()
+    ret 1
+  }
+  ret cliFinish(true)
+}
+
+fn cliEndsWith(path:[]u8, suffix:[]u8) -> bool {
+  if len(path) < len(suffix) { ret false }
+  off := len(path) - len(suffix)
+  for i in 0..len(suffix) {
+    if path[off + i] != suffix[i] { ret false }
+  }
+  ret true
+}
+
+fn main() -> i64 !io {
+  // TOK_JS_NO_JIT=1: interpreter only (the JIT emits x86-64;
+  // required on riscv64 and used by the differential tests to
+  // prove the interpreter path on x86-64)
+  envName := alloc(u8, 14)
+  srcName := "TOK_JS_NO_JIT"
+  for i in 0..13 { envName[i] = srcName[i] }
+  envName[13] = 0
+  envVal := getenv(addr(envName))
+  if envVal != 0 {
+    one := alloc(u8, 1)
+    memcpy(addr(one), envVal, 1)
+    if one[0] == '1' { jsSetJitEnabled(0) }
+  }
+  if nargs() < 2 {
+    print("tok-js 0.2.0 — usage: tok-js FILE.js|FILE.mjs|FILE.cjs | tok-js -e CODE [args...]\n")
+    ret 2
+  }
+  a1 := arg(1)
+  if (len(a1) == 9 && a1[0] == '-') ||
+     (len(a1) == 2 && a1[0] == '-' && a1[1] == 'v') {
+    print("tok-js 0.2.0\n")
+    ret 0
+  }
+  if len(a1) == 2 && a1[0] == '-' && a1[1] == 'e' {
+    if nargs() < 3 { eprint("tok-js: -e needs code\n"); ret 2 }
+    tok_cli_set_main("")
+    for i in 3..nargs() { tok_cli_add_arg(arg(i)) }
+    if !cliInstallRuntime() { ret 1 }
+    ret cliRunEval(arg(2))
+  }
+  if len(a1) >= 2 && a1[0] == '-' && a1[1] == '-' {
+    // --dump style legacy: dumpCode then run arg as code
+    dumpCode = 1
+    tok_cli_set_main("")
+    if !cliInstallRuntime() { ret 1 }
+    ret cliRunEval(arg(2))
+  }
+  if tok_cli_exists(a1) == 0 {
+    eprint("tok-js: cannot read "); eprint(a1); eprint("\n")
+    ret 1
+  }
+  data := readfile(a1)
+  absPath := cliAbsPath(a1)
+  tok_cli_set_main(absPath)
+  for i in 2..nargs() { tok_cli_add_arg(arg(i)) }
+  if !cliInstallRuntime() { ret 1 }
+  if cliEndsWith(a1, ".mjs") {
+    ret cliRunModuleHost(absPath, data)
+  }
+  if cliEndsWith(a1, ".cjs") {
+    ret cliRunCjs(absPath, data)
+  }
+  // a .js file using import/export syntax runs as a module
+  // (Node would need type:module; the CLI is lenient here)
+  if srcHasModuleSyntax(data) {
+    ret cliRunModuleHost(absPath, data)
+  }
+  ret cliRunCjs(absPath, data)
+}

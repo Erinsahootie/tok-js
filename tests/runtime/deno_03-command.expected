@@ -1,0 +1,9 @@
+command-proto constructor,output,outputSync,spawn
+output 0 true null hi cmd true
+outputSync 3 false o e
+env-cwd cmd-env|/tmp
+child true function function function
+child-out 0 piped-in
+child-status true 0 null
+kill false 143 SIGTERM
+missing NotFound Failed to spawn 'nonexistent-cmd-xyz-rt5': entity not found

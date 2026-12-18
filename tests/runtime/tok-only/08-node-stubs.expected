@@ -1,0 +1,10 @@
+child_process.spawn ERR_NOT_IMPLEMENTED
+net.createServer ERR_NOT_IMPLEMENTED
+http.createServer ERR_NOT_IMPLEMENTED
+https.createServer ERR_NOT_IMPLEMENTED
+crypto.createHash ERR_NOT_IMPLEMENTED
+worker_threads.Worker ERR_NOT_IMPLEMENTED
+fs.watch ERR_NOT_IMPLEMENTED
+vm.createContext ERR_NOT_IMPLEMENTED
+versions true
+require-esm ERR_REQUIRE_ESM

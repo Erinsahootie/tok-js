@@ -1,0 +1,17 @@
+readText hello deno
+readFile 104,101,108,108,111,32,100,101,110,111
+writeFile-read 1,2,255
+append hello deno!
+stat true false false 11 true number number false false
+stat-dir false true
+readDir bin.dat:true:false:false|hello.txt:true:false:false|sub:false:true:false
+readDirSync bin.dat,hello.txt,sub
+sync hello deno! 11
+copy hello deno!
+rename hello deno!
+realPath true
+notfound NotFound true No such file or directory (os error 2): readfile '/tmp/tok-rt5-deno/nope.txt'
+mkdir-exists AlreadyExists true
+remove-empty-dir removed
+removed NotFound
+makeTempDir true
