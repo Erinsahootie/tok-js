@@ -58,7 +58,16 @@ T_TDZ := 13
 // new.target pool; rest is scratch headroom).
 CAP_TOK := 262144
 CAP_AST := 262144
-CAP_CODE := 393216
+// CODE 393216 -> 524288 2026-12-18 (R17 tail): eager
+// DOM prelude families R6-R17 (trusted types, scheduler,
+// locks, Intl, WebTransport, GPU shape) exhausted the
+// pool before large page code (react_proof trap/timeout;
+// even R17 part 29 alone broke it, headroom was ~zero
+// after R16). +131072 ops costs ~4.5 MiB pools
+// (codeOp/codeArg/icShape/icSlot i64 + osr u8s), funded
+// by arena headroom. Families must still budget/split/
+// reuse helpers; this raise is not a licence to bloat.
+CAP_CODE := 524288
 CAP_STACK := 32768
 CAP_VAL := 1310720
 CAP_CELL := 524288
