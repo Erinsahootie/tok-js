@@ -1035,7 +1035,7 @@ Honest remaining gaps, and why they remain:
   1.31M values, 2M prop/element slots, 4M packed doubles,
   262k strings, 24 MiB string bytes, 131k envs, 1024 modules,
   16384 coroutines, 16384 functions, 393216 bytecode ops,
-  65536 shapes, 65536 symbols). Compile-time cap exhaustion
+  131072 shapes, 65536 symbols). Compile-time cap exhaustion
   is a structured parse error (`(tok-js pool cap)` marker,
   realm survives, host can deopt); live-set exhaustion after
   pressure GC is a catchable RangeError with the same marker

@@ -1,0 +1,3398 @@
+// tok-wasm: baseline WebAssembly JIT written in Tok
+// (Erin approved 2026-12-18; design + prototype proof in
+// scratch/wasm-jit/DESIGN.md). Consumes the flat serialized
+// validated IR the wasm_family.js serializer emits (IR v2,
+// layout documented there), range-checks it as untrusted,
+// and emits x86-64 stack-machine code into a W^X sealed
+// blob (tok_jit_alloc RW -> memcpy -> tok_jit_seal RX, the
+// js.tok JIT discipline). Canonical 8-byte slots: i32
+// sign-extended, i64 full, f32 bits in low 32, f64 bits,
+// funcref entry encoding (kind | index<<2 | sigId<<32).
+// Internal calling convention: status = fn(ctx, argsPtr,
+// resultsPtr); status 0 ok, else trap/host code mapped by
+// the family to the interpreter's exact trap messages.
+//
+// Scope: all MVP numeric, structured control incl.
+// br_table/block params+results/multi-value, locals
+// (incl. funcref), globals, direct calls, imports via
+// resumable host events, funcref tables + call_indirect +
+// table get/set/size/grow/fill/copy/init + elem.drop,
+// ref.null/is_null/func, linear memory load/store/size/
+// fill/copy/init/drop + grow via host event, data/elem
+// segments, start function, deadline tick host event.
+// Whole-module fallback with reason code (logged once per
+// module by the bridge, counted in stats): exceptions,
+// tail calls, externref/exnref types, ref-typed params/
+// results/globals, >4 memories/tables, size caps, bad IR.
+// The JS family stays API + validator + interpreter; this
+// file is `use`d from js.tok after the JS JIT/OSR section
+// and reached only through the __tokWasm builtin, so
+// QuickJS and JIT-disabled hosts never see it.
+//
+// State: compile scratch below is reused per module;
+// compiled modules (<=16) and live instances (<=64) sit in
+// fixed registry tables. Per-module/per-instance variable
+// data (segment bytes/items, globals, table entries,
+// native memories) is mmap'd via tok_wasm_mem_alloc and
+// freed on instance free / realm reset (wjReset, called
+// from jsReset + snapshot fixups; code blobs are freed by
+// tok_jit_free_all). Instance slots leak until reset if
+// the page drops the Instance (bounded, documented).
+extern fn tok_jit_supported() -> i64 !io
+extern fn tok_wasm_call(fnAddr:i64, ctx:i64, args:i64, results:i64) -> i64 !io
+extern fn tok_wasm_host_addr() -> i64 !io
+extern fn tok_wasm_mem_alloc(bytes:i64) -> i64 !io
+extern fn tok_wasm_mem_free(p:i64, bytes:i64) -> i64 !io
+extern fn tok_wasm_log(msg:[]u8) !io
+
+// reason codes (0 = compiled)
+WJ_OK := 0
+WJ_BAD_IR := 1       // truncated / bad magic / trailing fields
+WJ_RANGE := 2        // index/pc/arity out of range
+WJ_INELIG_IMPORT := 3
+WJ_INELIG_TABLE := 4 // tables, call_indirect, ref types/ops
+WJ_INELIG_EXC := 5   // exceptions, tail calls
+WJ_DISABLED := 6     // JIT master switch off / unsupported host
+WJ_CAP := 7          // size caps (DESIGN.md 4.8)
+WJ_BAD_OP := 8
+WJ_DEPTH := 9        // operand-stack depth inconsistency
+WJ_CODE_BIG := 10    // emitted code > 256 KiB emit buffer
+WJ_HOST := 11        // alloc/seal failure, unsupported host
+WJ_INELIG_INIT := 12 // unsupported global/data initializer
+
+wjReason := 0
+wjReasonPc := 0 - 1
+fn wjReasonStr(code:i64) -> []u8 {
+  if code == 0 { ret "ok" }
+  if code == 1 { ret "bad-ir" }
+  if code == 2 { ret "range" }
+  if code == 3 { ret "ineligible:import" }
+  if code == 4 { ret "ineligible:table/ref" }
+  if code == 5 { ret "ineligible:exception/tail-call" }
+  if code == 6 { ret "jit-disabled" }
+  if code == 7 { ret "cap-exceeded" }
+  if code == 8 { ret "bad-op" }
+  if code == 9 { ret "depth-mismatch" }
+  if code == 10 { ret "code-too-big" }
+  if code == 11 { ret "host" }
+  if code == 12 { ret "ineligible:initializer" }
+  ret "unknown"
+}
+// trap status -> interpreter-identical message (wasm_family
+// trap() strings; DESIGN.md 4.7 status table)
+fn wjTrapStr(status:i64) -> []u8 {
+  if status == 1 { ret "unreachable" }
+  if status == 2 { ret "out of bounds memory access" }
+  if status == 3 { ret "integer divide by zero" }
+  if status == 4 { ret "integer overflow" }
+  if status == 5 { ret "undefined element" }
+  if status == 6 { ret "uninitialized element" }
+  if status == 7 { ret "indirect call type mismatch" }
+  if status == 8 { ret "call stack exhausted" }
+  if status == 9 { ret "invalid conversion to integer" }
+  if status == 11 { ret "deadline interrupt" }
+  if status == 13 { ret "host error" }
+  if status == 20 { ret "data segment out of bounds" }
+  ret "host/internal error"
+}
+
+// ---- module state ----
+WJ_MAX_TYPES := 512
+WJ_MAX_FUNCS := 512
+WJ_MAX_GLOBALS := 1024
+WJ_MAX_LOCALS := 512
+WJ_MAX_DEPTH := 1024
+WJ_MAX_INSTRS := 65536
+WJ_MAX_SEGS := 256
+wjIrOff := 0
+wjIrN := 0
+wjCur := 0
+wjNTypes := 0
+wjTyNp := alloc(i64, 512)
+wjTyNr := alloc(i64, 512)
+wjTySig := alloc(i64, 512)
+wjTyRefPar := alloc(u8, 512)
+wjTyRefRes := alloc(u8, 512)
+wjNFuncs := 0
+wjImpFuncs := 0
+wjFnTy := alloc(i64, 512)
+wjFnDefined := alloc(i64, 512)
+wjFnIrStart := alloc(i64, 512)
+wjFnNInstr := alloc(i64, 512)
+wjFnNLoc := alloc(i64, 512)
+wjFnMaxDepth := alloc(i64, 512)
+wjFnScrP := alloc(i64, 512)
+wjFnScrR := alloc(i64, 512)
+wjFnEntryOff := alloc(i64, 512)
+wjFnAddr := alloc(i64, 512)
+wjNGlobals := 0
+wjGlobTy := alloc(i64, 1024)
+wjGlobMut := alloc(i64, 1024)
+wjGlobInitKind := alloc(i64, 1024)
+wjGlobInitLo := alloc(i64, 1024)
+wjGlobInitHi := alloc(i64, 1024)
+wjNMem := 0
+wjMemInit := alloc(i64, 4)
+wjMemMax := alloc(i64, 4)
+wjMemImported := alloc(i64, 4)
+wjNTables := 0
+wjTabElemTy := alloc(i64, 4)
+wjTabInit := alloc(i64, 4)
+wjTabMax := alloc(i64, 4)
+wjTabImported := alloc(i64, 4)
+wjStart := 0 - 1
+wjImpGlobals := 0
+wjNTags := 0
+wjNSegs := 0
+wjSegMode := alloc(i64, 256)
+wjSegMem := alloc(i64, 256)
+wjSegOffKind := alloc(i64, 256)
+wjSegOffVal := alloc(i64, 256)
+wjSegLen := alloc(i64, 256)
+wjSegBytes := alloc(i64, 256)
+wjNESegs := 0
+wjESegMode := alloc(i64, 256)
+wjESegTable := alloc(i64, 256)
+wjESegOffKind := alloc(i64, 256)
+wjESegOffVal := alloc(i64, 256)
+wjESegLen := alloc(i64, 256)
+wjESegItemsOff := alloc(i64, 256)
+wjESegItems := alloc(i64, 16384)
+wjESegItemsN := 0
+wjDepthCell := alloc(i64, 1)
+wjStackCell := alloc(i64, 1)
+
+// ---- signature interning (structural, for call_indirect) ----
+WJ_MAX_SIGS := 4096
+wjSigN := 0
+wjSigNp := alloc(u8, 4096)
+wjSigNr := alloc(u8, 4096)
+wjSigCodes := alloc(u8, 4096 * 64)
+wjSigScr := alloc(i64, 64)
+// intern codes[0..np) params + codes[np..np+nr) results;
+// returns sigId or -1 when the table is full
+fn wjInternSig(np:i64, nr:i64, codes:[]i64) -> i64 {
+  for id in 0..wjSigN {
+    if i64(wjSigNp[id]) != np || i64(wjSigNr[id]) != nr {
+      continue
+    }
+    same := 1
+    for i in 0..np + nr {
+      if i64(wjSigCodes[id * 64 + i]) != codes[i] {
+        same = 0
+      }
+    }
+    if same != 0 { ret id }
+  }
+  if wjSigN >= WJ_MAX_SIGS { ret 0 - 1 }
+  id := wjSigN
+  wjSigN += 1
+  wjSigNp[id] = u8(np)
+  wjSigNr[id] = u8(nr)
+  for i in 0..np + nr {
+    wjSigCodes[id * 64 + i] = u8(codes[i])
+  }
+  ret id
+}
+
+// ---- module registry (slot = moduleId - 1) ----
+WJ_MAX_MODULES := 16
+wjModUsed := alloc(u8, 16)
+wjModNFuncs := alloc(i64, 16)
+wjModImpFuncs := alloc(i64, 16)
+wjModNGlobals := alloc(i64, 16)
+wjModNMem := alloc(i64, 16)
+wjModNTables := alloc(i64, 16)
+wjModNSegs := alloc(i64, 16)
+wjModNESegs := alloc(i64, 16)
+wjModCodePtr := alloc(i64, 16)
+wjModCodeSize := alloc(i64, 16)
+wjModSegBytes := alloc(i64, 16)
+wjModSegBytesLen := alloc(i64, 16)
+wjModESegItems := alloc(i64, 16)
+wjModESegItemsLen := alloc(i64, 16)
+wjModFnAddr := alloc(i64, 16 * 512)
+wjModFnSig := alloc(i64, 16 * 512)
+wjModGlobTy := alloc(u8, 16 * 1024)
+wjModSegMode := alloc(u8, 16 * 256)
+wjModSegLen := alloc(i64, 16 * 256)
+wjModESegMode := alloc(u8, 16 * 256)
+wjModESegLen := alloc(i64, 16 * 256)
+
+// ---- instance registry (slot = instId - 1) ----
+// ctx slots: 0 magic, 1 depthPtr, 2 tickPtr (jsJitTicks),
+// 3 globalsPtr, 4..15 mem base/len/maxPages x4,
+// 16 hostAddr, 17 instId, 18 dataSegCtxPtr, 19 nDataSegs,
+// 20 trapPc, 21 moduleId, 22 elemSegCtxPtr,
+// 23 stackBytesPtr, 24 stackBudget, 25 funcAddrPtr,
+// 26..29 tableBase x4, 30..33 tableLen x4,
+// 34..37 tableMax x4 (-1 = none)
+WJ_MAX_INSTS := 64
+wjInstUsed := alloc(u8, 64)
+wjInstMod := alloc(i64, 64)
+wjInstCtx := alloc(i64, 64 * 48)
+wjInstGlobPtr := alloc(i64, 64)
+wjInstSegCtx := alloc(i64, 64)
+wjInstESegCtx := alloc(i64, 64)
+wjInstGlobVis := alloc(u8, 64 * 1024)
+wjInstMemVis := alloc(u8, 64 * 4)
+wjInstTabVis := alloc(u8, 64 * 4)
+// JS-side sync arrays (object ids, refreshed per top-level
+// call; rooted by the builtin arg stack while native code
+// runs, and by the family nat record between calls)
+wjInstHostTag := alloc(i64, 64)
+wjInstHostObj := alloc(i64, 64)
+wjInstGlobSync := alloc(i64, 64)
+wjInstMemArrs := alloc(i64, 64)
+wjInstTabArrs := alloc(i64, 64)
+wjInstHostArgs := alloc(i64, 64)
+wjInstHostRes := alloc(i64, 64)
+// bridge call scratch (sequential reuse is reentrancy-safe:
+// args are consumed into native slots before any host
+// callback can nest another bridge call)
+wjCallArgs := alloc(i64, 32)
+wjCallRes := alloc(i64, 32)
+// stats: 0 modules compiled, 1 instances created,
+// 2 native calls, 3 host events, 4 deopts, 5 last reason,
+// 6 traps, 7 sync bytes copied
+wjStats := alloc(i64, 8)
+
+fn wjFail(code:i64) -> i64 {
+  if wjReason == 0 { wjReason = code }
+  ret code
+}
+// next IR field, bounds-checked; sets reason on overrun
+fn wjNext() -> i64 {
+  if wjCur >= wjIrN { wjFail(WJ_BAD_IR); ret 0 }
+  v := i64(dv[wjIrOff + wjCur])
+  wjCur += 1
+  ret v
+}
+fn wjRange(v:i64, lo:i64, hi:i64) -> i64 {
+  if v < lo || v > hi { ret wjFail(WJ_RANGE) }
+  ret 0
+}
+
+// ---- emitter (gated: pass 1 validates/simulates only) ----
+// Emit buffer 4 MiB (was 256 KiB: tokc.wasm, a 271 KiB
+// module, deopted code-too-big and fell back to the
+// interpreter; arena raised 288 -> 320 MiB to fund this
+// + fixups, BSS-virtual until touched).
+wjBuf := alloc(u8, 4194304)
+wjN := 0
+wjEmit := 0
+wjFixPos := alloc(i64, 262144)
+wjFixKind := alloc(i64, 262144)
+wjFixTgt := alloc(i64, 262144)
+wjFixN := 0
+wjOff := alloc(i64, 65537)
+wjCurFunc := 0
+wjCurPc := 0
+wjEpiFixStart := 0
+
+fn eB(b:i64) {
+  if wjEmit == 0 { ret }
+  if wjN >= 4194304 { wjFail(WJ_CODE_BIG); ret }
+  wjBuf[wjN] = u8(b & 255)
+  wjN += 1
+}
+fn e32(v:i64) {
+  for i in 0..4 { eB((v >> (8 * i)) & 255) }
+}
+fn e64(v:i64) {
+  for i in 0..8 { eB((v >> (8 * i)) & 255) }
+}
+fn eMovAbs(reg:i64, imm:i64) { eB(72); eB(184 + reg); e64(imm) }
+// mov reg, [rbp+disp] / mov [rbp+disp], reg (64-bit)
+fn eLoadSlot(reg:i64, disp:i64) {
+  eB(72); eB(139); eB(133 + reg * 8); e32(disp)
+}
+fn eStoreSlot(disp:i64, reg:i64) {
+  eB(72); eB(137); eB(133 + reg * 8); e32(disp)
+}
+// 32-bit forms (load zero-extends)
+fn eLoadSlot32(reg:i64, disp:i64) {
+  eB(139); eB(133 + reg * 8); e32(disp)
+}
+fn eStoreSlot32(disp:i64, reg:i64) {
+  eB(137); eB(133 + reg * 8); e32(disp)
+}
+fn eLea(reg:i64, disp:i64) {
+  eB(72); eB(141); eB(133 + reg * 8); e32(disp)
+}
+// mov reg, [base+disp] 64-bit, low regs only
+fn eLoadMem(reg:i64, base:i64, disp:i64) {
+  eB(72); eB(139); eB(128 + reg * 8 + base); e32(disp)
+}
+fn eStoreMem(base:i64, disp:i64, reg:i64) {
+  eB(72); eB(137); eB(128 + reg * 8 + base); e32(disp)
+}
+// xmm slot access: sd (f64) and ss (f32), xmm0/xmm1 only
+fn eLoadXmm(reg:i64, disp:i64, is32:i64) {
+  if is32 != 0 { eB(243) } else { eB(242) }
+  eB(15); eB(16); eB(133 + reg * 8); e32(disp)
+}
+fn eStoreXmm(disp:i64, reg:i64, is32:i64) {
+  if is32 != 0 { eB(243) } else { eB(242) }
+  eB(15); eB(17); eB(133 + reg * 8); e32(disp)
+}
+fn eFix(kind:i64, tgt:i64) {
+  if wjEmit == 0 { ret }
+  if wjFixN >= 262144 { wjFail(WJ_CODE_BIG); ret }
+  wjFixPos[wjFixN] = wjN
+  wjFixKind[wjFixN] = kind
+  wjFixTgt[wjFixN] = tgt
+  wjFixN += 1
+  e32(0)
+}
+fn eJmpPc(pc:i64) { eB(233); eFix(0, pc) }
+fn eJccPc(cc:i64, pc:i64) { eB(15); eB(cc); eFix(0, pc) }
+fn eJmpEpi() { eB(233); eFix(2, 0) }
+fn eJccEpi(cc:i64) { eB(15); eB(cc); eFix(2, 0) }
+fn eJccLocal(cc:i64) -> i64 {
+  eB(15); eB(cc)
+  pos := wjN
+  e32(0)
+  if wjEmit == 0 { ret 0 - 1 }
+  ret pos
+}
+fn eJmpLocal() -> i64 {
+  eB(233)
+  pos := wjN
+  e32(0)
+  if wjEmit == 0 { ret 0 - 1 }
+  ret pos
+}
+fn ePatchLocal(pos:i64) {
+  if pos < 0 || wjEmit == 0 { ret }
+  rel := wjN - (pos + 4)
+  for k in 0..4 {
+    wjBuf[pos + k] = u8((rel >> (8 * k)) & 255)
+  }
+}
+fn ePatchAt(pos:i64, targetOff:i64) {
+  rel := targetOff - (pos + 4)
+  for k in 0..4 {
+    wjBuf[pos + k] = u8((rel >> (8 * k)) & 255)
+  }
+}
+// trap stub: record pc in ctx, status in eax, jmp epilogue
+fn eTrap(status:i64) {
+  eLoadSlot(1, 0 - 8)
+  eB(72); eB(199); eB(129); e32(160); e32(wjCurPc)
+  eB(184); e32(status)
+  eJmpEpi()
+}
+// host-event call: trampoline at ctx[16] with
+// (ctx, event, index, &scrArg0, &scrRes0); status in eax,
+// nonzero unwinds to the epilogue. indexReg >= 0 takes the
+// index from that register (call_indirect host entries).
+fn eHostCall(event:i64, index:i64, indexReg:i64) {
+  if indexReg >= 0 {
+    eB(72); eB(137); eB(194)
+  }
+  eLoadSlot(7, 0 - 8)
+  eB(190); e32(event)
+  if indexReg < 0 { eB(186); e32(index) }
+  eLea(1, wjScrArgDisp(0))
+  eB(76); eB(141); eB(133); e32(wjScrResDisp(0))
+  eLoadSlot(0, 0 - 8)
+  eLoadMem(0, 0, 128)
+  eB(255); eB(208)
+  eB(72); eB(133); eB(192)
+  eJccEpi(133)
+}
+// record host-call arity in ctx[38]/ctx[39] for dispatch
+fn eHostArity(np:i64, nr:i64) {
+  eLoadSlot(1, 0 - 8)
+  eB(72); eB(199); eB(129); e32(304); e32(np)
+  eB(72); eB(199); eB(129); e32(312); e32(nr)
+}
+// deadline tick on loop back-edge, chunked in ebx (js.tok
+// idiom); exhaustion routes through host event 3 so Tok
+// can check the wall clock / refill jsJitTicks / throw the
+// uncatchable interrupt (status 11 unwinds here).
+fn eTick() {
+  eB(255); eB(203)
+  ok := eJccLocal(143)
+  eLoadSlot(0, 0 - 8)
+  eLoadMem(0, 0, 16)
+  eB(72); eB(129); eB(40); e32(1024)
+  refill := eJccLocal(137)
+  eHostCall(3, 0, 0 - 1)
+  ePatchLocal(refill)
+  eB(187); e32(1024)
+  ePatchLocal(ok)
+}
+
+// ---- frame slots + operand-depth simulation ----
+wjDepth := 0
+wjCtrlN := 0
+wjCtrlKind := alloc(i64, 1025)
+wjCtrlHeight := alloc(i64, 1025)
+wjCtrlParams := alloc(i64, 1025)
+wjCtrlResults := alloc(i64, 1025)
+wjCtrlUnreach := alloc(i64, 1025)
+wjCtrlEntryUnreach := alloc(i64, 1025)
+wjCtrlElse := alloc(i64, 1025)
+
+fn wjLocalDisp(i:i64) -> i64 { ret 0 - 24 - i * 8 }
+fn wjStackDisp(d:i64) -> i64 {
+  ret 0 - 24 - (wjFnNLoc[wjCurFunc] + d) * 8
+}
+// Scratch arg/result slots ascend in memory (slot 0 at
+// the lowest address) so lea scrArgDisp(0) is a plain
+// i64 array for the callee/host: with descending slots
+// the array read back as [arg0, stackTop, ...] and every
+// multi-arg call permuted its arguments.
+fn wjScrArgDisp(i:i64) -> i64 {
+  base := wjFnNLoc[wjCurFunc] + wjFnMaxDepth[wjCurFunc] +
+          wjFnScrP[wjCurFunc] - 1
+  ret 0 - 24 - (base - i) * 8
+}
+fn wjScrResDisp(i:i64) -> i64 {
+  base := wjFnNLoc[wjCurFunc] + wjFnMaxDepth[wjCurFunc] +
+          wjFnScrP[wjCurFunc] + wjFnScrR[wjCurFunc] - 1
+  ret 0 - 24 - (base - i) * 8
+}
+fn wjCtrlTop() -> i64 { ret wjCtrlN - 1 }
+// ensure at least n values above current ctrl height;
+// in unreachable code materialize unknown operand slots
+fn wjEnsure(n:i64) -> i64 {
+  t := wjCtrlTop()
+  need := wjCtrlHeight[t] + n
+  if wjDepth < need {
+    if wjCtrlUnreach[t] != 0 {
+      wjDepth = need
+      if wjDepth > WJ_MAX_DEPTH { ret wjFail(WJ_CAP) }
+      if wjDepth > wjFnMaxDepth[wjCurFunc] && wjEmit == 0 {
+        wjFnMaxDepth[wjCurFunc] = wjDepth
+      }
+    } else {
+      ret wjFail(WJ_DEPTH)
+    }
+  }
+  ret 0
+}
+fn wjPushN(n:i64) -> i64 {
+  wjDepth += n
+  if wjDepth > WJ_MAX_DEPTH { ret wjFail(WJ_CAP) }
+  if wjEmit == 0 && wjDepth > wjFnMaxDepth[wjCurFunc] {
+    wjFnMaxDepth[wjCurFunc] = wjDepth
+  }
+  ret 0
+}
+// copy arity stack slots ending at depthEnd down to height
+fn eCopyToHeight(depthEnd:i64, height:i64, arity:i64) {
+  for i in 0..arity {
+    eLoadSlot(0, wjStackDisp(depthEnd - arity + i))
+    eStoreSlot(wjStackDisp(height + i), 0)
+  }
+}
+fn eCopyToResults(depthEnd:i64, arity:i64) {
+  if arity == 0 { ret }
+  eLoadSlot(1, 0 - 16)
+  for i in 0..arity {
+    eLoadSlot(0, wjStackDisp(depthEnd - arity + i))
+    eStoreMem(1, i * 8, 0)
+  }
+}
+fn eReturnCopy(depthEnd:i64, arity:i64) {
+  eCopyToResults(depthEnd, arity)
+  eB(49); eB(192)
+  eJmpEpi()
+}
+
+// ---- numeric emitters (depth already ensured by caller) ----
+// integer binop; kind: 0 add 1 sub 2 mul 3 and 4 or 5 xor
+// 6 shl 7 shr_u 8 shr_s 9 rotl 10 rotr
+fn eIntBin(kind:i64, is64:i64) {
+  d := wjDepth
+  if is64 != 0 {
+    eLoadSlot(0, wjStackDisp(d - 2))
+    eLoadSlot(1, wjStackDisp(d - 1))
+    eB(72)
+  } else {
+    eLoadSlot32(0, wjStackDisp(d - 2))
+    eLoadSlot32(1, wjStackDisp(d - 1))
+  }
+  if kind == 0 { eB(1); eB(200) }
+  if kind == 1 { eB(41); eB(200) }
+  if kind == 2 { eB(15); eB(175); eB(193) }
+  if kind == 3 { eB(33); eB(200) }
+  if kind == 4 { eB(9); eB(200) }
+  if kind == 5 { eB(49); eB(200) }
+  if kind == 6 { eB(211); eB(224) }
+  if kind == 7 { eB(211); eB(232) }
+  if kind == 8 { eB(211); eB(248) }
+  if kind == 9 { eB(211); eB(192) }
+  if kind == 10 { eB(211); eB(200) }
+  if is64 == 0 { eB(72); eB(99); eB(192) }
+  eStoreSlot(wjStackDisp(d - 2), 0)
+  wjDepth = d - 1
+}
+// div/rem; signed, isRem. Traps: zero -> 3, INT_MIN/-1 -> 4
+// (rem yields 0 there instead).
+fn eIntDivRem(is64:i64, signed:i64, isRem:i64) {
+  d := wjDepth
+  if is64 != 0 {
+    eLoadSlot(0, wjStackDisp(d - 2))
+    eLoadSlot(1, wjStackDisp(d - 1))
+    eB(72); eB(133); eB(201)
+  } else {
+    eLoadSlot32(0, wjStackDisp(d - 2))
+    eLoadSlot32(1, wjStackDisp(d - 1))
+    eB(133); eB(201)
+  }
+  nz := eJccLocal(133)
+  eTrap(3)
+  ePatchLocal(nz)
+  done := 0 - 1
+  notNeg := 0 - 1
+  notMin := 0 - 1
+  if signed != 0 {
+    if is64 != 0 {
+      eB(72); eB(131); eB(249); eB(255)
+      notNeg = eJccLocal(133)
+      eMovAbs(2, 0 - 9223372036854775807 - 1)
+      eB(72); eB(57); eB(208)
+      notMin = eJccLocal(133)
+    } else {
+      eB(131); eB(249); eB(255)
+      notNeg = eJccLocal(133)
+      eB(61); e32(0 - 2147483647 - 1)
+      notMin = eJccLocal(133)
+    }
+    if isRem != 0 {
+      eB(49); eB(192)
+      done = eJmpLocal()
+    } else {
+      eTrap(4)
+    }
+    ePatchLocal(notNeg)
+    ePatchLocal(notMin)
+  }
+  if is64 != 0 {
+    if signed != 0 {
+      eB(72); eB(153)
+      eB(72); eB(247); eB(249)
+    } else {
+      eB(49); eB(210)
+      eB(72); eB(247); eB(241)
+    }
+  } else {
+    if signed != 0 {
+      eB(153)
+      eB(247); eB(249)
+    } else {
+      eB(49); eB(210)
+      eB(247); eB(241)
+    }
+  }
+  if isRem != 0 {
+    if is64 != 0 { eB(72); eB(137); eB(208) }
+    else { eB(137); eB(208) }
+  }
+  if is64 == 0 { eB(72); eB(99); eB(192) }
+  ePatchLocal(done)
+  eStoreSlot(wjStackDisp(d - 2), 0)
+  wjDepth = d - 1
+}
+// integer compare, ccIdx 0..9 = eq ne lt_s lt_u gt_s gt_u
+// le_s le_u ge_s ge_u
+fn eIntCmp(ccIdx:i64, is64:i64) {
+  d := wjDepth
+  if is64 != 0 {
+    eLoadSlot(0, wjStackDisp(d - 2))
+    eLoadSlot(1, wjStackDisp(d - 1))
+    eB(72); eB(57); eB(200)
+  } else {
+    eLoadSlot32(0, wjStackDisp(d - 2))
+    eLoadSlot32(1, wjStackDisp(d - 1))
+    eB(57); eB(200)
+  }
+  cc := 148
+  if ccIdx == 1 { cc = 149 }
+  if ccIdx == 2 { cc = 156 }
+  if ccIdx == 3 { cc = 146 }
+  if ccIdx == 4 { cc = 159 }
+  if ccIdx == 5 { cc = 151 }
+  if ccIdx == 6 { cc = 158 }
+  if ccIdx == 7 { cc = 150 }
+  if ccIdx == 8 { cc = 157 }
+  if ccIdx == 9 { cc = 147 }
+  eB(15); eB(cc); eB(192)
+  eB(15); eB(182); eB(192)
+  eStoreSlot(wjStackDisp(d - 2), 0)
+  wjDepth = d - 1
+}
+fn eEqz(is64:i64) {
+  d := wjDepth
+  if is64 != 0 {
+    eLoadSlot(0, wjStackDisp(d - 1))
+    eB(72); eB(133); eB(192)
+  } else {
+    eLoadSlot32(0, wjStackDisp(d - 1))
+    eB(133); eB(192)
+  }
+  eB(15); eB(148); eB(192)
+  eB(15); eB(182); eB(192)
+  eStoreSlot(wjStackDisp(d - 1), 0)
+}
+// clz/ctz/popcnt; kind 0,1,2
+fn eBitCount(kind:i64, is64:i64) {
+  d := wjDepth
+  if is64 != 0 { eLoadSlot(0, wjStackDisp(d - 1)) }
+  else { eLoadSlot32(0, wjStackDisp(d - 1)) }
+  if kind == 2 {
+    // software popcnt (no POPCNT CPUID assumption, DESIGN 4.7)
+    if is64 != 0 {
+      eB(72); eB(137); eB(193)
+      eB(72); eB(193); eB(233); eB(1)
+      eMovAbs(2, 6148914691236517205)
+      eB(72); eB(33); eB(209)
+      eB(72); eB(41); eB(200)
+      eB(72); eB(137); eB(193)
+      eB(72); eB(193); eB(233); eB(2)
+      eMovAbs(2, 3689348814741910323)
+      eB(72); eB(33); eB(209)
+      eB(72); eB(33); eB(208)
+      eB(72); eB(1); eB(200)
+      eB(72); eB(137); eB(193)
+      eB(72); eB(193); eB(233); eB(4)
+      eB(72); eB(1); eB(200)
+      eMovAbs(2, 1085102592571150095)
+      eB(72); eB(33); eB(208)
+      eMovAbs(1, 72340172838076673)
+      eB(72); eB(15); eB(175); eB(193)
+      eB(72); eB(193); eB(232); eB(56)
+    } else {
+      eB(137); eB(193)
+      eB(193); eB(233); eB(1)
+      eB(129); eB(225); e32(1431655765)
+      eB(41); eB(200)
+      eB(137); eB(193)
+      eB(193); eB(233); eB(2)
+      eB(129); eB(225); e32(858993459)
+      eB(37); e32(858993459)
+      eB(1); eB(200)
+      eB(137); eB(193)
+      eB(193); eB(233); eB(4)
+      eB(1); eB(200)
+      eB(37); e32(252645135)
+      eB(105); eB(192); e32(16843009)
+      eB(193); eB(232); eB(24)
+      eB(72); eB(99); eB(192)
+    }
+    eStoreSlot(wjStackDisp(d - 1), 0)
+    ret
+  }
+  if is64 != 0 { eB(72); eB(133); eB(192) }
+  else { eB(133); eB(192) }
+  nz := eJccLocal(133)
+  if is64 != 0 { eB(184); e32(64) }
+  else { eB(184); e32(32) }
+  done := eJmpLocal()
+  ePatchLocal(nz)
+  if kind == 0 {
+    if is64 != 0 {
+      eB(72); eB(15); eB(189); eB(200)
+      eB(184); e32(63)
+      eB(72); eB(41); eB(200)
+    } else {
+      eB(15); eB(189); eB(200)
+      eB(184); e32(31)
+      eB(41); eB(200)
+      eB(72); eB(99); eB(192)
+    }
+  } else {
+    if is64 != 0 { eB(72); eB(15); eB(188); eB(192) }
+    else {
+      eB(15); eB(188); eB(192)
+      eB(72); eB(99); eB(192)
+    }
+  }
+  ePatchLocal(done)
+  eStoreSlot(wjStackDisp(d - 1), 0)
+}
+
+// float binop kind 0 add 1 sub 2 mul 3 div; is32 selects ss
+fn eFloatBin(kind:i64, is32:i64) {
+  d := wjDepth
+  eLoadXmm(0, wjStackDisp(d - 2), is32)
+  eLoadXmm(1, wjStackDisp(d - 1), is32)
+  if is32 != 0 { eB(243) } else { eB(242) }
+  eB(15)
+  if kind == 0 { eB(88) }
+  if kind == 1 { eB(92) }
+  if kind == 2 { eB(89) }
+  if kind == 3 { eB(94) }
+  eB(193)
+  if is32 != 0 {
+    eB(102); eB(15); eB(126); eB(192)
+    eStoreSlot(wjStackDisp(d - 2), 0)
+  } else {
+    eStoreXmm(wjStackDisp(d - 2), 0, 0)
+  }
+  wjDepth = d - 1
+}
+// float compare ccIdx 0 eq 1 ne 2 lt 3 gt 4 le 5 ge
+// (comisd/comiss: unordered sets CF+PF+ZF)
+fn eFloatCmp(ccIdx:i64, is32:i64) {
+  d := wjDepth
+  eLoadXmm(0, wjStackDisp(d - 2), is32)
+  eLoadXmm(1, wjStackDisp(d - 1), is32)
+  if is32 == 0 { eB(102) }
+  eB(15); eB(47); eB(193)
+  if ccIdx == 0 {
+    eB(15); eB(148); eB(192)
+    eB(15); eB(155); eB(193)
+    eB(32); eB(200)
+  }
+  if ccIdx == 1 {
+    eB(15); eB(149); eB(192)
+    eB(15); eB(154); eB(193)
+    eB(8); eB(200)
+  }
+  if ccIdx == 2 {
+    eB(15); eB(146); eB(192)
+    eB(15); eB(155); eB(193)
+    eB(32); eB(200)
+  }
+  if ccIdx == 3 { eB(15); eB(151); eB(192) }
+  if ccIdx == 4 {
+    eB(15); eB(150); eB(192)
+    eB(15); eB(155); eB(193)
+    eB(32); eB(200)
+  }
+  if ccIdx == 5 { eB(15); eB(147); eB(192) }
+  eB(15); eB(182); eB(192)
+  eStoreSlot(wjStackDisp(d - 2), 0)
+  wjDepth = d - 1
+}
+// float unary kind 0 abs 1 neg 2 ceil 3 floor 4 trunc
+// 5 nearest 6 sqrt
+fn eFloatUn(kind:i64, is32:i64) {
+  d := wjDepth
+  eLoadXmm(0, wjStackDisp(d - 1), is32)
+  if kind == 0 || kind == 1 {
+    if is32 != 0 {
+      if kind == 0 { eB(184); e32(2147483647) }
+      else { eB(184); e32(0 - 2147483647 - 1) }
+    } else {
+      if kind == 0 { eMovAbs(0, 9223372036854775807) }
+      else { eMovAbs(0, 0 - 9223372036854775807 - 1) }
+    }
+    eB(102); eB(72); eB(15); eB(110); eB(200)
+    if kind == 0 { eB(15); eB(84); eB(193) }
+    else { eB(15); eB(87); eB(193) }
+  }
+  if kind >= 2 && kind <= 5 {
+    imm := 8
+    if kind == 2 { imm = 10 }
+    if kind == 3 { imm = 9 }
+    if kind == 4 { imm = 11 }
+    if is32 != 0 {
+      eB(102); eB(15); eB(58); eB(10); eB(192); eB(imm)
+    } else {
+      eB(102); eB(15); eB(58); eB(11); eB(192); eB(imm)
+    }
+  }
+  if kind == 6 {
+    if is32 != 0 { eB(243) } else { eB(242) }
+    eB(15); eB(81); eB(192)
+  }
+  if is32 != 0 {
+    eB(102); eB(15); eB(126); eB(192)
+    eStoreSlot(wjStackDisp(d - 1), 0)
+  } else {
+    eStoreXmm(wjStackDisp(d - 1), 0, 0)
+  }
+}
+// min/max (isMax) + copysign (kind 2): NaN-propagating,
+// signed-zero correct. min/max via comisd branches; equal
+// case bitwise AND gives -0 for min(+0,-0) and +0 for
+// max(+0,-0) alike.
+fn eFloatMinMaxCopy(kind:i64, is32:i64) {
+  d := wjDepth
+  if kind == 2 {
+    eLoadXmm(0, wjStackDisp(d - 2), is32)
+    eLoadXmm(1, wjStackDisp(d - 1), is32)
+    if is32 != 0 {
+      eB(184); e32(2147483647)
+    } else {
+      eMovAbs(0, 9223372036854775807)
+    }
+    eB(102); eB(72); eB(15); eB(110); eB(208)
+    eB(15); eB(84); eB(194)
+    if is32 != 0 {
+      eB(184); e32(0 - 2147483647 - 1)
+    } else {
+      eMovAbs(0, 0 - 9223372036854775807 - 1)
+    }
+    eB(102); eB(72); eB(15); eB(110); eB(208)
+    eB(15); eB(84); eB(202)
+    eB(15); eB(86); eB(193)
+  } else {
+    eLoadXmm(0, wjStackDisp(d - 2), is32)
+    eLoadXmm(1, wjStackDisp(d - 1), is32)
+    if is32 == 0 { eB(102) }
+    eB(15); eB(47); eB(193)
+    unordered := eJccLocal(138)
+    takeA := 0 - 1
+    takeB := 0 - 1
+    if kind == 0 {
+      takeA = eJccLocal(130)
+      takeB = eJccLocal(135)
+    } else {
+      takeA = eJccLocal(135)
+      takeB = eJccLocal(130)
+    }
+    // equal: min -> a OR b (-0 wins), max -> a AND b (+0 wins)
+    if is32 != 0 {
+      eB(102); eB(15); eB(126); eB(192)
+      eB(102); eB(15); eB(126); eB(201)
+      if kind == 0 { eB(9); eB(200) } else { eB(33); eB(200) }
+      eB(102); eB(15); eB(110); eB(192)
+    } else {
+      eB(102); eB(72); eB(15); eB(126); eB(192)
+      eB(102); eB(72); eB(15); eB(126); eB(201)
+      if kind == 0 { eB(72); eB(9); eB(200) }
+      else { eB(72); eB(33); eB(200) }
+      eB(102); eB(72); eB(15); eB(110); eB(192)
+    }
+    doneEq := eJmpLocal()
+    ePatchLocal(takeB)
+    if is32 != 0 { eB(243) } else { eB(242) }
+    eB(15); eB(16); eB(193)
+    doneB := eJmpLocal()
+    ePatchLocal(takeA)
+    doneA := eJmpLocal()
+    ePatchLocal(unordered)
+    if is32 != 0 { eB(243) } else { eB(242) }
+    eB(15); eB(88); eB(193)
+    ePatchLocal(doneEq)
+    ePatchLocal(doneB)
+    ePatchLocal(doneA)
+  }
+  if is32 != 0 {
+    eB(102); eB(15); eB(126); eB(192)
+    eStoreSlot(wjStackDisp(d - 2), 0)
+  } else {
+    eStoreXmm(wjStackDisp(d - 2), 0, 0)
+  }
+  wjDepth = d - 1
+}
+fn eConstXmm1(bits:i64) {
+  eMovAbs(0, bits)
+  eB(102); eB(72); eB(15); eB(110); eB(200)
+}
+// float -> int trunc (trapping or saturating). Source is
+// promoted f32->f64 first (exact), bounds checked in f64.
+fn eTrunc(src32:i64, dst64:i64, signed:i64, saturate:i64) {
+  d := wjDepth
+  eLoadXmm(0, wjStackDisp(d - 1), src32)
+  if src32 != 0 { eB(243); eB(15); eB(90); eB(192) }
+  eB(102); eB(15); eB(47); eB(192)
+  notNan := eJccLocal(139)
+  doneNan := 0 - 1
+  if saturate != 0 {
+    eB(49); eB(192)
+    doneNan = eJmpLocal()
+  } else {
+    eTrap(9)
+  }
+  ePatchLocal(notNan)
+  // bound constants + bad-condition cc (x in xmm0)
+  loBits := 0
+  hiBits := 0
+  loCc := 134
+  if dst64 == 0 && signed != 0 {
+    loBits = 0 - 4476578029604175872
+    hiBits = 4746794007248502784
+    loCc = 134
+  }
+  if dst64 == 0 && signed == 0 {
+    loBits = 0 - 4616189618054758400
+    hiBits = 4751297606875873280
+    loCc = 134
+  }
+  if dst64 != 0 && signed != 0 {
+    loBits = 0 - 4332462841530417152
+    hiBits = 4890909195324358656
+    loCc = 130
+  }
+  if dst64 != 0 && signed == 0 {
+    loBits = 0 - 4616189618054758400
+    hiBits = 4895412794951729152
+    loCc = 134
+  }
+  eConstXmm1(loBits)
+  eB(102); eB(15); eB(47); eB(193)
+  badLo := eJccLocal(loCc)
+  eConstXmm1(hiBits)
+  eB(102); eB(15); eB(47); eB(193)
+  badHi := eJccLocal(131)
+  // convert (in range)
+  if dst64 == 0 && signed != 0 {
+    eB(242); eB(15); eB(44); eB(192)
+    eB(72); eB(99); eB(192)
+  }
+  if dst64 == 0 && signed == 0 {
+    eConstXmm1(4746794007248502784)
+    eB(102); eB(15); eB(47); eB(193)
+    big := eJccLocal(131)
+    eB(242); eB(15); eB(44); eB(192)
+    eB(72); eB(99); eB(192)
+    doneSmall := eJmpLocal()
+    ePatchLocal(big)
+    eB(242); eB(15); eB(92); eB(193)
+    eB(242); eB(15); eB(44); eB(192)
+    eB(53); e32(0 - 2147483647 - 1)
+    eB(72); eB(99); eB(192)
+    ePatchLocal(doneSmall)
+  }
+  if dst64 != 0 && signed != 0 {
+    eB(242); eB(72); eB(15); eB(44); eB(192)
+  }
+  if dst64 != 0 && signed == 0 {
+    eConstXmm1(4890909195324358656)
+    eB(102); eB(15); eB(47); eB(193)
+    big := eJccLocal(131)
+    eB(242); eB(72); eB(15); eB(44); eB(192)
+    doneSmall := eJmpLocal()
+    ePatchLocal(big)
+    eB(242); eB(15); eB(92); eB(193)
+    eB(242); eB(72); eB(15); eB(44); eB(192)
+    eMovAbs(1, 0 - 9223372036854775807 - 1)
+    eB(72); eB(9); eB(200)
+    ePatchLocal(doneSmall)
+  }
+  doneOk := eJmpLocal()
+  ePatchLocal(badLo)
+  doneLo := 0 - 1
+  if saturate != 0 {
+    if dst64 == 0 && signed != 0 {
+      eB(184); e32(0 - 2147483647 - 1)
+      eB(72); eB(99); eB(192)
+    }
+    if dst64 == 0 && signed == 0 { eB(49); eB(192) }
+    if dst64 != 0 && signed != 0 {
+      eMovAbs(0, 0 - 9223372036854775807 - 1)
+    }
+    if dst64 != 0 && signed == 0 { eB(49); eB(192) }
+    doneLo = eJmpLocal()
+  } else {
+    eTrap(4)
+  }
+  ePatchLocal(badHi)
+  doneHi := 0 - 1
+  if saturate != 0 {
+    if dst64 == 0 && signed != 0 {
+      eB(184); e32(2147483647)
+      eB(72); eB(99); eB(192)
+    }
+    if dst64 == 0 && signed == 0 {
+      eB(184); e32(0 - 1)
+      eB(72); eB(99); eB(192)
+    }
+    if dst64 != 0 && signed != 0 {
+      eMovAbs(0, 9223372036854775807)
+    }
+    if dst64 != 0 && signed == 0 {
+      eB(72); eB(199); eB(192); e32(0 - 1)
+    }
+    doneHi = eJmpLocal()
+  } else {
+    eTrap(4)
+  }
+  ePatchLocal(doneNan)
+  ePatchLocal(doneOk)
+  ePatchLocal(doneLo)
+  ePatchLocal(doneHi)
+  eStoreSlot(wjStackDisp(d - 1), 0)
+}
+// int -> float convert; src64, signed, dst32
+fn eIntToFloat(src64:i64, signed:i64, dst32:i64) {
+  d := wjDepth
+  if src64 == 0 {
+    if signed != 0 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      if dst32 != 0 { eB(243) } else { eB(242) }
+      eB(15); eB(42); eB(192)
+    } else {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      if dst32 != 0 { eB(243) } else { eB(242) }
+      eB(72); eB(15); eB(42); eB(192)
+    }
+  } else {
+    eLoadSlot(0, wjStackDisp(d - 1))
+    if signed != 0 {
+      if dst32 != 0 { eB(243) } else { eB(242) }
+      eB(72); eB(15); eB(42); eB(192)
+    } else {
+      eB(72); eB(133); eB(192)
+      nonNeg := eJccLocal(137)
+      eB(72); eB(137); eB(193)
+      eB(72); eB(193); eB(233); eB(1)
+      eB(72); eB(131); eB(224); eB(1)
+      eB(72); eB(9); eB(193)
+      if dst32 != 0 { eB(243) } else { eB(242) }
+      eB(72); eB(15); eB(42); eB(193)
+      if dst32 != 0 { eB(243) } else { eB(242) }
+      eB(15); eB(88); eB(192)
+      done := eJmpLocal()
+      ePatchLocal(nonNeg)
+      if dst32 != 0 { eB(243) } else { eB(242) }
+      eB(72); eB(15); eB(42); eB(192)
+      ePatchLocal(done)
+    }
+  }
+  if dst32 != 0 {
+    eB(102); eB(15); eB(126); eB(192)
+    eStoreSlot(wjStackDisp(d - 1), 0)
+  } else {
+    eStoreXmm(wjStackDisp(d - 1), 0, 0)
+  }
+}
+
+// ---- memory emitters ----
+// rcx = memBase + addr (addr slot at depth dAddr), bounds
+// checked addr+width <= memLen, trap 2. Clobbers rax/rcx/rdx.
+fn eMemAddr(memIdx:i64, offset:i64, width:i64, dAddr:i64) {
+  eLoadSlot32(0, wjStackDisp(dAddr))
+  if offset != 0 {
+    eB(185); e32(offset)
+    eB(72); eB(1); eB(200)
+  }
+  eB(72); eB(141); eB(80); eB(width)
+  eLoadSlot(1, 0 - 8)
+  eLoadMem(1, 1, (5 + memIdx * 3) * 8)
+  eB(72); eB(57); eB(202)
+  ok := eJccLocal(134)
+  eTrap(2)
+  ePatchLocal(ok)
+  eLoadSlot(1, 0 - 8)
+  eLoadMem(1, 1, (4 + memIdx * 3) * 8)
+  eB(72); eB(1); eB(193)
+}
+fn eLoad(op:i64, offset:i64, memIdx:i64) {
+  d := wjDepth
+  width := 4
+  if op == 41 || op == 43 { width = 8 }
+  if op >= 44 && op <= 49 { width = 1 }
+  if op == 46 || op == 47 || op == 50 || op == 51 { width = 2 }
+  if op == 52 || op == 53 { width = 4 }
+  if op == 48 || op == 49 { width = 1 }
+  eMemAddr(memIdx, offset, width, d - 1)
+  if width == 8 {
+    eB(72); eB(139); eB(1)
+  }
+  if width == 4 {
+    if op == 52 { eB(72); eB(99); eB(1) }
+    else { eB(139); eB(1) }
+  }
+  if width == 2 {
+    if op == 46 || op == 50 { eB(15); eB(191); eB(1) }
+    else { eB(15); eB(183); eB(1) }
+  }
+  if width == 1 {
+    if op == 44 || op == 48 { eB(15); eB(190); eB(1) }
+    else { eB(15); eB(182); eB(1) }
+  }
+  // normalize i32 results sign-extended, i64 sub-64 signed too
+  if op == 40 || op == 44 || op == 45 || op == 46 ||
+     op == 47 || op == 48 || op == 50 {
+    eB(72); eB(99); eB(192)
+  }
+  eStoreSlot(wjStackDisp(d - 1), 0)
+}
+fn eStore(op:i64, offset:i64, memIdx:i64) {
+  d := wjDepth
+  width := 4
+  if op == 55 || op == 57 { width = 8 }
+  if op == 58 || op == 60 { width = 1 }
+  if op == 59 || op == 61 { width = 2 }
+  eMemAddr(memIdx, offset, width, d - 2)
+  eLoadSlot(2, wjStackDisp(d - 1))
+  if width == 1 { eB(136); eB(17) }
+  if width == 2 { eB(102); eB(137); eB(17) }
+  if width == 4 { eB(137); eB(17) }
+  if width == 8 { eB(72); eB(137); eB(17) }
+  wjDepth = d - 2
+}
+// bulk ops stash operands in call-scratch slots 0,1,2
+fn eBulkStash() {
+  d := wjDepth
+  for i in 0..3 {
+    eLoadSlot(0, wjStackDisp(d - 3 + i))
+    eStoreSlot(wjScrArgDisp(i), 0)
+  }
+}
+// bounds: scratch[dstScr] + scratch[2] <= memLen[memIdx]
+fn eBulkBounds(memIdx:i64, dstScr:i64) {
+  eLoadSlot32(0, wjScrArgDisp(dstScr))
+  eLoadSlot32(1, wjScrArgDisp(2))
+  eB(72); eB(137); eB(194)
+  eB(72); eB(1); eB(202)
+  eLoadSlot(1, 0 - 8)
+  eLoadMem(1, 1, (5 + memIdx * 3) * 8)
+  eB(72); eB(57); eB(202)
+  ok := eJccLocal(134)
+  eTrap(2)
+  ePatchLocal(ok)
+}
+fn eMemBaseToRdi(memIdx:i64, dstScr:i64) {
+  eLoadSlot(1, 0 - 8)
+  eB(72); eB(139); eB(185); e32((4 + memIdx * 3) * 8)
+  eLoadSlot32(0, wjScrArgDisp(dstScr))
+  eB(72); eB(1); eB(199)
+}
+fn eBulk(kind:i64, a:i64, b:i64) {
+  // kind 0 fill(mem=a) 1 copy(dst=a,src=b) 2 init(seg=a,mem=b)
+  eBulkStash()
+  if kind == 0 {
+    eBulkBounds(a, 0)
+    eMemBaseToRdi(a, 0)
+    eLoadSlot32(0, wjScrArgDisp(1))
+    eLoadSlot32(1, wjScrArgDisp(2))
+    eB(252)
+    eB(243); eB(170)
+  }
+  if kind == 1 {
+    eBulkBounds(a, 0)
+    eBulkBounds(b, 1)
+    eMemBaseToRdi(a, 0)
+    eLoadSlot(1, 0 - 8)
+    eB(72); eB(139); eB(177); e32((4 + b * 3) * 8)
+    eLoadSlot32(0, wjScrArgDisp(1))
+    eB(72); eB(1); eB(198)
+    eLoadSlot32(1, wjScrArgDisp(2))
+    eB(72); eB(57); eB(247)
+    fwd := eJccLocal(134)
+    eB(253)
+    eB(72); eB(141); eB(124); eB(15); eB(255)
+    eB(72); eB(141); eB(116); eB(14); eB(255)
+    eB(243); eB(164)
+    eB(252)
+    done := eJmpLocal()
+    ePatchLocal(fwd)
+    eB(252)
+    eB(243); eB(164)
+    ePatchLocal(done)
+  }
+  if kind == 2 {
+    eBulkBounds(b, 0)
+    // segment bounds: src + n <= effective seg len
+    eLoadSlot32(0, wjScrArgDisp(1))
+    eLoadSlot32(1, wjScrArgDisp(2))
+    eB(72); eB(137); eB(194)
+    eB(72); eB(1); eB(202)
+    eLoadSlot(1, 0 - 8)
+    eLoadMem(1, 1, 144)
+    eLoadMem(1, 1, a * 24 + 8)
+    eLoadSlot(0, 0 - 8)
+    eLoadMem(0, 0, 144)
+    eB(72); eB(131); eB(184); e32(a * 24 + 16); eB(0)
+    notDropped := eJccLocal(132)
+    eB(49); eB(201)
+    ePatchLocal(notDropped)
+    eB(72); eB(57); eB(202)
+    ok := eJccLocal(134)
+    eTrap(2)
+    ePatchLocal(ok)
+    eMemBaseToRdi(b, 0)
+    eLoadSlot(1, 0 - 8)
+    eLoadMem(1, 1, 144)
+    eB(72); eB(139); eB(177); e32(a * 24)
+    eLoadSlot32(0, wjScrArgDisp(1))
+    eB(72); eB(1); eB(198)
+    eLoadSlot32(1, wjScrArgDisp(2))
+    eB(252)
+    eB(243); eB(164)
+  }
+  wjDepth -= 3
+}
+
+// ---- instruction walk: pass 1 validate+simulate (emit=0),
+// pass 2 emit (emit=1). Same code path, emitter gated. ----
+wjBrTo := alloc(i64, 4096)
+wjBrHeight := alloc(i64, 4096)
+wjBrArity := alloc(i64, 4096)
+wjBrKind := alloc(i64, 4096)
+
+fn wjBinKind(off:i64) -> i64 {
+  // op offset within i32/i64 binop block (div/rem excluded)
+  if off == 0 { ret 0 }
+  if off == 1 { ret 1 }
+  if off == 2 { ret 2 }
+  if off == 7 { ret 3 }
+  if off == 8 { ret 4 }
+  if off == 9 { ret 5 }
+  if off == 10 { ret 6 }
+  if off == 12 { ret 7 }
+  if off == 11 { ret 8 }
+  if off == 13 { ret 9 }
+  ret 10
+}
+fn wjNumeric(op:i64) -> i64 {
+  if op == 69 { wjEnsure(1); eEqz(0); ret 1 }
+  if op >= 70 && op <= 79 {
+    wjEnsure(2); eIntCmp(op - 70, 0); ret 1
+  }
+  if op == 80 { wjEnsure(1); eEqz(1); ret 1 }
+  if op >= 81 && op <= 90 {
+    wjEnsure(2); eIntCmp(op - 81, 1); ret 1
+  }
+  if op >= 91 && op <= 96 {
+    wjEnsure(2); eFloatCmp(op - 91, 1); ret 1
+  }
+  if op >= 97 && op <= 102 {
+    wjEnsure(2); eFloatCmp(op - 97, 0); ret 1
+  }
+  if op >= 103 && op <= 105 {
+    wjEnsure(1); eBitCount(op - 103, 0); ret 1
+  }
+  if op >= 106 && op <= 120 {
+    wjEnsure(2)
+    off := op - 106
+    if off >= 3 && off <= 6 {
+      eIntDivRem(0, off % 2, (off - 3) / 2)
+    } else { eIntBin(wjBinKind(off), 0) }
+    ret 1
+  }
+  if op >= 121 && op <= 123 {
+    wjEnsure(1); eBitCount(op - 121, 1); ret 1
+  }
+  if op >= 124 && op <= 138 {
+    wjEnsure(2)
+    off := op - 124
+    if off >= 3 && off <= 6 {
+      eIntDivRem(1, off % 2, (off - 3) / 2)
+    } else { eIntBin(wjBinKind(off), 1) }
+    ret 1
+  }
+  if op >= 139 && op <= 145 {
+    wjEnsure(1); eFloatUn(op - 139, 1); ret 1
+  }
+  if op >= 146 && op <= 152 {
+    wjEnsure(2)
+    off := op - 146
+    if off <= 3 { eFloatBin(off, 1) }
+    else { eFloatMinMaxCopy(off - 4, 1) }
+    ret 1
+  }
+  if op >= 153 && op <= 159 {
+    wjEnsure(1); eFloatUn(op - 153, 0); ret 1
+  }
+  if op >= 160 && op <= 166 {
+    wjEnsure(2)
+    off := op - 160
+    if off <= 3 { eFloatBin(off, 0) }
+    else { eFloatMinMaxCopy(off - 4, 0) }
+    ret 1
+  }
+  if op >= 256 && op <= 263 {
+    wjEnsure(1)
+    sub := op - 256
+    eTrunc(1 - (sub / 2) % 2, sub / 4, 1 - sub % 2, 1)
+    ret 1
+  }
+  if op >= 167 && op <= 196 {
+    wjEnsure(1)
+    d := wjDepth
+    if op == 167 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      eB(72); eB(99); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 168 { eTrunc(1, 0, 1, 0) }
+    if op == 169 { eTrunc(1, 0, 0, 0) }
+    if op == 170 { eTrunc(0, 0, 1, 0) }
+    if op == 171 { eTrunc(0, 0, 0, 0) }
+    if op == 172 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      eB(72); eB(99); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 173 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 174 { eTrunc(1, 1, 1, 0) }
+    if op == 175 { eTrunc(1, 1, 0, 0) }
+    if op == 176 { eTrunc(0, 1, 1, 0) }
+    if op == 177 { eTrunc(0, 1, 0, 0) }
+    if op == 178 { eIntToFloat(0, 1, 1) }
+    if op == 179 { eIntToFloat(0, 0, 1) }
+    if op == 180 { eIntToFloat(1, 1, 1) }
+    if op == 181 { eIntToFloat(1, 0, 1) }
+    if op == 182 {
+      eLoadXmm(0, wjStackDisp(d - 1), 0)
+      eB(242); eB(15); eB(90); eB(192)
+      eB(102); eB(15); eB(126); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 183 { eIntToFloat(0, 1, 0) }
+    if op == 184 { eIntToFloat(0, 0, 0) }
+    if op == 185 { eIntToFloat(1, 1, 0) }
+    if op == 186 { eIntToFloat(1, 0, 0) }
+    if op == 187 {
+      eLoadXmm(0, wjStackDisp(d - 1), 1)
+      eB(243); eB(15); eB(90); eB(192)
+      eStoreXmm(wjStackDisp(d - 1), 0, 0)
+    }
+    if op == 188 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      eB(72); eB(99); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 189 || op == 191 {
+      // reinterpret i64<->f64: slot bits already canonical
+    }
+    if op == 190 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 192 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      eB(15); eB(190); eB(192)
+      eB(72); eB(99); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 193 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      eB(15); eB(191); eB(192)
+      eB(72); eB(99); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 194 {
+      eLoadSlot(0, wjStackDisp(d - 1))
+      eB(72); eB(15); eB(190); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 195 {
+      eLoadSlot(0, wjStackDisp(d - 1))
+      eB(72); eB(15); eB(191); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    if op == 196 {
+      eLoadSlot32(0, wjStackDisp(d - 1))
+      eB(72); eB(99); eB(192)
+      eStoreSlot(wjStackDisp(d - 1), 0)
+    }
+    ret 1
+  }
+  ret 0
+}
+
+fn wjCheckBranch(to:i64, height:i64, arity:i64, kind:i64) {
+  if kind < 0 || kind > 2 { wjFail(WJ_RANGE); ret }
+  if arity < 0 || arity > 32 { wjFail(WJ_RANGE); ret }
+  if height < 0 || height > WJ_MAX_DEPTH { wjFail(WJ_RANGE); ret }
+  if kind == 2 {
+    nr := wjTyNr[wjFnTy[wjCurFunc]]
+    if arity != nr { wjFail(WJ_RANGE) }
+  } else {
+    if to < 0 || to > wjFnNInstr[wjCurFunc] { wjFail(WJ_RANGE) }
+  }
+}
+// branch copy+Jump for one target; depthEnd = stack depth
+// including arity values on top (cond already excluded)
+fn eBranchTo(to:i64, height:i64, arity:i64, kind:i64,
+             depthEnd:i64) {
+  if kind == 1 { eTick() }
+  if kind == 2 {
+    eReturnCopy(depthEnd, arity)
+  } else {
+    eCopyToHeight(depthEnd, height, arity)
+    eJmpPc(to)
+  }
+}
+fn wjInstr(op:i64, a:i64, b:i64, c:i64, d:i64) {
+  if wjNumeric(op) != 0 { ret }
+  t := wjCtrlTop()
+  if op == 0 {
+    eTrap(1)
+    wjCtrlUnreach[t] = 1
+    wjDepth = wjCtrlHeight[t]
+    ret
+  }
+  if op == 1 { ret }
+  if op == 2 || op == 3 || op == 4 {
+    if a < 0 || a > 32 || b < 0 || b > 32 {
+      wjFail(WJ_RANGE); ret
+    }
+    if d <= wjCurPc || d > wjFnNInstr[wjCurFunc] {
+      wjFail(WJ_RANGE); ret
+    }
+    if op == 4 {
+      if c != 0 - 1 && (c <= wjCurPc || c > d) {
+        wjFail(WJ_RANGE); ret
+      }
+      wjEnsure(a + 1)
+      eLoadSlot32(0, wjStackDisp(wjDepth - 1))
+      eB(133); eB(192)
+      if c >= 0 { eJccPc(132, c) } else { eJccPc(132, d) }
+      wjDepth -= 1
+    } else {
+      wjEnsure(a)
+    }
+    if wjCtrlN > 1024 { wjFail(WJ_CAP); ret }
+    n := wjCtrlN
+    wjCtrlKind[n] = op - 2
+    wjCtrlHeight[n] = wjDepth - a
+    wjCtrlParams[n] = a
+    wjCtrlResults[n] = b
+    wjCtrlUnreach[n] = wjCtrlUnreach[t]
+    wjCtrlEntryUnreach[n] = wjCtrlUnreach[t]
+    wjCtrlElse[n] = 0
+    wjCtrlN += 1
+    ret
+  }
+  if op == 5 {
+    if wjCtrlKind[t] != 2 || wjCtrlElse[t] != 0 {
+      wjFail(WJ_DEPTH); ret
+    }
+    if a <= wjCurPc || a > wjFnNInstr[wjCurFunc] {
+      wjFail(WJ_RANGE); ret
+    }
+    if wjCtrlUnreach[t] == 0 &&
+       wjDepth != wjCtrlHeight[t] + wjCtrlResults[t] {
+      wjFail(WJ_DEPTH); ret
+    }
+    eJmpPc(a)
+    wjDepth = wjCtrlHeight[t] + wjCtrlParams[t]
+    wjCtrlUnreach[t] = wjCtrlEntryUnreach[t]
+    wjCtrlElse[t] = 1
+    ret
+  }
+  if op == 11 {
+    if wjCtrlKind[t] == 3 {
+      if wjCurPc != wjFnNInstr[wjCurFunc] - 1 {
+        wjFail(WJ_DEPTH); ret
+      }
+      nr := wjCtrlResults[t]
+      if wjCtrlUnreach[t] == 0 && wjDepth != nr {
+        wjFail(WJ_DEPTH); ret
+      }
+      wjEnsure(nr)
+      eReturnCopy(wjDepth, nr)
+      wjCtrlN = 0
+      ret
+    }
+    if wjCtrlUnreach[t] == 0 &&
+       wjDepth != wjCtrlHeight[t] + wjCtrlResults[t] {
+      wjFail(WJ_DEPTH); ret
+    }
+    wjDepth = wjCtrlHeight[t] + wjCtrlResults[t]
+    if wjDepth > WJ_MAX_DEPTH { wjFail(WJ_CAP); ret }
+    wjCtrlN -= 1
+    ret
+  }
+  if op == 12 {
+    wjCheckBranch(a, b, c, d)
+    if wjReason != 0 { ret }
+    if wjDepth < b + c {
+      if wjCtrlUnreach[t] != 0 { wjDepth = b + c }
+      else { wjFail(WJ_DEPTH); ret }
+    }
+    eBranchTo(a, b, c, d, wjDepth)
+    wjCtrlUnreach[t] = 1
+    wjDepth = wjCtrlHeight[t]
+    ret
+  }
+  if op == 13 {
+    wjCheckBranch(a, b, c, d)
+    if wjReason != 0 { ret }
+    wjEnsure(c + 1)
+    if wjDepth - 1 < b + c && wjCtrlUnreach[t] == 0 {
+      wjFail(WJ_DEPTH); ret
+    }
+    eLoadSlot32(0, wjStackDisp(wjDepth - 1))
+    eB(133); eB(192)
+    skip := eJccLocal(132)
+    eBranchTo(a, b, c, d, wjDepth - 1)
+    ePatchLocal(skip)
+    wjDepth -= 1
+    ret
+  }
+  if op == 15 {
+    nr := wjTyNr[wjFnTy[wjCurFunc]]
+    wjEnsure(nr)
+    eReturnCopy(wjDepth, nr)
+    wjCtrlUnreach[t] = 1
+    wjDepth = wjCtrlHeight[t]
+    ret
+  }
+  if op == 16 || op == 17 {
+    // call (a=funcIdx) / call_indirect (a=typeIdx, b=table)
+    ty := 0
+    np := 0
+    nr := 0
+    if op == 16 {
+      if a < 0 || a >= wjNFuncs { wjFail(WJ_RANGE); ret }
+      ty = wjFnTy[a]
+    } else {
+      if a < 0 || a >= wjNTypes { wjFail(WJ_RANGE); ret }
+      if b < 0 || b >= wjNTables { wjFail(WJ_RANGE); ret }
+      ty = a
+    }
+    if i64(wjTyRefPar[ty]) != 0 || i64(wjTyRefRes[ty]) != 0 {
+      wjFail(WJ_INELIG_TABLE); ret
+    }
+    np = wjTyNp[ty]
+    nr = wjTyNr[ty]
+    if op == 16 { wjEnsure(np) } else { wjEnsure(np + 1) }
+    if wjEmit == 0 {
+      if np > wjFnScrP[wjCurFunc] { wjFnScrP[wjCurFunc] = np }
+      if nr > wjFnScrR[wjCurFunc] { wjFnScrR[wjCurFunc] = nr }
+    }
+    argBase := wjDepth - np
+    if op == 17 { argBase = wjDepth - np - 1 }
+    for i in 0..np {
+      eLoadSlot(0, wjStackDisp(argBase + i))
+      eStoreSlot(wjScrArgDisp(i), 0)
+    }
+    if op == 16 && wjFnDefined[a] == 0 {
+      eHostArity(np, nr)
+      eHostCall(2, a, 0 - 1)
+    } else if op == 16 {
+      eLoadSlot(7, 0 - 8)
+      eLea(6, wjScrArgDisp(0))
+      eLea(2, wjScrResDisp(0))
+      eB(232)
+      eFix(1, a)
+      eB(72); eB(133); eB(192)
+      eJccEpi(133)
+    } else {
+      // index on top: bounds, null, signature, dispatch
+      eLoadSlot32(0, wjStackDisp(wjDepth - 1))
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, (30 + b) * 8)
+      eB(72); eB(57); eB(200)
+      inRange := eJccLocal(130)
+      eTrap(5)
+      ePatchLocal(inRange)
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, (26 + b) * 8)
+      eB(72); eB(139); eB(4); eB(193)
+      eB(72); eB(133); eB(192)
+      nonNull := eJccLocal(133)
+      eTrap(6)
+      ePatchLocal(nonNull)
+      eB(72); eB(137); eB(193)
+      eB(72); eB(193); eB(233); eB(32)
+      eB(129); eB(249); e32(wjTySig[ty])
+      sigOk := eJccLocal(132)
+      eTrap(7)
+      ePatchLocal(sigOk)
+      eB(137); eB(193)
+      eB(131); eB(225); eB(3)
+      eB(131); eB(249); eB(1)
+      ownFn := eJccLocal(132)
+      // host entry: index = (entry >> 2) & 0x3fffffff
+      eB(72); eB(193); eB(232); eB(2)
+      eB(37); e32(1073741823)
+      eHostArity(np, nr)
+      eHostCall(2, 0, 0)
+      doneCall := eJmpLocal()
+      ePatchLocal(ownFn)
+      eB(72); eB(193); eB(232); eB(2)
+      eB(37); e32(1073741823)
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, 200)
+      eB(72); eB(139); eB(4); eB(193)
+      eLoadSlot(7, 0 - 8)
+      eLea(6, wjScrArgDisp(0))
+      eLea(2, wjScrResDisp(0))
+      eB(255); eB(208)
+      eB(72); eB(133); eB(192)
+      eJccEpi(133)
+      ePatchLocal(doneCall)
+      wjDepth -= 1
+    }
+    wjDepth -= np
+    for i in 0..nr {
+      eLoadSlot(0, wjScrResDisp(i))
+      eStoreSlot(wjStackDisp(wjDepth + i), 0)
+    }
+    wjPushN(nr)
+    ret
+  }
+  if op == 26 {
+    wjEnsure(1)
+    wjDepth -= 1
+    ret
+  }
+  if op == 27 || op == 28 {
+    if a < 0 || a > 4 { wjFail(WJ_INELIG_TABLE); ret }
+    wjEnsure(3)
+    dpth := wjDepth
+    eLoadSlot32(0, wjStackDisp(dpth - 1))
+    eLoadSlot(0, wjStackDisp(dpth - 3))
+    eLoadSlot(2, wjStackDisp(dpth - 2))
+    eLoadSlot32(1, wjStackDisp(dpth - 1))
+    eB(133); eB(201)
+    eB(72); eB(15); eB(68); eB(194)
+    eStoreSlot(wjStackDisp(dpth - 3), 0)
+    wjDepth = dpth - 2
+    ret
+  }
+  if op >= 32 && op <= 34 {
+    if a < 0 || a >= wjFnNLoc[wjCurFunc] {
+      wjFail(WJ_RANGE); ret
+    }
+    if op == 32 {
+      eLoadSlot(0, wjLocalDisp(a))
+      eStoreSlot(wjStackDisp(wjDepth), 0)
+      wjPushN(1)
+    }
+    if op == 33 {
+      wjEnsure(1)
+      eLoadSlot(0, wjStackDisp(wjDepth - 1))
+      eStoreSlot(wjLocalDisp(a), 0)
+      wjDepth -= 1
+    }
+    if op == 34 {
+      wjEnsure(1)
+      eLoadSlot(0, wjStackDisp(wjDepth - 1))
+      eStoreSlot(wjLocalDisp(a), 0)
+    }
+    ret
+  }
+  if op == 35 || op == 36 {
+    if a < 0 || a >= wjNGlobals { wjFail(WJ_RANGE); ret }
+    if wjGlobTy[a] > 3 { wjFail(WJ_INELIG_TABLE); ret }
+    if op == 35 {
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, 24)
+      eLoadMem(0, 1, a * 8)
+      eStoreSlot(wjStackDisp(wjDepth), 0)
+      wjPushN(1)
+    } else {
+      if wjGlobMut[a] == 0 { wjFail(WJ_RANGE); ret }
+      wjEnsure(1)
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, 24)
+      eLoadSlot(0, wjStackDisp(wjDepth - 1))
+      eStoreMem(1, a * 8, 0)
+      wjDepth -= 1
+    }
+    ret
+  }
+  if op >= 40 && op <= 53 {
+    if b < 0 || b >= wjNMem { wjFail(WJ_RANGE); ret }
+    if a < 0 || a > 4294967295 { wjFail(WJ_CAP); ret }
+    wjEnsure(1)
+    eLoad(op, a, b)
+    ret
+  }
+  if op >= 54 && op <= 62 {
+    if b < 0 || b >= wjNMem { wjFail(WJ_RANGE); ret }
+    if a < 0 || a > 4294967295 { wjFail(WJ_CAP); ret }
+    wjEnsure(2)
+    eStore(op, a, b)
+    ret
+  }
+  if op == 63 {
+    if a < 0 || a >= wjNMem { wjFail(WJ_RANGE); ret }
+    eLoadSlot(1, 0 - 8)
+    eLoadMem(0, 1, (5 + a * 3) * 8)
+    eB(72); eB(193); eB(232); eB(16)
+    eStoreSlot(wjStackDisp(wjDepth), 0)
+    wjPushN(1)
+    ret
+  }
+  if op == 64 {
+    if a < 0 || a >= wjNMem { wjFail(WJ_RANGE); ret }
+    wjEnsure(1)
+    if wjEmit == 0 {
+      if wjFnScrP[wjCurFunc] < 1 { wjFnScrP[wjCurFunc] = 1 }
+      if wjFnScrR[wjCurFunc] < 1 { wjFnScrR[wjCurFunc] = 1 }
+    }
+    eLoadSlot(0, wjStackDisp(wjDepth - 1))
+    eStoreSlot(wjScrArgDisp(0), 0)
+    eHostCall(1, a, 0 - 1)
+    eLoadSlot32(0, wjScrResDisp(0))
+    eB(72); eB(99); eB(192)
+    eStoreSlot(wjStackDisp(wjDepth - 1), 0)
+    ret
+  }
+  if op >= 65 && op <= 68 {
+    if op == 65 {
+      if a < 0 - 2147483647 - 1 || a > 2147483647 {
+        wjFail(WJ_RANGE); ret
+      }
+      eB(184); e32(a)
+      eB(72); eB(99); eB(192)
+    }
+    if op == 66 {
+      if a < 0 || a > 4294967295 || b < 0 || b > 4294967295 {
+        wjFail(WJ_RANGE); ret
+      }
+      eMovAbs(0, a | (b << 32))
+    }
+    if op == 67 {
+      if a < 0 || a > 4294967295 { wjFail(WJ_RANGE); ret }
+      eB(184); e32(a)
+    }
+    if op == 68 {
+      if a < 0 || a > 4294967295 || b < 0 || b > 4294967295 {
+        wjFail(WJ_RANGE); ret
+      }
+      eMovAbs(0, a | (b << 32))
+    }
+    eStoreSlot(wjStackDisp(wjDepth), 0)
+    wjPushN(1)
+    ret
+  }
+  if op >= 264 && op <= 267 {
+    if op == 264 {
+      if a < 0 || a >= wjNSegs { wjFail(WJ_RANGE); ret }
+      if b < 0 || b >= wjNMem { wjFail(WJ_RANGE); ret }
+    }
+    if op == 265 {
+      if a < 0 || a >= wjNSegs { wjFail(WJ_RANGE); ret }
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, 144)
+      eB(72); eB(199); eB(129); e32(a * 24 + 16); e32(1)
+      ret
+    }
+    if op == 266 {
+      if a < 0 || a >= wjNMem || b < 0 || b >= wjNMem {
+        wjFail(WJ_RANGE); ret
+      }
+    }
+    if op == 267 {
+      if a < 0 || a >= wjNMem { wjFail(WJ_RANGE); ret }
+    }
+    wjEnsure(3)
+    if wjEmit == 0 && wjFnScrP[wjCurFunc] < 3 {
+      wjFnScrP[wjCurFunc] = 3
+    }
+    if op == 264 { eBulk(2, a, b) }
+    if op == 266 { eBulk(1, a, b) }
+    if op == 267 { eBulk(0, a, b) }
+    ret
+  }
+  if op == 37 || op == 38 {
+    // table.get / table.set (a=tableIdx), trap 5 OOB
+    if a < 0 || a >= wjNTables { wjFail(WJ_RANGE); ret }
+    if op == 37 {
+      wjEnsure(1)
+      eLoadSlot32(0, wjStackDisp(wjDepth - 1))
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, (30 + a) * 8)
+      eB(72); eB(57); eB(200)
+      okGet := eJccLocal(130)
+      eTrap(5)
+      ePatchLocal(okGet)
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, (26 + a) * 8)
+      eB(72); eB(139); eB(4); eB(193)
+      eStoreSlot(wjStackDisp(wjDepth - 1), 0)
+    } else {
+      wjEnsure(2)
+      eLoadSlot32(0, wjStackDisp(wjDepth - 2))
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, (30 + a) * 8)
+      eB(72); eB(57); eB(200)
+      okSet := eJccLocal(130)
+      eTrap(5)
+      ePatchLocal(okSet)
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, (26 + a) * 8)
+      eLoadSlot(2, wjStackDisp(wjDepth - 1))
+      eB(72); eB(137); eB(20); eB(193)
+      wjDepth -= 2
+    }
+    ret
+  }
+  if op == 208 {
+    // ref.null (a=typeCode): funcref only
+    if a != 4 { wjFail(WJ_INELIG_TABLE); ret }
+    eB(49); eB(192)
+    eStoreSlot(wjStackDisp(wjDepth), 0)
+    wjPushN(1)
+    ret
+  }
+  if op == 209 {
+    wjEnsure(1)
+    eLoadSlot(0, wjStackDisp(wjDepth - 1))
+    eB(72); eB(133); eB(192)
+    eB(15); eB(148); eB(192)
+    eB(15); eB(182); eB(192)
+    eStoreSlot(wjStackDisp(wjDepth - 1), 0)
+    ret
+  }
+  if op == 210 {
+    // ref.func (a=funcIdx): entry encoding immediate
+    if a < 0 || a >= wjNFuncs { wjFail(WJ_RANGE); ret }
+    kind := 1
+    if wjFnDefined[a] == 0 { kind = 2 }
+    entry := kind + a * 4 + wjTySig[wjFnTy[a]] * 4294967296
+    eMovAbs(0, entry)
+    eStoreSlot(wjStackDisp(wjDepth), 0)
+    wjPushN(1)
+    ret
+  }
+  if op >= 268 && op <= 273 {
+    // table.init/elem.drop/table.copy/table.grow/size/fill;
+    // copy/fill/init/grow run Tok-side in the dispatch
+    // (host events 4..7, bounds-checked there, trap 5)
+    if op == 268 {
+      if a < 0 || a >= wjNESegs { wjFail(WJ_RANGE); ret }
+      if b < 0 || b >= wjNTables { wjFail(WJ_RANGE); ret }
+    }
+    if op == 269 {
+      if a < 0 || a >= wjNESegs { wjFail(WJ_RANGE); ret }
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(1, 1, 176)
+      eB(72); eB(199); eB(129); e32(a * 24 + 16); e32(1)
+      ret
+    }
+    if op == 270 {
+      if a < 0 || a >= wjNTables || b < 0 ||
+         b >= wjNTables { wjFail(WJ_RANGE); ret }
+    }
+    if op == 271 || op == 272 || op == 273 {
+      if a < 0 || a >= wjNTables { wjFail(WJ_RANGE); ret }
+    }
+    if op == 272 {
+      eLoadSlot(1, 0 - 8)
+      eLoadMem(0, 1, (30 + a) * 8)
+      eStoreSlot(wjStackDisp(wjDepth), 0)
+      wjPushN(1)
+      ret
+    }
+    if op == 271 {
+      wjEnsure(2)
+      if wjEmit == 0 {
+        if wjFnScrP[wjCurFunc] < 2 { wjFnScrP[wjCurFunc] = 2 }
+        if wjFnScrR[wjCurFunc] < 1 { wjFnScrR[wjCurFunc] = 1 }
+      }
+      eLoadSlot(0, wjStackDisp(wjDepth - 1))
+      eStoreSlot(wjScrArgDisp(0), 0)
+      eLoadSlot(0, wjStackDisp(wjDepth - 2))
+      eStoreSlot(wjScrArgDisp(1), 0)
+      eHostCall(4, a, 0 - 1)
+      eLoadSlot32(0, wjScrResDisp(0))
+      eB(72); eB(99); eB(192)
+      eStoreSlot(wjStackDisp(wjDepth - 2), 0)
+      wjDepth -= 1
+      ret
+    }
+    wjEnsure(3)
+    if wjEmit == 0 && wjFnScrP[wjCurFunc] < 3 {
+      wjFnScrP[wjCurFunc] = 3
+    }
+    for i in 0..3 {
+      eLoadSlot(0, wjStackDisp(wjDepth - 3 + i))
+      eStoreSlot(wjScrArgDisp(i), 0)
+    }
+    if op == 268 { eHostCall(7, a * 4 + b, 0 - 1) }
+    if op == 270 { eHostCall(5, a * 4 + b, 0 - 1) }
+    if op == 273 { eHostCall(6, a, 0 - 1) }
+    wjDepth -= 3
+    ret
+  }
+  if op == 8 || op == 10 || op == 18 || op == 19 ||
+     op == 31 {
+    wjFail(WJ_INELIG_EXC)
+    ret
+  }
+  wjFail(WJ_BAD_OP)
+}
+
+fn wjBrTable() {
+  n := wjNext()
+  if n < 0 || n > 4095 { wjFail(WJ_CAP); ret }
+  for i in 0..n + 1 {
+    wjBrTo[i] = wjNext()
+    wjBrHeight[i] = wjNext()
+    wjBrArity[i] = wjNext()
+    wjBrKind[i] = wjNext()
+    wjCheckBranch(wjBrTo[i], wjBrHeight[i], wjBrArity[i],
+                  wjBrKind[i])
+    if i > 0 && wjBrArity[i] != wjBrArity[0] {
+      wjFail(WJ_DEPTH)
+    }
+  }
+  if wjReason != 0 { ret }
+  arity := wjBrArity[n]
+  t := wjCtrlTop()
+  wjEnsure(arity + 1)
+  if wjCtrlUnreach[t] == 0 {
+    for i in 0..n + 1 {
+      if wjDepth - 1 < wjBrHeight[i] + arity {
+        wjFail(WJ_DEPTH); ret
+      }
+    }
+  }
+  dpth := wjDepth
+  eLoadSlot32(0, wjStackDisp(dpth - 1))
+  for i in 0..n {
+    eB(61); e32(i)
+    arm := eJccLocal(133)
+    eBranchTo(wjBrTo[i], wjBrHeight[i], arity, wjBrKind[i],
+              dpth - 1)
+    ePatchLocal(arm)
+  }
+  eBranchTo(wjBrTo[n], wjBrHeight[n], arity, wjBrKind[n],
+            dpth - 1)
+  wjCtrlUnreach[t] = 1
+  wjDepth = wjCtrlHeight[t]
+}
+fn wjWalk(fi:i64, emit:i64) {
+  wjCurFunc = fi
+  wjEmit = emit
+  wjCur = wjFnIrStart[fi]
+  wjDepth = 0
+  if emit == 0 {
+    wjFnMaxDepth[fi] = 0
+    wjFnScrP[fi] = 1
+    wjFnScrR[fi] = 1
+  }
+  ty := wjFnTy[fi]
+  wjCtrlN = 1
+  wjCtrlKind[0] = 3
+  wjCtrlHeight[0] = 0
+  wjCtrlParams[0] = 0
+  wjCtrlResults[0] = wjTyNr[ty]
+  wjCtrlUnreach[0] = 0
+  wjCtrlEntryUnreach[0] = 0
+  wjCtrlElse[0] = 0
+  for pc in 0..wjFnNInstr[fi] {
+    wjCurPc = pc
+    wjReasonPc = pc
+    if emit != 0 { wjOff[pc] = wjN }
+    op := wjNext()
+    if wjReason != 0 { ret }
+    if op == 14 {
+      wjBrTable()
+    } else {
+      a := wjNext()
+      b := wjNext()
+      c := wjNext()
+      d := wjNext()
+      if wjReason != 0 { ret }
+      wjInstr(op, a, b, c, d)
+    }
+    if wjReason != 0 { ret }
+  }
+  if emit != 0 { wjOff[wjFnNInstr[fi]] = wjN }
+  if wjCtrlN != 0 { wjFail(WJ_DEPTH) }
+}
+fn wjFrameAlloc(fi:i64) -> i64 {
+  slots := wjFnNLoc[fi] + wjFnMaxDepth[fi] + wjFnScrP[fi] +
+           wjFnScrR[fi]
+  needed := 16 + slots * 8
+  ret ((needed + 15) / 16) * 16 + 8
+}
+fn wjEmitFunc(fi:i64) {
+  for wjN % 16 != 0 { eB(144) }
+  wjFnEntryOff[fi] = wjN
+  fixStart := wjFixN
+  ty := wjFnTy[fi]
+  np := wjTyNp[ty]
+  frameAlloc := wjFrameAlloc(fi)
+  frameBytes := frameAlloc + 24
+  wjCurFunc = fi
+  wjCurPc = 0 - 1
+  // prologue
+  eB(85)
+  eB(83)
+  eB(72); eB(137); eB(229)
+  eB(72); eB(129); eB(236); e32(frameAlloc)
+  eB(72); eB(137); eB(125); eB(248)
+  eB(72); eB(137); eB(85); eB(240)
+  // depth + native-stack budget (DESIGN.md 4.7)
+  eLoadMem(0, 7, 184)
+  eB(72); eB(129); eB(0); e32(frameBytes)
+  eLoadMem(0, 7, 8)
+  eB(72); eB(255); eB(0)
+  eB(72); eB(129); eB(56); e32(4096)
+  okDepth := eJccLocal(142)
+  eTrap(8)
+  ePatchLocal(okDepth)
+  eLoadSlot(0, 0 - 8)
+  eLoadMem(0, 0, 184)
+  eLoadSlot(1, 0 - 8)
+  eLoadMem(1, 1, 192)
+  eB(72); eB(57); eB(8)
+  okStack := eJccLocal(142)
+  eTrap(8)
+  ePatchLocal(okStack)
+  // entry deadline tick (unchunked: recursion decrements);
+  // exhaustion -> host event 3 (wall-clock check/refill)
+  eLoadSlot(0, 0 - 8)
+  eLoadMem(0, 0, 16)
+  eB(72); eB(255); eB(8)
+  okTick := eJccLocal(137)
+  eStoreSlot(wjLocalDisp(0), 6)
+  eHostCall(3, 0, 0 - 1)
+  eLoadSlot(6, wjLocalDisp(0))
+  ePatchLocal(okTick)
+  // params from argsPtr (rsi), declared locals zeroed
+  for i in 0..np {
+    eLoadMem(0, 6, i * 8)
+    eStoreSlot(wjLocalDisp(i), 0)
+  }
+  eB(49); eB(192)
+  for i in np..wjFnNLoc[fi] {
+    eStoreSlot(wjLocalDisp(i), 0)
+  }
+  eB(187); e32(1024)
+  wjWalk(fi, 1)
+  if wjReason != 0 { ret }
+  epiOff := wjN
+  eLoadSlot(1, 0 - 8)
+  eLoadMem(1, 1, 8)
+  eB(72); eB(255); eB(9)
+  eLoadSlot(1, 0 - 8)
+  eLoadMem(1, 1, 184)
+  eB(72); eB(129); eB(41); e32(frameBytes)
+  eB(72); eB(137); eB(236)
+  eB(91)
+  eB(93)
+  eB(195)
+  for i in fixStart..wjFixN {
+    if wjFixKind[i] == 0 {
+      ePatchAt(wjFixPos[i], wjOff[wjFixTgt[i]])
+    }
+    if wjFixKind[i] == 2 {
+      ePatchAt(wjFixPos[i], epiOff)
+    }
+  }
+}
+
+// ---- registry helpers ----
+extern fn tok_wasm_sync_in(dst:i64, src:i64, n:i64) -> i64 !io
+extern fn tok_wasm_sync_out(dst:i64, src:i64, n:i64) -> i64 !io
+extern fn tok_wasm_entries_fill(dst:i64, n:i64, v:i64) -> i64 !io
+extern fn memmove(dst:i64, src:i64, n:i64) -> i64 !io
+wjModSegOff := alloc(i64, 16 * 256)
+wjModESegItemsOff := alloc(i64, 16 * 256)
+wjTmpCell := alloc(i64, 1)
+wjLogBuf := alloc(u8, 160)
+fn wjRead64(ptr:i64, idx:i64) -> i64 !io {
+  memcpy(addr(wjTmpCell), ptr + idx * 8, 8)
+  ret wjTmpCell[0]
+}
+fn wjWrite64(ptr:i64, idx:i64, v:i64) !io {
+  wjTmpCell[0] = v
+  memcpy(ptr + idx * 8, addr(wjTmpCell), 8)
+}
+fn wjArrDbl(obj:i64) -> bool {
+  if obj < 0 || obj >= CAP_OBJ { ret false }
+  ret oKind[obj] == 1 && oName[obj] == EK_DBL
+}
+fn wjArrGet(obj:i64, i:i64) -> i64 {
+  ret i64(dv[oEOff[obj] + i])
+}
+fn wjArrSet(obj:i64, i:i64, v:i64) {
+  dv[oEOff[obj] + i] = f64(v)
+}
+// element object id of a general JS array (memArrs/tabArrs
+// hold byte/sync arrays), or -1
+fn wjArrElemObj(obj:i64, i:i64) -> i64 {
+  if obj < 0 || obj >= CAP_OBJ { ret 0 - 1 }
+  if oKind[obj] != 1 || i < 0 || i >= oELen[obj] {
+    ret 0 - 1
+  }
+  if oName[obj] == EK_DBL { ret 0 - 1 }
+  v := ev[oEOff[obj] + i]
+  if v < 0 { ret 0 - 1 }
+  ret vObj[v]
+}
+// ---- native byte buffers (__tokBytes bridge) ----
+// ArrayBuffers >= 64 KiB in the preludes are backed by an
+// mmap'd native buffer instead of a JS byte array (one
+// packed double per byte): the byte-array form traps the
+// engine at ~1 MiB (dv pool: doubling growth needs a
+// 2M-double region past CAP_DBL), which capped wasm linear
+// memory there too. Handles are generation-tagged
+// (gen * NB_MAX + slot + 1); wjReset frees every buffer
+// and bumps the generation, so a handle captured in a
+// Pluto startup snapshot (prelude-created buffer) reads
+// stale (-1) after restore instead of dangling, and the
+// prelude reallocates it zeroed. Slots leak until
+// detach/transfer/resize/free or realm reset (bounded by
+// NB_MAX slots + NB_MAX_BYTES total, documented partial:
+// no GC finalisation of ArrayBuffer objects yet).
+NB_MAX := 16384
+NB_MAX_BYTES := 2147483648
+nbPtr := alloc(i64, 16384)
+nbLen := alloc(i64, 16384)
+nbRef := alloc(i64, 16384)
+nbGen := 1
+nbBytes := 0
+fn nbSlot(handle:i64) -> i64 {
+  if handle <= 0 { ret 0 - 1 }
+  gen := (handle - 1) / NB_MAX
+  if gen != nbGen { ret 0 - 1 }
+  slot := (handle - 1) % NB_MAX
+  if nbPtr[slot] == 0 { ret 0 - 1 }
+  ret slot
+}
+fn nbAlloc(n:i64) -> i64 !io {
+  if n < 0 || n > NB_MAX_BYTES { ret 0 - 1 }
+  if nbBytes + n > NB_MAX_BYTES { ret 0 - 1 }
+  slot := 0 - 1
+  for i in 0..NB_MAX {
+    if nbPtr[i] == 0 && slot < 0 { slot = i }
+  }
+  if slot < 0 { ret 0 - 1 }
+  ptr := tok_wasm_mem_alloc(n)
+  if ptr == 0 { ret 0 - 1 }
+  nbPtr[slot] = ptr
+  nbLen[slot] = n
+  nbRef[slot] = 1
+  nbBytes += n
+  ret nbGen * NB_MAX + slot + 1
+}
+fn nbFreeSlot(slot:i64) !io {
+  tok_wasm_mem_free(nbPtr[slot], nbLen[slot])
+  nbBytes -= nbLen[slot]
+  nbPtr[slot] = 0
+  nbLen[slot] = 0
+  nbRef[slot] = 0
+}
+// Refcount: the JS ArrayBuffer owns one ref; a wasm
+// instance sharing the backing as its linear memory
+// (wjSyncIn adoption) holds another, so a reentrant
+// grow/detach during an import cannot munmap memory
+// under a live native frame. Detach drops the JS ref;
+// the mapping dies with the last ref.
+fn nbRelease(handle:i64) !io {
+  slot := nbSlot(handle)
+  if slot < 0 { ret }
+  nbRef[slot] -= 1
+  if nbRef[slot] <= 0 { nbFreeSlot(slot) }
+}
+fn nbReset() !io {
+  for i in 0..NB_MAX {
+    if nbPtr[i] != 0 { nbFreeSlot(i) }
+  }
+  nbBytes = 0
+  nbGen += 1
+}
+extern fn tok_wasm_fill_bytes(dst:i64, n:i64, v:i64) -> i64 !io
+fn nbByteAt(ptr:i64, i:i64) -> i64 !io {
+  wjTmpCell[0] = 0
+  memcpy(addr(wjTmpCell), ptr + i, 1)
+  ret wjTmpCell[0] & 255
+}
+fn nbBytePut(ptr:i64, i:i64, v:i64) !io {
+  wjTmpCell[0] = v & 255
+  memcpy(ptr + i, addr(wjTmpCell), 1)
+}
+// __tokBytes ops (prelude ArrayBuffer storage):
+// 0 alloc(len) 1 free(h) 2 get(h,i) 3 set(h,i,v)
+// 4 resize(h,newLen)->h2 (copy min, zero rest, free old)
+// 5 copy(dstH,dstOff,srcH,srcOff,n) 6 fill(h,off,n,v)
+// 7 readArray(h,off,n,arrObj) 8 writeArray(h,off,srcOff,n,
+// arrObj) 9 len(h). All bounds-checked; -1 on stale
+// handle / out of range / alloc failure.
+nbBArr := 0
+fn nbOp(op:i64, a:i64, b:i64, c:i64, d:i64, e:i64) -> i64 !io {
+  arrObj := nbBArr
+  if op == 0 { ret nbAlloc(a) }
+  slot := nbSlot(a)
+  if slot < 0 { ret 0 - 1 }
+  if op == 1 { nbRelease(a); ret 0 }
+  if op == 9 { ret nbLen[slot] }
+  if op == 2 {
+    if b < 0 || b >= nbLen[slot] { ret 0 - 1 }
+    ret nbByteAt(nbPtr[slot], b)
+  }
+  if op == 3 {
+    if b < 0 || b >= nbLen[slot] { ret 0 - 1 }
+    nbBytePut(nbPtr[slot], b, c & 255)
+    ret 0
+  }
+  if op == 4 {
+    h2 := nbAlloc(b)
+    if h2 < 0 { ret 0 - 1 }
+    slot2 := nbSlot(h2)
+    n := nbLen[slot]
+    if b < n { n = b }
+    if n > 0 { memcpy(nbPtr[slot2], nbPtr[slot], n) }
+    nbRelease(a)
+    ret h2
+  }
+  if op == 5 {
+    src := nbSlot(c)
+    if src < 0 { ret 0 - 1 }
+    if b < 0 || d < 0 || e < 0 ||
+       b + e > nbLen[slot] || d + e > nbLen[src] {
+      ret 0 - 1
+    }
+    if e > 0 {
+      memmove(nbPtr[slot] + b, nbPtr[src] + d, e)
+    }
+    ret 0
+  }
+  if op == 6 {
+    if b < 0 || c < 0 || b + c > nbLen[slot] {
+      ret 0 - 1
+    }
+    tok_wasm_fill_bytes(nbPtr[slot] + b, c, d & 255)
+    ret 0
+  }
+  if op == 7 {
+    // fill a packed-double JS array with bytes [b, b+c);
+    // exact-cap region (pow2 cap would OOM at 16M). The
+    // array is prelude-owned scratch, replaced whole.
+    if b < 0 || c < 0 || b + c > nbLen[slot] {
+      ret 0 - 1
+    }
+    if arrObj < 0 || arrObj >= CAP_OBJ ||
+       oKind[arrObj] != 1 { ret 0 - 1 }
+    if c > 4194304 { ret 0 - 1 }
+    if oName[arrObj] == EK_DBL {
+      if oECap[arrObj] < c {
+        noff := dvAlloc(regCapFor(c))
+        if noff == CAP_DBL - 262144 { ret 0 - 1 }
+        dvFreeReg(oEOff[arrObj], oECap[arrObj])
+        oEOff[arrObj] = noff
+        oECap[arrObj] = regCapFor(c)
+      }
+    } else {
+      ret 0 - 1
+    }
+    tok_wasm_sync_out(addr(dv) + oEOff[arrObj] * 8,
+                      nbPtr[slot] + b, c)
+    oELen[arrObj] = c
+    ret 0
+  }
+  if op == 8 {
+    if b < 0 || d < 0 || b + d > nbLen[slot] {
+      ret 0 - 1
+    }
+    if arrObj < 0 || arrObj >= CAP_OBJ ||
+       oKind[arrObj] != 1 { ret 0 - 1 }
+    if c < 0 || c + d > oELen[arrObj] { ret 0 - 1 }
+    if oName[arrObj] == EK_DBL {
+      tok_wasm_sync_in(nbPtr[slot] + b,
+                       addr(dv) + (oEOff[arrObj] + c) * 8, d)
+    } else {
+      for i in 0..d {
+        v := ev[oEOff[arrObj] + c + i]
+        byte := 0
+        if v >= 0 && vTag[v] == T_NUM {
+          byte = i64(vNum[v]) & 255
+        }
+        nbBytePut(nbPtr[slot], b + i, byte)
+      }
+    }
+    ret 0
+  }
+  ret 0 - 1
+}
+// memArrs element: a packed-double byte array (small
+// memory) or a native-buffer handle number (large memory,
+// __tokBytes). Returns the handle, or 0 for an array.
+fn wjArrElemHandle(obj:i64, i:i64) -> i64 {
+  if obj < 0 || obj >= CAP_OBJ { ret 0 }
+  if oKind[obj] != 1 || i < 0 || i >= oELen[obj] { ret 0 }
+  // an all-handle memArrs stays packed-double
+  if oName[obj] == EK_DBL {
+    ret i64(dv[oEOff[obj] + i])
+  }
+  v := ev[oEOff[obj] + i]
+  if v < 0 || vTag[v] != T_NUM { ret 0 }
+  ret i64(vNum[v])
+}
+fn wjCtxPtr(slot:i64) -> i64 {
+  ret addr(wjInstCtx) + slot * 48 * 8
+}
+fn wjLogDeopt(code:i64) !io {
+  if code == WJ_DISABLED { ret }
+  pre := "tok-wasm: deopt "
+  n := 0
+  for i in 0..len(pre) { wjLogBuf[n] = pre[i]; n += 1 }
+  rs := wjReasonStr(code)
+  for i in 0..len(rs) { wjLogBuf[n] = rs[i]; n += 1 }
+  tok_wasm_log(sub(wjLogBuf, 0, n))
+}
+fn wjDeopt(code:i64) -> i64 !io {
+  wjStats[4] += 1
+  wjStats[5] = code
+  wjLogDeopt(code)
+  ret 0 - code
+}
+
+// ---- JS <-> native state sync ----
+// Visible (imported/exported) globals/memories/tables sync
+// in before and out after every native call, and out/in
+// around every JS host callback, so JS always observes
+// current state and mutations on either side are seen by
+// the other. Internal state copies in once at instantiate
+// and never syncs (the compute-kernel fast path). Always
+// syncing (no reentrancy skip) is what makes import ->
+// exported-call reentrancy exact; it costs only on the
+// reentrant path. Returns 0 or 12 (sync array malformed;
+// family-maintained, so this is a bug guard, never silent).
+fn wjSyncIn(inst:i64) -> i64 !io {
+  slot := inst - 1
+  mod := wjInstMod[slot]
+  ctx := wjCtxPtr(slot)
+  gs := wjInstGlobSync[slot]
+  if wjArrDbl(gs) && oELen[gs] >= wjModNGlobals[mod] * 2 {
+    for gi in 0..wjModNGlobals[mod] {
+      if i64(wjInstGlobVis[slot * 1024 + gi]) != 0 {
+        lo := wjArrGet(gs, gi * 2) & 4294967295
+        hi := wjArrGet(gs, gi * 2 + 1) & 4294967295
+        wjWrite64(wjInstGlobPtr[slot], gi, lo | (hi << 32))
+      }
+    }
+  }
+  memArrs := wjInstMemArrs[slot]
+  for mi in 0..wjModNMem[mod] {
+    if i64(wjInstMemVis[slot * 4 + mi]) == 0 { continue }
+    handle := wjArrElemHandle(memArrs, mi)
+    byteObj := wjArrElemObj(memArrs, mi)
+    n := 0
+    if handle != 0 {
+      hs := nbSlot(handle)
+      if hs < 0 { ret 12 }
+      n = nbLen[hs]
+    } else if wjArrDbl(byteObj) {
+      n = oELen[byteObj]
+    } else { ret 12 }
+    if n < 0 || n > 16384 * 65536 { ret 12 }
+    base := wjInstCtx[slot * 48 + 4 + mi * 3]
+    curLen := wjInstCtx[slot * 48 + 5 + mi * 3]
+    shared := wjInstCtx[slot * 48 + 40 + mi]
+    if handle != 0 {
+      // Share the JS buffer's native backing as linear
+      // memory: no copy in or out, import mutations and
+      // native writes are visible to both sides at once.
+      // (Copy-syncing a 39 MiB memory around every import
+      // was gigabytes of memcpy for tokc.wasm.)
+      if shared == handle && base == nbPtr[nbSlot(handle)] {
+        wjInstCtx[slot * 48 + 5 + mi * 3] = n
+        continue
+      }
+      if shared != 0 {
+        nbRelease(shared)
+      } else if base != 0 {
+        tok_wasm_mem_free(base, curLen)
+      }
+      hs := nbSlot(handle)
+      nbRef[hs] += 1
+      wjInstCtx[slot * 48 + 4 + mi * 3] = nbPtr[hs]
+      wjInstCtx[slot * 48 + 5 + mi * 3] = n
+      wjInstCtx[slot * 48 + 40 + mi] = handle
+      continue
+    }
+    if shared != 0 {
+      // back to a JS byte array (small memory): unshare
+      // and copy in below
+      nbRelease(shared)
+      wjInstCtx[slot * 48 + 40 + mi] = 0
+      base = 0
+      curLen = 0 - 1
+    }
+    if n != curLen {
+      // JS-side grow (Memory.grow / import callback):
+      // resize native to match; contents copy in below
+      nb := tok_wasm_mem_alloc(n)
+      if nb == 0 && n > 0 { ret 12 }
+      if base != 0 { tok_wasm_mem_free(base, curLen) }
+      base = nb
+      wjInstCtx[slot * 48 + 4 + mi * 3] = base
+      wjInstCtx[slot * 48 + 5 + mi * 3] = n
+    }
+    if n > 0 {
+      tok_wasm_sync_in(base,
+                       addr(dv) + oEOff[byteObj] * 8, n)
+      wjStats[7] += n
+    }
+  }
+  tabArrs := wjInstTabArrs[slot]
+  for ti in 0..wjModNTables[mod] {
+    if i64(wjInstTabVis[slot * 4 + ti]) == 0 { continue }
+    syncObj := wjArrElemObj(tabArrs, ti)
+    if !wjArrDbl(syncObj) || oELen[syncObj] < 1 { ret 12 }
+    tlen := wjArrGet(syncObj, 0)
+    if tlen < 0 || tlen > 1000000 { ret 12 }
+    if oELen[syncObj] < 1 + tlen * 3 { ret 12 }
+    base := wjInstCtx[slot * 48 + 26 + ti]
+    curLen := wjInstCtx[slot * 48 + 30 + ti]
+    if tlen != curLen {
+      nb := tok_wasm_mem_alloc(tlen * 8)
+      if nb == 0 && tlen > 0 { ret 12 }
+      if base != 0 { tok_wasm_mem_free(base, curLen * 8) }
+      base = nb
+      wjInstCtx[slot * 48 + 26 + ti] = base
+      wjInstCtx[slot * 48 + 30 + ti] = tlen
+    }
+    for ei in 0..tlen {
+      kind := wjArrGet(syncObj, 1 + ei * 3)
+      a := wjArrGet(syncObj, 2 + ei * 3)
+      sig := wjArrGet(syncObj, 3 + ei * 3)
+      if kind < 0 || kind > 2 || a < 0 || a > 1073741823 ||
+         sig < 0 || sig >= WJ_MAX_SIGS { ret 12 }
+      entry := 0
+      if kind != 0 {
+        entry = kind + a * 4 + sig * 4294967296
+      }
+      wjWrite64(base, ei, entry)
+    }
+  }
+  ret 0
+}
+fn wjSyncOut(inst:i64) !io {
+  slot := inst - 1
+  mod := wjInstMod[slot]
+  gs := wjInstGlobSync[slot]
+  if wjArrDbl(gs) && oELen[gs] >= wjModNGlobals[mod] * 2 {
+    for gi in 0..wjModNGlobals[mod] {
+      if i64(wjInstGlobVis[slot * 1024 + gi]) != 0 {
+        v := wjRead64(wjInstGlobPtr[slot], gi)
+        wjArrSet(gs, gi * 2, v & 4294967295)
+        wjArrSet(gs, gi * 2 + 1, (v >> 32) & 4294967295)
+      }
+    }
+  }
+  memArrs := wjInstMemArrs[slot]
+  for mi in 0..wjModNMem[mod] {
+    if i64(wjInstMemVis[slot * 4 + mi]) == 0 { continue }
+    handle := wjArrElemHandle(memArrs, mi)
+    byteObj := wjArrElemObj(memArrs, mi)
+    base := wjInstCtx[slot * 48 + 4 + mi * 3]
+    curLen := wjInstCtx[slot * 48 + 5 + mi * 3]
+    n := curLen
+    if handle != 0 {
+      // shared backing: JS already sees native writes;
+      // a handle mismatch means JS grew during the call
+      // and sync-in adoption handles it, nothing to copy
+      continue
+    }
+    if !wjArrDbl(byteObj) { continue }
+    if oELen[byteObj] < n { n = oELen[byteObj] }
+    if n > 0 && base != 0 {
+      tok_wasm_sync_out(addr(dv) + oEOff[byteObj] * 8,
+                        base, n)
+      wjStats[7] += n
+    }
+  }
+  tabArrs := wjInstTabArrs[slot]
+  for ti in 0..wjModNTables[mod] {
+    if i64(wjInstTabVis[slot * 4 + ti]) == 0 { continue }
+    syncObj := wjArrElemObj(tabArrs, ti)
+    if !wjArrDbl(syncObj) || oELen[syncObj] < 1 { continue }
+    base := wjInstCtx[slot * 48 + 26 + ti]
+    tlen := wjInstCtx[slot * 48 + 30 + ti]
+    if oELen[syncObj] < 1 + tlen * 3 {
+      // native table.grow outgrew the sync array: mark
+      // overflow (negative length); family extends the
+      // array and re-runs wjSyncTablesOut before JS reads
+      wjArrSet(syncObj, 0, 0 - tlen)
+      continue
+    }
+    wjArrSet(syncObj, 0, tlen)
+    for ei in 0..tlen {
+      entry := wjRead64(base, ei)
+      kind := entry & 3
+      a := (entry >> 2) & 1073741823
+      sig := (entry >> 32) & 65535
+      if entry == 0 { kind = 0; a = 0; sig = 0 }
+      wjArrSet(syncObj, 1 + ei * 3, kind)
+      wjArrSet(syncObj, 2 + ei * 3, a)
+      wjArrSet(syncObj, 3 + ei * 3, sig)
+    }
+  }
+}
+fn wjSyncTablesOut(inst:i64, tabArrs:i64) -> i64 !io {
+  if inst < 1 || inst > WJ_MAX_INSTS { ret 12 }
+  slot := inst - 1
+  if i64(wjInstUsed[slot]) == 0 { ret 12 }
+  wjInstTabArrs[slot] = tabArrs
+  wjSyncOut(inst)
+  ret 0
+}
+
+// ---- IR ingestion + compile ----
+// Returns moduleId > 0, or -reason (deopt logged/counted).
+fn wjCompileModule(irObj:i64) -> i64 !io {
+  if jitEnabled == 0 || tok_jit_supported() == 0 {
+    wjStats[5] = WJ_DISABLED
+    ret 0 - WJ_DISABLED
+  }
+  if !wjArrDbl(irObj) || oELen[irObj] < 10 ||
+     oELen[irObj] > 4194304 {
+    ret wjDeopt(WJ_BAD_IR)
+  }
+  slot := 0 - 1
+  for i in 0..WJ_MAX_MODULES {
+    if i64(wjModUsed[i]) == 0 && slot < 0 { slot = i }
+  }
+  if slot < 0 { ret wjDeopt(WJ_CAP) }
+  wjModUsed[slot] = 1
+  wjModSegBytes[slot] = 0
+  wjModSegBytesLen[slot] = 0
+  wjModESegItems[slot] = 0
+  wjModESegItemsLen[slot] = 0
+  wjModCodePtr[slot] = 0
+  wjIrOff = oEOff[irObj]
+  wjIrN = oELen[irObj]
+  reason := wjCompileInner(slot)
+  if reason != 0 {
+    if wjModSegBytes[slot] != 0 {
+      tok_wasm_mem_free(wjModSegBytes[slot],
+                        wjModSegBytesLen[slot])
+    }
+    if wjModESegItems[slot] != 0 {
+      tok_wasm_mem_free(wjModESegItems[slot],
+                        wjModESegItemsLen[slot])
+    }
+    wjModUsed[slot] = 0
+    ret wjDeopt(reason)
+  }
+  wjStats[0] += 1
+  ret slot + 1
+}
+fn wjCompileInner(slot:i64) -> i64 !io {
+  wjReason = 0
+  wjReasonPc = 0 - 1
+  wjCur = 0
+  if wjNext() != 2 { ret wjFail(WJ_BAD_IR) }
+  wjNTypes = wjNext()
+  wjNFuncs = wjNext()
+  wjImpFuncs = wjNext()
+  wjNGlobals = wjNext()
+  wjImpGlobals = wjNext()
+  wjNMem = wjNext()
+  wjNTables = wjNext()
+  wjStart = wjNext()
+  wjNTags = wjNext()
+  if wjReason != 0 { ret wjReason }
+  if wjNTypes < 0 || wjNTypes > WJ_MAX_TYPES {
+    ret wjFail(WJ_CAP)
+  }
+  if wjNFuncs < 0 || wjNFuncs > WJ_MAX_FUNCS {
+    ret wjFail(WJ_CAP)
+  }
+  if wjImpFuncs < 0 || wjImpFuncs > wjNFuncs {
+    ret wjFail(WJ_RANGE)
+  }
+  if wjNGlobals < 0 || wjNGlobals > WJ_MAX_GLOBALS {
+    ret wjFail(WJ_CAP)
+  }
+  if wjImpGlobals < 0 || wjImpGlobals > wjNGlobals {
+    ret wjFail(WJ_RANGE)
+  }
+  if wjNMem < 0 || wjNMem > 4 { ret wjFail(WJ_CAP) }
+  if wjNTables < 0 || wjNTables > 4 { ret wjFail(WJ_CAP) }
+  if wjStart < 0 - 1 || wjStart >= wjNFuncs {
+    ret wjFail(WJ_RANGE)
+  }
+  if wjNTags < 0 { ret wjFail(WJ_RANGE) }
+  for ti in 0..wjNTypes {
+    np := wjNext()
+    nr := wjNext()
+    if np < 0 || np > 32 || nr < 0 || nr > 32 {
+      ret wjFail(WJ_CAP)
+    }
+    wjTyNp[ti] = np
+    wjTyNr[ti] = nr
+    refPar := 0
+    refRes := 0
+    for i in 0..np {
+      tc := wjNext()
+      if tc < 0 || tc > 6 { ret wjFail(WJ_RANGE) }
+      if tc > 3 { refPar = 1 }
+      wjSigScr[i] = tc
+    }
+    for i in 0..nr {
+      tc := wjNext()
+      if tc < 0 || tc > 6 { ret wjFail(WJ_RANGE) }
+      if tc > 3 { refRes = 1 }
+      wjSigScr[np + i] = tc
+    }
+    wjTyRefPar[ti] = u8(refPar)
+    wjTyRefRes[ti] = u8(refRes)
+    sig := wjInternSig(np, nr, wjSigScr)
+    if sig < 0 { ret wjFail(WJ_CAP) }
+    wjTySig[ti] = sig
+  }
+  for fi in 0..wjNFuncs {
+    ty := wjNext()
+    defined := wjNext()
+    if ty < 0 || ty >= wjNTypes { ret wjFail(WJ_RANGE) }
+    if defined != 0 && defined != 1 { ret wjFail(WJ_RANGE) }
+    if fi < wjImpFuncs && defined != 0 {
+      ret wjFail(WJ_RANGE)
+    }
+    if fi >= wjImpFuncs && defined != 1 {
+      ret wjFail(WJ_RANGE)
+    }
+    wjFnTy[fi] = ty
+    wjFnDefined[fi] = defined
+    wjFnAddr[fi] = 0
+  }
+  for gi in 0..wjNGlobals {
+    wjGlobTy[gi] = wjNext()
+    wjGlobMut[gi] = wjNext()
+    wjGlobInitKind[gi] = wjNext()
+    wjGlobInitLo[gi] = wjNext()
+    wjGlobInitHi[gi] = wjNext()
+    if wjGlobTy[gi] < 0 || wjGlobTy[gi] > 6 {
+      ret wjFail(WJ_RANGE)
+    }
+    if wjGlobMut[gi] != 0 && wjGlobMut[gi] != 1 {
+      ret wjFail(WJ_RANGE)
+    }
+  }
+  for mi in 0..wjNMem {
+    wjMemInit[mi] = wjNext()
+    wjMemMax[mi] = wjNext()
+    wjMemImported[mi] = wjNext()
+    if wjMemInit[mi] < 0 || wjMemInit[mi] > 16384 {
+      ret wjFail(WJ_CAP)
+    }
+    if wjMemMax[mi] < 0 - 1 || wjMemMax[mi] > 16384 {
+      ret wjFail(WJ_CAP)
+    }
+  }
+  for ti in 0..wjNTables {
+    wjTabElemTy[ti] = wjNext()
+    wjTabInit[ti] = wjNext()
+    wjTabMax[ti] = wjNext()
+    wjTabImported[ti] = wjNext()
+    if wjTabElemTy[ti] < 0 || wjTabElemTy[ti] > 6 ||
+       wjTabInit[ti] < 0 || wjTabInit[ti] > 1000000 {
+      ret wjFail(WJ_RANGE)
+    }
+    if wjTabMax[ti] < 0 - 1 || wjTabMax[ti] > 10000000 {
+      ret wjFail(WJ_RANGE)
+    }
+  }
+  // defined function bodies: record stream offsets, locals
+  for fi in wjImpFuncs..wjNFuncs {
+    funcIdx := wjNext()
+    nLoc := wjNext()
+    serMaxDepth := wjNext()
+    nInstr := wjNext()
+    if funcIdx != fi { ret wjFail(WJ_RANGE) }
+    if nLoc < 0 || nLoc > WJ_MAX_LOCALS {
+      ret wjFail(WJ_CAP)
+    }
+    if serMaxDepth < 0 || serMaxDepth > WJ_MAX_DEPTH {
+      ret wjFail(WJ_CAP)
+    }
+    if nInstr < 1 || nInstr > WJ_MAX_INSTRS {
+      ret wjFail(WJ_CAP)
+    }
+    ty := wjFnTy[fi]
+    if nLoc < wjTyNp[ty] { ret wjFail(WJ_RANGE) }
+    wjFnNLoc[fi] = nLoc
+    wjFnNInstr[fi] = nInstr
+    for i in 0..nLoc {
+      tc := wjNext()
+      if tc < 0 || tc > 6 { ret wjFail(WJ_RANGE) }
+      if i < wjTyNp[ty] && tc > 3 { ret wjFail(WJ_RANGE) }
+      if tc > 4 { ret wjFail(WJ_INELIG_TABLE) }
+    }
+    wjFnIrStart[fi] = wjCur
+    for pc in 0..nInstr {
+      op := wjNext()
+      if op == 14 {
+        nt := wjNext()
+        if nt < 0 || nt > 4095 { ret wjFail(WJ_CAP) }
+        for k in 0..(nt + 1) * 4 { wjNext() }
+      } else {
+        wjNext(); wjNext(); wjNext(); wjNext()
+      }
+      if wjReason != 0 { ret wjReason }
+    }
+  }
+  // data segments: bytes into one mmap (upper bound from
+  // remaining IR fields; actual total tracked per segment)
+  wjNSegs = wjNext()
+  if wjNSegs < 0 || wjNSegs > WJ_MAX_SEGS {
+    ret wjFail(WJ_CAP)
+  }
+  segAlloc := (wjIrN - wjCur) * 4 + 4096
+  segBase := tok_wasm_mem_alloc(segAlloc)
+  if segBase == 0 { ret wjFail(WJ_HOST) }
+  wjModSegBytes[slot] = segBase
+  wjModSegBytesLen[slot] = segAlloc
+  segOff := 0
+  for si in 0..wjNSegs {
+    wjSegMode[si] = wjNext()
+    wjSegMem[si] = wjNext()
+    wjSegOffKind[si] = wjNext()
+    wjSegOffVal[si] = wjNext()
+    segLen := wjNext()
+    if wjSegMode[si] != 0 && wjSegMode[si] != 1 {
+      ret wjFail(WJ_RANGE)
+    }
+    if segLen < 0 || segLen > 268435456 {
+      ret wjFail(WJ_CAP)
+    }
+    if segOff + segLen > segAlloc { ret wjFail(WJ_CAP) }
+    wjSegLen[si] = segLen
+    wjSegBytes[si] = segOff
+    words := (segLen + 3) / 4
+    for wi in 0..words {
+      w := wjNext()
+      if w < 0 || w > 4294967295 { ret wjFail(WJ_RANGE) }
+      wjTmpCell[0] = w
+      memcpy(segBase + segOff + wi * 4, addr(wjTmpCell), 4)
+    }
+    segOff += segLen
+  }
+  // element segments (IR v2): items are funcIdx, -1 null,
+  // -2 unsupported expr (passive seg -> ineligible)
+  wjNESegs = wjNext()
+  if wjNESegs < 0 || wjNESegs > WJ_MAX_SEGS {
+    ret wjFail(WJ_CAP)
+  }
+  wjESegItemsN = 0
+  for si in 0..wjNESegs {
+    wjESegMode[si] = wjNext()
+    wjESegTable[si] = wjNext()
+    wjESegOffKind[si] = wjNext()
+    wjESegOffVal[si] = wjNext()
+    nItems := wjNext()
+    if wjESegMode[si] < 0 || wjESegMode[si] > 2 {
+      ret wjFail(WJ_RANGE)
+    }
+    if nItems < 0 || wjESegItemsN + nItems > 16384 {
+      ret wjFail(WJ_CAP)
+    }
+    wjESegLen[si] = nItems
+    wjESegItemsOff[si] = wjESegItemsN
+    for ii in 0..nItems {
+      item := wjNext()
+      if item < 0 - 2 || item >= wjNFuncs {
+        ret wjFail(WJ_RANGE)
+      }
+      wjESegItems[wjESegItemsN] = item
+      wjESegItemsN += 1
+    }
+  }
+  if wjNext() != 999999 { ret wjFail(WJ_BAD_IR) }
+  if wjCur != wjIrN { ret wjFail(WJ_BAD_IR) }
+  if wjReason != 0 { ret wjReason }
+  // whole-module eligibility (DESIGN.md 4.8)
+  if wjNTags > 0 { ret wjFail(WJ_INELIG_EXC) }
+  for ti in 0..wjNTables {
+    if wjTabElemTy[ti] != 4 {
+      ret wjFail(WJ_INELIG_TABLE)
+    }
+  }
+  for gi in 0..wjNGlobals {
+    if wjGlobTy[gi] > 3 { ret wjFail(WJ_INELIG_TABLE) }
+    if wjGlobInitKind[gi] == 9 {
+      ret wjFail(WJ_INELIG_INIT)
+    }
+    if wjGlobInitKind[gi] < 0 || wjGlobInitKind[gi] > 2 {
+      ret wjFail(WJ_RANGE)
+    }
+  }
+  for si in 0..wjNSegs {
+    if wjSegOffKind[si] == 9 { ret wjFail(WJ_INELIG_INIT) }
+    if wjSegMode[si] == 0 &&
+       (wjSegMem[si] < 0 || wjSegMem[si] >= wjNMem) {
+      ret wjFail(WJ_RANGE)
+    }
+  }
+  for si in 0..wjNESegs {
+    if wjESegMode[si] == 1 {
+      for ii in 0..wjESegLen[si] {
+        if wjESegItems[wjESegItemsOff[si] + ii] == 0 - 2 {
+          ret wjFail(WJ_INELIG_INIT)
+        }
+      }
+    }
+    if wjESegMode[si] == 0 &&
+       (wjESegTable[si] < 0 || wjESegTable[si] >= wjNTables) {
+      ret wjFail(WJ_RANGE)
+    }
+  }
+  for fi in 0..wjNFuncs {
+    ty := wjFnTy[fi]
+    if i64(wjTyRefPar[ty]) != 0 || i64(wjTyRefRes[ty]) != 0 {
+      ret wjFail(WJ_INELIG_TABLE)
+    }
+  }
+  // pass 1: validate + simulate every defined function
+  for fi in wjImpFuncs..wjNFuncs {
+    wjWalk(fi, 0)
+    if wjReason != 0 { ret wjReason }
+  }
+  // pass 2: emit
+  wjN = 0
+  wjFixN = 0
+  wjEmit = 1
+  for fi in wjImpFuncs..wjNFuncs {
+    wjEmitFunc(fi)
+    if wjReason != 0 { ret wjReason }
+  }
+  for i in 0..wjFixN {
+    if wjFixKind[i] == 1 {
+      ePatchAt(wjFixPos[i], wjFnEntryOff[wjFixTgt[i]])
+    }
+  }
+  if wjN == 0 { ret wjFail(WJ_BAD_IR) }
+  mem := tok_jit_alloc(wjN)
+  if mem == 0 { ret wjFail(WJ_HOST) }
+  memcpy(mem, addr(wjBuf), wjN)
+  if tok_jit_seal(mem, wjN) != 0 { ret wjFail(WJ_HOST) }
+  // encode element items as table entries (own/host kind)
+  itemsAlloc := wjESegItemsN * 8 + 4096
+  itemsBase := tok_wasm_mem_alloc(itemsAlloc)
+  if itemsBase == 0 { ret wjFail(WJ_HOST) }
+  wjModESegItems[slot] = itemsBase
+  wjModESegItemsLen[slot] = itemsAlloc
+  for ii in 0..wjESegItemsN {
+    item := wjESegItems[ii]
+    entry := 0
+    if item >= 0 {
+      kind := 1
+      if wjFnDefined[item] == 0 { kind = 2 }
+      entry = kind + item * 4 +
+              wjTySig[wjFnTy[item]] * 4294967296
+    }
+    wjWrite64(itemsBase, ii, entry)
+  }
+  // publish module metadata
+  wjModNFuncs[slot] = wjNFuncs
+  wjModImpFuncs[slot] = wjImpFuncs
+  wjModNGlobals[slot] = wjNGlobals
+  wjModNMem[slot] = wjNMem
+  wjModNTables[slot] = wjNTables
+  wjModNSegs[slot] = wjNSegs
+  wjModNESegs[slot] = wjNESegs
+  wjModCodePtr[slot] = mem
+  wjModCodeSize[slot] = wjN
+  for fi in 0..wjNFuncs {
+    if wjFnDefined[fi] != 0 {
+      wjModFnAddr[slot * 512 + fi] = mem + wjFnEntryOff[fi]
+    } else {
+      wjModFnAddr[slot * 512 + fi] = 0
+    }
+    wjModFnSig[slot * 512 + fi] = wjTySig[wjFnTy[fi]]
+  }
+  for gi in 0..wjNGlobals {
+    wjModGlobTy[slot * 1024 + gi] = u8(wjGlobTy[gi])
+  }
+  for si in 0..wjNSegs {
+    wjModSegMode[slot * 256 + si] = u8(wjSegMode[si])
+    wjModSegLen[slot * 256 + si] = wjSegLen[si]
+    wjModSegOff[slot * 256 + si] = wjSegBytes[si]
+  }
+  for si in 0..wjNESegs {
+    wjModESegMode[slot * 256 + si] = u8(wjESegMode[si])
+    wjModESegLen[slot * 256 + si] = wjESegLen[si]
+    wjModESegItemsOff[slot * 256 + si] = wjESegItemsOff[si]
+  }
+  ret 0
+}
+
+// ---- instantiate ----
+// spec packed array: [nGlobals, (visible,lo,hi)*,
+// nMemories, (visible,pages,maxPages)*,
+// nTables, (visible,length,max)*] with actual JS-side
+// sizes (imported entities may exceed declared initial).
+// Returns instId > 0 or -reason.
+// Bridge argument bundle (Tok caps functions at 6 arg
+// registers): tokWasmBuiltin stages object ids here.
+wjBSpec:= 0
+wjBHostTag:= 0
+wjBHostObj:= 0
+wjBGlobSync:= 0
+wjBMemArrs:= 0
+wjBTabArrs:= 0
+wjBHostArgs:= 0
+wjBHostRes:= 0
+wjBArg:= 0
+wjBRes:= 0
+
+fn wjInstantiateInst(moduleId:i64) -> i64 !io {
+  specObj := wjBSpec
+  hostTag := wjBHostTag
+  hostObj := wjBHostObj
+  globSync := wjBGlobSync
+  memArrs := wjBMemArrs
+  tabArrs := wjBTabArrs
+  hostArgs := wjBHostArgs
+  hostRes := wjBHostRes
+  if moduleId < 1 || moduleId > WJ_MAX_MODULES {
+    ret wjDeopt(WJ_RANGE)
+  }
+  mod := moduleId - 1
+  if i64(wjModUsed[mod]) == 0 { ret wjDeopt(WJ_RANGE) }
+  if !wjArrDbl(specObj) { ret wjDeopt(WJ_BAD_IR) }
+  nGlob := wjModNGlobals[mod]
+  nMem := wjModNMem[mod]
+  nTab := wjModNTables[mod]
+  need := 1 + nGlob * 3 + 1 + nMem * 3 + 1 + nTab * 3
+  if oELen[specObj] < need { ret wjDeopt(WJ_BAD_IR) }
+  p := 0
+  if wjArrGet(specObj, p) != nGlob { ret wjDeopt(WJ_BAD_IR) }
+  p += 1
+  globSpec := p
+  p += nGlob * 3
+  if wjArrGet(specObj, p) != nMem { ret wjDeopt(WJ_BAD_IR) }
+  p += 1
+  memSpec := p
+  p += nMem * 3
+  if wjArrGet(specObj, p) != nTab { ret wjDeopt(WJ_BAD_IR) }
+  p += 1
+  tabSpec := p
+  for mi in 0..nMem {
+    pages := wjArrGet(specObj, memSpec + mi * 3 + 1)
+    maxPages := wjArrGet(specObj, memSpec + mi * 3 + 2)
+    if pages < 0 || pages > 16384 || maxPages < 0 - 1 ||
+       maxPages > 16384 { ret wjDeopt(WJ_CAP) }
+  }
+  for ti in 0..nTab {
+    tlen := wjArrGet(specObj, tabSpec + ti * 3 + 1)
+    tmax := wjArrGet(specObj, tabSpec + ti * 3 + 2)
+    if tlen < 0 || tlen > 1000000 || tmax < 0 - 1 ||
+       tmax > 10000000 { ret wjDeopt(WJ_CAP) }
+  }
+  slot := 0 - 1
+  for i in 0..WJ_MAX_INSTS {
+    if i64(wjInstUsed[i]) == 0 && slot < 0 { slot = i }
+  }
+  if slot < 0 { ret wjDeopt(WJ_CAP) }
+  wjInstUsed[slot] = 1
+  wjInstMod[slot] = mod
+  for i in 0..48 { wjInstCtx[slot * 48 + i] = 0 }
+  wjInstGlobPtr[slot] = 0
+  wjInstSegCtx[slot] = 0
+  wjInstESegCtx[slot] = 0
+  wjInstHostTag[slot] = hostTag
+  wjInstHostObj[slot] = hostObj
+  wjInstGlobSync[slot] = globSync
+  wjInstMemArrs[slot] = memArrs
+  wjInstTabArrs[slot] = tabArrs
+  wjInstHostArgs[slot] = hostArgs
+  wjInstHostRes[slot] = hostRes
+  globPtr := tok_wasm_mem_alloc(nGlob * 8 + 4096)
+  if globPtr == 0 { ret wjInstFail(slot) }
+  wjInstGlobPtr[slot] = globPtr
+  for gi in 0..nGlob {
+    vis := wjArrGet(specObj, globSpec + gi * 3)
+    lo := wjArrGet(specObj, globSpec + gi * 3 + 1) &
+          4294967295
+    hi := wjArrGet(specObj, globSpec + gi * 3 + 2) &
+          4294967295
+    wjInstGlobVis[slot * 1024 + gi] = u8(vis & 1)
+    wjWrite64(globPtr, gi, lo | (hi << 32))
+  }
+  for mi in 0..nMem {
+    vis := wjArrGet(specObj, memSpec + mi * 3)
+    pages := wjArrGet(specObj, memSpec + mi * 3 + 1)
+    maxPages := wjArrGet(specObj, memSpec + mi * 3 + 2)
+    wjInstMemVis[slot * 4 + mi] = u8(vis & 1)
+    bytes := pages * 65536
+    handle := wjArrElemHandle(memArrs, mi)
+    byteObj := wjArrElemObj(memArrs, mi)
+    base := 0
+    if handle != 0 && nbSlot(handle) >= 0 {
+      // share the JS buffer backing (data segments are
+      // already applied there by instantiate)
+      hs := nbSlot(handle)
+      nbRef[hs] += 1
+      base = nbPtr[hs]
+      wjInstCtx[slot * 48 + 40 + mi] = handle
+    } else {
+      base = tok_wasm_mem_alloc(bytes)
+      if base == 0 && bytes > 0 { ret wjInstFail(slot) }
+    }
+    wjInstCtx[slot * 48 + 4 + mi * 3] = base
+    wjInstCtx[slot * 48 + 5 + mi * 3] = bytes
+    wjInstCtx[slot * 48 + 6 + mi * 3] = maxPages
+    if handle != 0 {
+      // shared above, nothing to copy
+    } else if wjArrDbl(byteObj) {
+      n := oELen[byteObj]
+      if n > bytes { n = bytes }
+      if n > 0 && base != 0 {
+        tok_wasm_sync_in(base,
+                         addr(dv) + oEOff[byteObj] * 8, n)
+      }
+    }
+  }
+  for ti in 0..nTab {
+    vis := wjArrGet(specObj, tabSpec + ti * 3)
+    tlen := wjArrGet(specObj, tabSpec + ti * 3 + 1)
+    tmax := wjArrGet(specObj, tabSpec + ti * 3 + 2)
+    wjInstTabVis[slot * 4 + ti] = u8(vis & 1)
+    base := tok_wasm_mem_alloc(tlen * 8)
+    if base == 0 && tlen > 0 { ret wjInstFail(slot) }
+    wjInstCtx[slot * 48 + 26 + ti] = base
+    wjInstCtx[slot * 48 + 30 + ti] = tlen
+    wjInstCtx[slot * 48 + 34 + ti] = tmax
+    syncObj := wjArrElemObj(tabArrs, ti)
+    if wjArrDbl(syncObj) && oELen[syncObj] >= 1 + tlen * 3 {
+      for ei in 0..tlen {
+        kind := wjArrGet(syncObj, 1 + ei * 3)
+        a := wjArrGet(syncObj, 2 + ei * 3)
+        sig := wjArrGet(syncObj, 3 + ei * 3)
+        entry := 0
+        if kind != 0 && kind <= 2 && a >= 0 &&
+           a <= 1073741823 && sig >= 0 && sig < WJ_MAX_SIGS {
+          entry = kind + a * 4 + sig * 4294967296
+        }
+        wjWrite64(base, ei, entry)
+      }
+    }
+  }
+  nSegs := wjModNSegs[mod]
+  segCtx := tok_wasm_mem_alloc(nSegs * 24 + 4096)
+  if segCtx == 0 { ret wjInstFail(slot) }
+  wjInstSegCtx[slot] = segCtx
+  for si in 0..nSegs {
+    wjWrite64(segCtx, si * 3,
+              wjModSegBytes[mod] + wjModSegOff[mod * 256 + si])
+    wjWrite64(segCtx, si * 3 + 1, wjModSegLen[mod * 256 + si])
+    dropped := 0
+    if i64(wjModSegMode[mod * 256 + si]) == 0 { dropped = 1 }
+    wjWrite64(segCtx, si * 3 + 2, dropped)
+  }
+  nESegs := wjModNESegs[mod]
+  esegCtx := tok_wasm_mem_alloc(nESegs * 24 + 4096)
+  if esegCtx == 0 { ret wjInstFail(slot) }
+  wjInstESegCtx[slot] = esegCtx
+  for si in 0..nESegs {
+    wjWrite64(esegCtx, si * 3,
+              wjModESegItems[mod] +
+              wjModESegItemsOff[mod * 256 + si] * 8)
+    wjWrite64(esegCtx, si * 3 + 1,
+              wjModESegLen[mod * 256 + si])
+    dropped := 0
+    if i64(wjModESegMode[mod * 256 + si]) != 1 {
+      dropped = 1
+    }
+    wjWrite64(esegCtx, si * 3 + 2, dropped)
+  }
+  wjInstCtx[slot * 48 + 0] = 1463895274
+  wjInstCtx[slot * 48 + 1] = addr(wjDepthCell)
+  wjInstCtx[slot * 48 + 2] = addr(jsJitTicks)
+  wjInstCtx[slot * 48 + 3] = globPtr
+  wjInstCtx[slot * 48 + 16] = tok_wasm_host_addr()
+  wjInstCtx[slot * 48 + 17] = slot + 1
+  wjInstCtx[slot * 48 + 18] = segCtx
+  wjInstCtx[slot * 48 + 19] = nSegs
+  wjInstCtx[slot * 48 + 20] = 0 - 1
+  wjInstCtx[slot * 48 + 21] = moduleId
+  wjInstCtx[slot * 48 + 22] = esegCtx
+  wjInstCtx[slot * 48 + 23] = addr(wjStackCell)
+  wjInstCtx[slot * 48 + 24] = 3145728
+  wjInstCtx[slot * 48 + 25] =
+    addr(wjModFnAddr) + mod * 512 * 8
+  wjStats[1] += 1
+  ret slot + 1
+}
+fn wjInstFail(slot:i64) -> i64 !io {
+  wjFreeInstSlot(slot)
+  ret wjDeopt(WJ_HOST)
+}
+fn wjFreeInstSlot(slot:i64) !io {
+  mod := wjInstMod[slot]
+  for mi in 0..4 {
+    base := wjInstCtx[slot * 48 + 4 + mi * 3]
+    len := wjInstCtx[slot * 48 + 5 + mi * 3]
+    shared := wjInstCtx[slot * 48 + 40 + mi]
+    if shared != 0 {
+      nbRelease(shared)
+      wjInstCtx[slot * 48 + 40 + mi] = 0
+    } else if base != 0 {
+      tok_wasm_mem_free(base, len)
+    }
+    wjInstCtx[slot * 48 + 4 + mi * 3] = 0
+  }
+  for ti in 0..4 {
+    base := wjInstCtx[slot * 48 + 26 + ti]
+    len := wjInstCtx[slot * 48 + 30 + ti]
+    if base != 0 { tok_wasm_mem_free(base, len * 8) }
+    wjInstCtx[slot * 48 + 26 + ti] = 0
+  }
+  if wjInstGlobPtr[slot] != 0 {
+    tok_wasm_mem_free(wjInstGlobPtr[slot],
+                      wjModNGlobals[mod] * 8 + 4096)
+    wjInstGlobPtr[slot] = 0
+  }
+  if wjInstSegCtx[slot] != 0 {
+    tok_wasm_mem_free(wjInstSegCtx[slot],
+                      wjModNSegs[mod] * 24 + 4096)
+    wjInstSegCtx[slot] = 0
+  }
+  if wjInstESegCtx[slot] != 0 {
+    tok_wasm_mem_free(wjInstESegCtx[slot],
+                      wjModNESegs[mod] * 24 + 4096)
+    wjInstESegCtx[slot] = 0
+  }
+  wjInstUsed[slot] = 0
+}
+fn wjFreeInst(inst:i64) -> i64 !io {
+  if inst < 1 || inst > WJ_MAX_INSTS { ret 12 }
+  slot := inst - 1
+  if i64(wjInstUsed[slot]) == 0 { ret 12 }
+  wjFreeInstSlot(slot)
+  ret 0
+}
+
+// ---- top-level native call ----
+// argArr/resArr are packed lo/hi u32 pairs per value.
+// Returns status (0 ok, trap/host code otherwise); sync-out
+// runs on every outcome so mutations before a trap or JS
+// exception are visible to JS, matching the interpreter.
+fn wjCallInst(inst:i64, funcIdx:i64) -> i64 !io {
+  argObj := wjBArg
+  resObj := wjBRes
+  globSync := wjBGlobSync
+  memArrs := wjBMemArrs
+  tabArrs := wjBTabArrs
+  if inst < 1 || inst > WJ_MAX_INSTS { ret 12 }
+  slot := inst - 1
+  if i64(wjInstUsed[slot]) == 0 { ret 12 }
+  mod := wjInstMod[slot]
+  if funcIdx < 0 || funcIdx >= wjModNFuncs[mod] { ret 12 }
+  fnAddr := wjModFnAddr[mod * 512 + funcIdx]
+  if fnAddr == 0 { ret 12 }
+  if !wjArrDbl(argObj) || !wjArrDbl(resObj) { ret 12 }
+  wjInstGlobSync[slot] = globSync
+  wjInstMemArrs[slot] = memArrs
+  wjInstTabArrs[slot] = tabArrs
+  sig := wjModFnSig[mod * 512 + funcIdx]
+  np := i64(wjSigNp[sig])
+  nr := i64(wjSigNr[sig])
+  if oELen[argObj] < np * 2 || oELen[resObj] < nr * 2 {
+    ret 12
+  }
+  st := wjSyncIn(inst)
+  if st != 0 { ret st }
+  for i in 0..np {
+    lo := wjArrGet(argObj, i * 2) & 4294967295
+    hi := wjArrGet(argObj, i * 2 + 1) & 4294967295
+    wjCallArgs[i] = lo | (hi << 32)
+  }
+  wjInstCtx[slot * 48 + 20] = 0 - 1
+  status := tok_wasm_call(fnAddr, wjCtxPtr(slot),
+                          addr(wjCallArgs), addr(wjCallRes))
+  wjSyncOut(inst)
+  for i in 0..nr {
+    wjArrSet(resObj, i * 2, wjCallRes[i] & 4294967295)
+    wjArrSet(resObj, i * 2 + 1,
+             (wjCallRes[i] >> 32) & 4294967295)
+  }
+  wjStats[2] += 1
+  if status >= 1 && status <= 9 || status == 20 {
+    wjStats[6] += 1
+  }
+  ret status
+}
+
+// ---- host-event dispatch (called from native code via
+// the host trampoline; ctx/event/index/args/results) ----
+// Events: 1 memory.grow (JS), 2 call host entry (JS),
+// 3 deadline tick, 4 table.grow, 5 table.copy,
+// 6 table.fill, 7 table.init (Tok-side, bounds-checked).
+export fn tok_wasm_dispatch(ctx:i64, event:i64,
+    index:i64, args:i64, results:i64) -> i64 !io {
+  inst := wjRead64(ctx, 17)
+  if inst < 1 || inst > WJ_MAX_INSTS { ret 12 }
+  slot := inst - 1
+  if i64(wjInstUsed[slot]) == 0 { ret 12 }
+  if ctx != wjCtxPtr(slot) { ret 12 }
+  mod := wjInstMod[slot]
+  wjStats[3] += 1
+  if event == 3 {
+    if jsBudgetCheck() != 0 { ret 11 }
+    ret 0
+  }
+  if event == 4 {
+    if index < 0 || index >= wjModNTables[mod] { ret 12 }
+    delta := wjRead64(args, 0) & 4294967295
+    init := wjRead64(args, 1)
+    oldLen := wjInstCtx[slot * 48 + 30 + index]
+    maxLen := wjInstCtx[slot * 48 + 34 + index]
+    newLen := oldLen + delta
+    if newLen > 1000000 ||
+       maxLen >= 0 && newLen > maxLen {
+      wjWrite64(results, 0, 0 - 1)
+      ret 0
+    }
+    if delta > 0 {
+      base := wjInstCtx[slot * 48 + 26 + index]
+      nb := tok_wasm_mem_alloc(newLen * 8)
+      if nb == 0 {
+        wjWrite64(results, 0, 0 - 1)
+        ret 0
+      }
+      if base != 0 && oldLen > 0 {
+        memcpy(nb, base, oldLen * 8)
+      }
+      tok_wasm_entries_fill(nb + oldLen * 8, delta, init)
+      if base != 0 { tok_wasm_mem_free(base, oldLen * 8) }
+      wjInstCtx[slot * 48 + 26 + index] = nb
+      wjInstCtx[slot * 48 + 30 + index] = newLen
+    }
+    wjWrite64(results, 0, oldLen)
+    ret 0
+  }
+  if event == 5 || event == 6 || event == 7 {
+    dst := wjRead64(args, 0) & 4294967295
+    src := wjRead64(args, 1)
+    n := wjRead64(args, 2) & 4294967295
+    if event == 6 {
+      ti := index
+      if ti < 0 || ti >= wjModNTables[mod] { ret 12 }
+      tlen := wjInstCtx[slot * 48 + 30 + ti]
+      if dst + n > tlen { ret 5 }
+      base := wjInstCtx[slot * 48 + 26 + ti]
+      tok_wasm_entries_fill(base + dst * 8, n, src)
+      ret 0
+    }
+    dstTab := index % 4
+    srcIdx := index / 4
+    if dstTab >= wjModNTables[mod] { ret 12 }
+    dstLen := wjInstCtx[slot * 48 + 30 + dstTab]
+    srcOff := src & 4294967295
+    if dst + n > dstLen { ret 5 }
+    if event == 5 {
+      if srcIdx >= wjModNTables[mod] { ret 12 }
+      srcLen := wjInstCtx[slot * 48 + 30 + srcIdx]
+      if srcOff + n > srcLen { ret 5 }
+      if n > 0 {
+        memmove(wjInstCtx[slot * 48 + 26 + dstTab] + dst * 8,
+                wjInstCtx[slot * 48 + 26 + srcIdx] +
+                srcOff * 8, n * 8)
+      }
+      ret 0
+    }
+    // table.init: srcIdx is the elem segment index
+    if srcIdx >= wjModNESegs[mod] { ret 12 }
+    esegCtx := wjInstESegCtx[slot]
+    segLen := wjRead64(esegCtx, srcIdx * 3 + 1)
+    if wjRead64(esegCtx, srcIdx * 3 + 2) != 0 { segLen = 0 }
+    if srcOff + n > segLen { ret 5 }
+    if n > 0 {
+      memcpy(wjInstCtx[slot * 48 + 26 + dstTab] + dst * 8,
+             wjRead64(esegCtx, srcIdx * 3) + srcOff * 8,
+             n * 8)
+    }
+    ret 0
+  }
+  if event == 1 || event == 2 {
+    // JS-visible state current before the callback, and
+    // callback mutations (incl. grow) synced back in after
+    wjSyncOut(inst)
+    hostArgs := wjInstHostArgs[slot]
+    hostRes := wjInstHostRes[slot]
+    if !wjArrDbl(hostArgs) || !wjArrDbl(hostRes) { ret 12 }
+    np := wjInstCtx[slot * 48 + 38]
+    nr := wjInstCtx[slot * 48 + 39]
+    if event == 1 {
+      wjArrSet(hostArgs, 0, wjRead64(args, 0) & 4294967295)
+    } else {
+      if np < 0 || np > 32 || nr < 0 || nr > 32 { ret 12 }
+      if oELen[hostArgs] < np * 2 ||
+         oELen[hostRes] < nr * 2 { ret 12 }
+      for i in 0..np {
+        v := wjRead64(args, i)
+        wjArrSet(hostArgs, i * 2, v & 4294967295)
+        wjArrSet(hostArgs, i * 2 + 1,
+                 (v >> 32) & 4294967295)
+      }
+    }
+    if sp + 8 >= CAP_STACK { ret 12 }
+    base := sp
+    stT[sp] = wjInstHostTag[slot]
+    stN[sp] = 0.0
+    stO[sp] = wjInstHostObj[slot]
+    sp += 1
+    pushNum(f64(event))
+    pushNum(f64(index))
+    pushObj(T_ARR, hostArgs)
+    pushObj(T_ARR, hostRes)
+    callSync(base, 4, T_UNDEF, 0.0, 0)
+    status := 12
+    if stT[base] == T_NUM { status = i64(stN[base]) }
+    sp = base
+    if excFlag != 0 {
+      if jsInterrupt != 0 { ret 11 }
+      // hostFn is family code and catches JS exceptions
+      // itself; an escape here is an internal error
+      excFlag = 0
+      status = 10
+    }
+    if event == 1 {
+      wjWrite64(results, 0, wjArrGet(hostRes, 0))
+    } else {
+      for i in 0..nr {
+        lo := wjArrGet(hostRes, i * 2) & 4294967295
+        hi := wjArrGet(hostRes, i * 2 + 1) & 4294967295
+        wjWrite64(results, i, lo | (hi << 32))
+      }
+    }
+    st := wjSyncIn(inst)
+    if status == 0 && st != 0 { ret st }
+    if status < 0 || status > 20 { ret 12 }
+    ret status
+  }
+  ret 12
+}
+
+// ---- bridge support ops ----
+fn wjInternSigCodes(codesObj:i64) -> i64 !io {
+  if !wjArrDbl(codesObj) || oELen[codesObj] < 2 { ret 0 - 1 }
+  np := wjArrGet(codesObj, 0)
+  nr := wjArrGet(codesObj, 1)
+  if np < 0 || np > 32 || nr < 0 || nr > 32 { ret 0 - 1 }
+  if oELen[codesObj] < 2 + np + nr { ret 0 - 1 }
+  for i in 0..np + nr {
+    tc := wjArrGet(codesObj, 2 + i)
+    if tc < 0 || tc > 6 { ret 0 - 1 }
+    wjSigScr[i] = tc
+  }
+  ret wjInternSig(np, nr, wjSigScr)
+}
+fn wjFillStats(arrObj:i64) -> i64 !io {
+  if !wjArrDbl(arrObj) || oELen[arrObj] < 8 { ret 12 }
+  for i in 0..8 { wjArrSet(arrObj, i, wjStats[i]) }
+  ret 0
+}
+// Realm reset / snapshot restore: free native memories and
+// registry state. Code blobs are freed by tok_jit_free_all
+// (jsReset / jsSnapshotRestore); module/instance ids from
+// the old realm are invalid afterwards, exactly like JIT
+// code pointers. Snapshot save happens post-prelude before
+// page code, so no wasm state is ever snapshotted.
+fn wjReset() !io {
+  for slot in 0..WJ_MAX_INSTS {
+    if i64(wjInstUsed[slot]) != 0 {
+      wjFreeInstSlot(slot)
+    }
+  }
+  for slot in 0..WJ_MAX_MODULES {
+    if i64(wjModUsed[slot]) != 0 {
+      if wjModSegBytes[slot] != 0 {
+        tok_wasm_mem_free(wjModSegBytes[slot],
+                          wjModSegBytesLen[slot])
+      }
+      if wjModESegItems[slot] != 0 {
+        tok_wasm_mem_free(wjModESegItems[slot],
+                          wjModESegItemsLen[slot])
+      }
+      wjModUsed[slot] = 0
+      wjModCodePtr[slot] = 0
+    }
+  }
+  nbReset()
+  wjSigN = 0
+  wjDepthCell[0] = 0
+  wjStackCell[0] = 0
+  for i in 0..8 { wjStats[i] = 0 }
+}

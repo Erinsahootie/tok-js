@@ -3057,3 +3057,78 @@ long pluto_snap_read(void *ptr, long len) {
     snap_cursor += len;
     return len;
 }
+
+// ---- tok-wasm host trampolines (wasm_jit.tok) ----
+// Native wasm entry: status = fn(ctx, args, results).
+// Host events from native code call tok_wasm_host, which
+// forwards to the exported Tok dispatch (imports, grow,
+// deadline, table ops). W^X discipline as the JS JIT:
+// code mappings are tok_jit_alloc/seal; linear memories
+// and registry data are plain RW mmap, never executable.
+#include <stdint.h>
+long tok_wasm_dispatch(long ctx, long event, long index,
+                       long args, long results);
+typedef long (*tok_wasm_fn)(long *ctx, long *args,
+                            long *results);
+long tok_wasm_call(long fn, long ctx, long args,
+                   long results) {
+    tok_wasm_fn f = (tok_wasm_fn)(uintptr_t)fn;
+    return f((long *)(uintptr_t)ctx,
+             (long *)(uintptr_t)args,
+             (long *)(uintptr_t)results);
+}
+static long tok_wasm_host(long *ctx, long event, long index,
+                          long *args, long *results) {
+    return tok_wasm_dispatch((long)(uintptr_t)ctx, event,
+                             index, (long)(uintptr_t)args,
+                             (long)(uintptr_t)results);
+}
+long tok_wasm_host_addr(void) {
+    return (long)(uintptr_t)(void *)tok_wasm_host;
+}
+void *tok_wasm_mem_alloc(long bytes) {
+    if (bytes <= 0) bytes = 4096;
+    long n = (bytes + 4095) / 4096 * 4096;
+    void *p = mmap(NULL, (size_t)n, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+long tok_wasm_mem_free(long p, long bytes) {
+    if (!p) return 0;
+    long n = (bytes + 4095) / 4096 * 4096;
+    if (n <= 0) n = 4096;
+    return munmap((void *)(uintptr_t)p, (size_t)n);
+}
+// Host log (deopt lines): stderr in the CLI, never stdout,
+// so differential stdout stays identical to Node/Bun.
+void tok_wasm_log(const char *msg, long len) {
+    if (len > 0) fwrite(msg, 1, (size_t)len, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+// Linear-memory sync against the JS byte array (packed
+// doubles, one byte value each): native loop, both ways.
+long tok_wasm_sync_in(long dst, double *src, long n) {
+    unsigned char *d = (unsigned char *)(uintptr_t)dst;
+    for (long i = 0; i < n; i++)
+        d[i] = (unsigned char)src[i];
+    return 0;
+}
+long tok_wasm_sync_out(double *dst, long src, long n) {
+    const unsigned char *s =
+        (const unsigned char *)(uintptr_t)src;
+    for (long i = 0; i < n; i++) dst[i] = (double)s[i];
+    return 0;
+}
+long tok_wasm_entries_fill(long dst, long n, long v) {
+    long *d = (long *)(uintptr_t)dst;
+    for (long i = 0; i < n; i++) d[i] = v;
+    return 0;
+}
+// Native byte-buffer fill (__tokBytes op 6, wasm_jit.tok).
+long tok_wasm_fill_bytes(long dst, long n, long v) {
+    if (!dst || n <= 0) return 0;
+    memset((void *)(uintptr_t)dst, (int)(v & 0xff),
+           (size_t)n);
+    return 0;
+}

@@ -1,0 +1,6 @@
+bridge-hidden undefined undefined undefined
+add 42
+div-trap RuntimeError integer divide by zero
+unreach-trap RuntimeError unreachable
+fallback-result 7
+stats 2 2 3 0 1 4 2 1 0

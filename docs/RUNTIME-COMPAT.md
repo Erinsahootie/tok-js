@@ -534,6 +534,155 @@ Options, ranked:
   Security: wasm code runs with the host realm's powers
   only through its imports; no sandbox claim beyond the
   engine's own memory bounds.
+- **tok-wasm baseline JIT. DONE local 2026-12-18
+  (unpushed; Erin approved both wasm directions
+  17:31 MST, JIT first, tokc->wasm target next).**
+  Design as built: when the tok-js engine hosts the
+  family (CLI + Pluto tok-js; never QuickJS), each
+  instance is offered for native compilation at
+  instantiate time. The family serializes the
+  validator's decoded IR into a flat packed-double
+  stream; `tok-js/wasm_jit.tok` (~3.1k lines, leading
+  `use` from `js.tok`) range-checks it as untrusted
+  input, checks eligibility, and emits x86-64 baseline
+  code (canonical i64 slots, operand stack in frame
+  slots, W^X via the JS JIT's `tok_jit_alloc`/`seal`,
+  depth + native-stack budget cells, shared
+  `jsJitTicks` deadline routed through a host event so
+  interrupts stay uncatchable). Bridge is the
+  `__tokWasm` builtin mirroring `__tokHost` (captured +
+  deleted by the family before page/user code; host
+  trampolines in `jit_shim.c` and Pluto `tok_host.rs`
+  mirrors, dispatch reference cfg-gated so feature-off
+  Pluto links). Eligible: all MVP numeric/control
+  (incl. br_table params/results, multi-value, select),
+  locals/globals, direct calls/recursion, imports
+  (JS functions, memory, table, global), funcref
+  tables + call_indirect (own/foreign/null/mismatch),
+  table get/set/grow/size/fill/copy/init, linear
+  memory load/store/size/grow/fill/copy/init/drop,
+  active+passive data/elem, start. Traps are
+  interpreter-identical messages. Ineligible modules
+  fall back whole-module to the interpreter with a
+  reason code host-logged once per module
+  (`tok-wasm: deopt <reason>` on stderr/host log, page
+  console silent) and counted in the non-enumerable
+  `__tokWasmStats()` test hook (modules/instances/
+  native calls/host events/deopts/last reason/traps/
+  sync bytes/fallbacks; `__tokWasmForceFallback` forces
+  the interpreter for differential checks). Ineligible:
+  exceptions/tags, tail calls, externref/exnref types,
+  ref-typed params/results/globals (incl. table.get
+  returning funcref to JS), >4 memories/tables, caps
+  (512 types/funcs, 1024 globals, 512 locals, 1024
+  operand depth, 65536 instrs/func, 256 segs, 4095
+  br_table targets, 4 MiB code, 16 modules, 64
+  instances, 4096 signatures, 1M native table entries,
+  16384 elem items), unsupported initializers, JIT
+  disabled/non-x86-64 host. QuickJS observables are
+  unchanged (no bridge, always interprets).
+  Memory/table/global sync: internal entities copy in
+  once at instantiate and never sync (compute fast
+  path); imported/exported (visible) entities sync in
+  before and out after every native call and around
+  every JS host callback, so reentrant imports that
+  mutate exported state and call back in observe
+  interpreter-identical state, and pre-trap mutations
+  are visible. Large-memory fix (2026-12-18): the JS
+  byte array behind ArrayBuffer (one packed double per
+  byte) trapped the engine at ~1 MiB -- doubling growth
+  past the dv pool, and the region-allocator OOM
+  dummy-offset copy loop walked off the pool instead of
+  unwinding with the catchable RangeError (plain JS
+  numeric arrays trapped the same way; copy loops now
+  check the dummy sentinel). ArrayBuffers >= 64 KiB in
+  both preludes (CLI + Pluto dom) are native mmap
+  buffers via the `__tokBytes` bridge (registry +
+  generation-tagged handles in `wasm_jit.tok`, freed on
+  realm reset/snapshot fixups, stale snapshot handles
+  reallocate zeroed); a wasm instance shares that
+  backing as its linear memory (refcounted, so a
+  reentrant grow/detach cannot munmap under a live
+  native frame), so large-memory sync is zero-copy --
+  copy-syncing tokc.wasm's ~39 MiB memory around every
+  import was 6.5 GB of memcpy. Small memories keep the
+  byte-array bulk copy (`__tokWasmBytes` hook in both
+  preludes returns array or handle; shadow-array JS
+  copy if absent). Emit buffer raised 256 KiB -> 4 MiB
+  (tokc.wasm deopted code-too-big into the interpreter,
+  then hit the memory trap; arena 288 -> 320 MiB BSS
+  funds emit + fixups).
+  Differential: CLI `tests/runtime/wasm_08-large-memory`
+  (grow 1/4/16 MiB JIT + forced fallback, import
+  observing/mutating 16 MiB memory, JS-side grow,
+  large ArrayBuffer/DataView/transfer) and
+  `wasm_07-tok-wasm`
+  (imports/reentrancy, tables/call_indirect, memory
+  sync/grow-detach, passive data, traps, trunc_sat
+  clamp, multi-value, br_table, start, exceptions
+  fallback, force-fallback equivalence, 4-arg distinct
+  defined+import calls) identical stdout tok-js/Node/
+  Bun; tok-only `06-tok-wasm` pins stats, exact trap
+  messages, fallback reason, bridge hiding. Pluto
+  `dom_stage_wasm` gained `tok-wasm-native` (sync 6/6
+  scripts incl. large-memory,
+  async 2/2 identical QuickJS vs tok native incl. trap
+  messages + silent console; deopt lines on host
+  stderr only for the exceptions scripts). Gates:
+  tok-js `tests/run.py` ALL PASS (45),
+  `tests/runtime/run.py` ALL PASS (70); pluto-js lib
+  feature-on 465/0/2, feature-off 427/0/2;
+  tok_production 1/1. Bench (kernels module, shared
+  CPU so ranges are wide; exported 4-page memory sync
+  included in tok numbers): tok native ms/call across
+  runs fib24 0.18-2.9, loopsum10^7 4.7-64,
+  sieve100k 0.19-5.8, matmul64 0.23-8.0,
+  mandel200 2.6-33.5; Node same session fib24
+  0.17-0.22, loopsum 3.4-3.9, sieve 0.20-0.28,
+  matmul 0.23-0.32, mandel 2.5-2.7 — tok overlaps Node
+  at best under load, typically a few-x behind; the
+  scratch prototype measured 4.5-9.4x native on a
+  quieter CPU. Interpreter small tier for scale
+  (force-fallback, same session): fib22 ~1.9 s,
+  loopsum200k ~10.3 s, sieve20k ~4.3 s, matmul32
+  ~6.0 s, mandel100 minutes (prototype measured
+  240 s); native is ~4 orders of magnitude faster
+  than interpreting.
+  Instantiate cost in tok-js is 0.24-0.43 s for the
+  kernels module vs Node ~0.7 ms, dominated by the JS
+  validator+serializer running in tok-js (translator
+  itself sub-ms in the prototype); compile is lazy at
+  first instantiate, cached per Module. En route fixes:
+  family `truncToInt` saturating u64 clamp now wraps
+  to -1n (was 2^64-1n); scratch arg/result slots made
+  ascending in memory (descending slots permuted
+  multi-arg call arguments — prototype differential
+  missed distinct multi-arg calls); CLI prelude
+  `writeFloat` + Pluto dom `floatToBytes` exponent
+  renormalisation (`log2(2^63-1024)` rounded up,
+  DataView f64 bits landed as 2^63); tokc entry points
+  now call `tok_init` when exports exist (first export
+  call from C re-ran global initialisers and exhausted
+  the arena; both compilers fixed, bootstrap fixpoint
+  byte-identical, tok-lang tests 224 pass / 118 fail
+  all missing rv64-emu binary). Partials: instance
+  slots (64) leak until realm reset if a page drops
+  Instances (bounded, then interpreter fallback);
+  mixed interpreted+native call depth can exceed the
+  4096 cap (native depth/stack-budget cells still
+  protect the native stack); NaN payloads not
+  preserved; SSE4.1 `roundsd` assumed on x86-64 hosts;
+  small visible-memory sync copies the whole memory per
+  call (512 KiB/call for the kernels module) — internal
+  and large (native-backed, shared) memory avoid it;
+  native-buffer slots (16384, 2 GiB total) leak until
+  detach/transfer/reset (no GC finalisation of
+  ArrayBuffer objects yet), and copying a >~2 MiB
+  buffer into a plain JS array (Blob/TextDecoder over
+  huge buffers) is a RangeError partial. Tok->wasm
+  target has since landed (tok-lang docs/WASM.md);
+  tokc.wasm self-compiles byte-identically under this
+  JIT.
 - **RT4 Node compat (CLI only). DONE local 2026-12-18
   (unpushed).** Design as built: `runtime/node_compat.js`
   (~4.6k lines) spliced into the prelude closure by

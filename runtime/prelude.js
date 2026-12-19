@@ -1253,7 +1253,126 @@
   iface("TextDecoder", TextDecoder, textDecoderProto);
 
   // ---- ArrayBuffer / DataView / typed arrays ----
-  var bufferBrand = new WeakMap(); // ArrayBuffer -> {bytes:[], detached, max}
+  // Storage: small buffers (< 64 KiB) are a JS byte array
+  // (packed doubles); large buffers are native mmap via
+  // the __tokBytes bridge (wasm_jit.tok nbOp). The byte
+  // array alone trapped the engine at ~1 MiB (dv pool
+  // doubling growth past CAP_DBL), capping wasm linear
+  // memory there; native buffers make memory.grow to
+  // 16 MiB+ (tokc.wasm: ~39 MiB) ordinary. Brand:
+  // {bytes:[]|null, nb:handle, len, detached, max}.
+  var bufferBrand = new WeakMap();
+  var tokBytes = typeof globalThis.__tokBytes === "function"
+    ? globalThis.__tokBytes : null;
+  if (tokBytes) delete globalThis.__tokBytes;
+  var NB_THRESHOLD = 65536;
+  function bufMake(len, max) {
+    if (len >= NB_THRESHOLD && tokBytes) {
+      var h = tokBytes(0, len);
+      if (h < 0)
+        throw new RangeError("Invalid array buffer length");
+      return { bytes: null, nb: h, len: len,
+               detached: false, max: max };
+    }
+    if (len >= 1048576)
+      throw new RangeError("Invalid array buffer length");
+    // Push-built so the array stays packed-double: the
+    // tok-wasm bridge bulk-copies this region directly.
+    var bytes = [];
+    for (var i = 0; i < len; i++) bytes.push(0);
+    return { bytes: bytes, nb: 0, len: len,
+             detached: false, max: max };
+  }
+  function bufLen(b) { return b.detached ? 0 : b.len; }
+  // A native handle can go stale across a Pluto startup
+  // snapshot restore (registry freed + generation bumped;
+  // prelude-created buffers ride the snapshot). Reallocate
+  // zeroed at the recorded length instead of dangling.
+  function bufEnsure(b) {
+    if (b.nb && tokBytes && tokBytes(9, b.nb) < 0) {
+      var h = tokBytes(0, b.len);
+      if (h < 0)
+        throw new RangeError("Invalid array buffer length");
+      b.nb = h;
+    }
+  }
+  function bufGet(b, i) {
+    if (b.bytes) return b.bytes[i];
+    bufEnsure(b);
+    var v = tokBytes(2, b.nb, i);
+    return v < 0 ? 0 : v;
+  }
+  function bufSet(b, i, v) {
+    if (b.bytes) { b.bytes[i] = v & 255; return; }
+    bufEnsure(b);
+    tokBytes(3, b.nb, i, v & 255);
+  }
+  function bufSliceArray(b, from, to) {
+    if (b.bytes) return b.bytes.slice(from, to);
+    bufEnsure(b);
+    var out = [];
+    if (tokBytes(7, b.nb, from, to - from, 0, 0, out) < 0)
+      throw new RangeError(
+        "buffer too large to copy into a JS array " +
+        "(tok-js partial)");
+    return out;
+  }
+  function bufWriteArray(b, off, arr, srcOff, n) {
+    if (b.bytes) {
+      for (var i = 0; i < n; i++)
+        b.bytes[off + i] = arr[srcOff + i] & 255;
+      return;
+    }
+    bufEnsure(b);
+    tokBytes(8, b.nb, off, srcOff, n, 0, arr);
+  }
+  function bufCopy(dstB, dstOff, srcB, srcOff, n) {
+    if (n <= 0) return;
+    if (!dstB.bytes && !srcB.bytes) {
+      bufEnsure(dstB); bufEnsure(srcB);
+      tokBytes(5, dstB.nb, dstOff, srcB.nb, srcOff, n);
+      return;
+    }
+    var tmp = bufSliceArray(srcB, srcOff, srcOff + n);
+    bufWriteArray(dstB, dstOff, tmp, 0, n);
+  }
+  function bufDetach(b) {
+    if (b.nb && tokBytes) tokBytes(1, b.nb);
+    b.nb = 0;
+    b.bytes = [];
+    b.len = 0;
+    b.detached = true;
+  }
+  function bufResize(b, newLen) {
+    var oldLen = b.len;
+    var keep = Math.min(oldLen, newLen);
+    var fresh = bufMake(newLen, b.max);
+    bufCopy(fresh, 0, b, 0, keep);
+    if (b.nb && tokBytes) tokBytes(1, b.nb);
+    b.bytes = fresh.bytes;
+    b.nb = fresh.nb;
+    b.len = newLen;
+  }
+  function bufReadFloat(b, off, size, le) {
+    return readFloat(bufSliceArray(b, off, off + size),
+                     0, size, le);
+  }
+  function bufWriteFloat(b, off, value, size, le) {
+    var tmp = [];
+    for (var i = 0; i < size; i++) tmp.push(0);
+    writeFloat(tmp, 0, value, size, le);
+    bufWriteArray(b, off, tmp, 0, size);
+  }
+  // tok-wasm memory sync hook: the wasm family captures +
+  // deletes this before user code runs. Returns the JS
+  // byte array (small memory) or the native handle number
+  // (large memory); the bridge bulk-copies either in Tok.
+  globalThis.__tokWasmBytes = function (buffer) {
+    var b = bufferBrand.get(buffer);
+    if (!b || b.detached) return null;
+    bufEnsure(b);
+    return b.nb ? b.nb : b.bytes;
+  };
   function ArrayBuffer(length, options) {
     requireNew(this, ArrayBuffer, "ArrayBuffer");
     length = toIntegerOrInfinity(length === undefined ? 0 : length);
@@ -1264,21 +1383,19 @@
       max = toIntegerOrInfinity(options.maxByteLength);
       if (max < length) throw new RangeError("maxByteLength < byteLength");
     }
-    var bytes = new Array(length);
-    for (var i = 0; i < length; i++) bytes[i] = 0;
-    bufferBrand.set(this, { bytes: bytes, detached: false, max: max });
+    bufferBrand.set(this, bufMake(length, max));
   }
   var arrayBufferProto = {};
   defGetter(arrayBufferProto, "byteLength", function () {
     var b = brand(bufferBrand, this, "ArrayBuffer.prototype.byteLength");
-    return b.detached ? 0 : b.bytes.length;
+    return bufLen(b);
   });
   defGetter(arrayBufferProto, "detached", function () {
     return brand(bufferBrand, this, "ArrayBuffer.prototype.detached").detached;
   });
   defGetter(arrayBufferProto, "maxByteLength", function () {
     var b = brand(bufferBrand, this, "ArrayBuffer.prototype.maxByteLength");
-    return b.max === null ? (b.detached ? 0 : b.bytes.length) : b.max;
+    return b.max === null ? bufLen(b) : b.max;
   });
   defGetter(arrayBufferProto, "resizable", function () {
     return brand(bufferBrand, this, "ArrayBuffer.prototype.resizable").max !== null;
@@ -1286,13 +1403,13 @@
   defMethod(arrayBufferProto, "slice", function (begin, end) {
     var b = brand(bufferBrand, this, "ArrayBuffer.prototype.slice");
     if (b.detached) throw new TypeError("ArrayBuffer is detached");
-    var len = b.bytes.length;
+    var len = b.len;
     var from = clampIndex(toIntegerOrInfinity(begin || 0), len);
     var to = end === undefined ? len :
       clampIndex(toIntegerOrInfinity(end), len);
     var out = new ArrayBuffer(Math.max(to - from, 0));
-    var ob = bufferBrand.get(out);
-    for (var i = from; i < to; i++) ob.bytes[i - from] = b.bytes[i];
+    bufCopy(bufferBrand.get(out), 0, b, from,
+            Math.max(to - from, 0));
     return out;
   });
   defMethod(arrayBufferProto, "resize", function (newLength) {
@@ -1302,24 +1419,24 @@
     newLength = toIntegerOrInfinity(newLength);
     if (newLength < 0 || newLength > b.max)
       throw new RangeError("Invalid array buffer length");
-    var old = b.bytes.length;
-    b.bytes.length = newLength;
-    for (var i = old; i < newLength; i++) b.bytes[i] = 0;
+    bufResize(b, newLength);
   });
   defMethod(arrayBufferProto, "transfer", function (newLength) {
     var b = brand(bufferBrand, this, "ArrayBuffer.prototype.transfer");
     if (b.detached) throw new TypeError("ArrayBuffer is detached");
-    var len = newLength === undefined ? b.bytes.length :
+    var len = newLength === undefined ? b.len :
       toIntegerOrInfinity(newLength);
     if (len < 0) throw new RangeError("Invalid array buffer length");
     var out = new ArrayBuffer(len);
-    var ob = bufferBrand.get(out);
-    for (var i = 0; i < Math.min(len, b.bytes.length); i++)
-      ob.bytes[i] = b.bytes[i];
-    b.detached = true;
-    b.bytes = [];
+    bufCopy(bufferBrand.get(out), 0, b, 0,
+            Math.min(len, b.len));
+    bufDetach(b);
     return out;
   });
+  defMethod(arrayBufferProto, "transferToFixedLength",
+    function (newLength) {
+      return arrayBufferProto.transfer.call(this, newLength);
+    });
   iface("ArrayBuffer", ArrayBuffer, arrayBufferProto);
   ArrayBuffer.isView = function (v) {
     return isTypedArray(v) || dataViewBrand.has(v);
@@ -1327,8 +1444,8 @@
   function isArrayBuffer(v) { return bufferBrand.has(v); }
   function bufferFromBytes(bytes) {
     var buf = new ArrayBuffer(bytes.length);
-    var b = bufferBrand.get(buf);
-    for (var i = 0; i < bytes.length; i++) b.bytes[i] = bytes[i] & 255;
+    bufWriteArray(bufferBrand.get(buf), 0, bytes, 0,
+                  bytes.length);
     return buf;
   }
   // Any BufferSource -> plain byte array copy.
@@ -1336,13 +1453,14 @@
     if (isArrayBuffer(input)) {
       var b = bufferBrand.get(input);
       if (b.detached) throw new TypeError(what + ": ArrayBuffer is detached");
-      return b.bytes.slice();
+      return bufSliceArray(b, 0, b.len);
     }
     if (isTypedArray(input) || dataViewBrand.has(input)) {
       var view = viewBrand.get(input);
       var vb = bufferBrand.get(view.buffer);
       if (vb.detached) throw new TypeError(what + ": ArrayBuffer is detached");
-      return vb.bytes.slice(view.byteOffset, view.byteOffset + view.byteLength);
+      return bufSliceArray(vb, view.byteOffset,
+                           view.byteOffset + view.byteLength);
     }
     throw new TypeError(what + ": argument is not a BufferSource");
   }
@@ -1373,49 +1491,52 @@
       convert: function (v) { return BigInt.asUintN(64, BigInt(v)); } }
   };
   function readElement(internal, index) {
-    var bytes = bufferBrand.get(internal.buffer).bytes;
+    var b = bufferBrand.get(internal.buffer);
     var off = internal.byteOffset + index * internal.size;
     var name = internal.kind;
-    if (name === "Int8Array") return (bytes[off] << 24) >> 24;
+    if (name === "Int8Array") return (bufGet(b, off) << 24) >> 24;
     if (name === "Uint8Array" || name === "Uint8ClampedArray")
-      return bytes[off];
+      return bufGet(b, off);
     if (name === "Int16Array")
-      return ((bytes[off] | (bytes[off + 1] << 8)) << 16) >> 16;
-    if (name === "Uint16Array") return bytes[off] | (bytes[off + 1] << 8);
+      return ((bufGet(b, off) | (bufGet(b, off + 1) << 8)) << 16) >> 16;
+    if (name === "Uint16Array")
+      return bufGet(b, off) | (bufGet(b, off + 1) << 8);
     if (name === "Int32Array")
-      return bytes[off] | (bytes[off + 1] << 8) |
-        (bytes[off + 2] << 16) | (bytes[off + 3] << 24);
+      return bufGet(b, off) | (bufGet(b, off + 1) << 8) |
+        (bufGet(b, off + 2) << 16) | (bufGet(b, off + 3) << 24);
     if (name === "Uint32Array")
-      return (bytes[off] | (bytes[off + 1] << 8) |
-        (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+      return (bufGet(b, off) | (bufGet(b, off + 1) << 8) |
+        (bufGet(b, off + 2) << 16) |
+        (bufGet(b, off + 3) << 24)) >>> 0;
     if (name === "Float32Array" || name === "Float64Array")
-      return readFloat(bytes, off, internal.size, true);
+      return bufReadFloat(b, off, internal.size, true);
     // BigInt kinds
     var v = 0n;
-    for (var i = 7; i >= 0; i--) v = (v << 8n) | BigInt(bytes[off + i]);
+    for (var i = 7; i >= 0; i--)
+      v = (v << 8n) | BigInt(bufGet(b, off + i));
     return name === "BigInt64Array" ? BigInt.asIntN(64, v) : v;
   }
   function writeElement(internal, index, value) {
-    var bytes = bufferBrand.get(internal.buffer).bytes;
+    var b = bufferBrand.get(internal.buffer);
     var off = internal.byteOffset + index * internal.size;
     var name = internal.kind;
     var converted = TYPED_KINDS[name].convert(value);
-    if (internal.size === 1) { bytes[off] = converted & 255; return; }
+    if (internal.size === 1) { bufSet(b, off, converted); return; }
     if (name === "Float32Array" || name === "Float64Array") {
-      writeFloat(bytes, off, converted, internal.size, true);
+      bufWriteFloat(b, off, converted, internal.size, true);
       return;
     }
     if (TYPED_KINDS[name].bigint) {
       var bv = BigInt.asUintN(64, converted);
       for (var i = 0; i < 8; i++) {
-        bytes[off + i] = Number(bv & 255n);
+        bufSet(b, off + i, Number(bv & 255n));
         bv >>= 8n;
       }
       return;
     }
     var uv = converted >>> 0;
     for (var j = 0; j < internal.size; j++) {
-      bytes[off + j] = uv & 255;
+      bufSet(b, off + j, uv & 255);
       uv >>>= 8;
     }
   }
@@ -1483,6 +1604,13 @@
           Math.pow(2, fracBits)));
         if (frac >= (1n << BigInt(fracBits))) { exp = 1; frac = 0n; }
       } else {
+        // Math.log2 can round up at exact powers of two
+        // (log2(2^63 - 1024) === 63), which would shift the
+        // exponent and zero the fraction: renormalise so
+        // abs / 2^e is in [1, 2), then the scaled mantissa
+        // is an exact integer for f64.
+        while (abs >= Math.pow(2, e + 1)) e++;
+        while (abs < Math.pow(2, e)) e--;
         exp = e + bias;
         var mantissa = abs / Math.pow(2, e) - 1;
         frac = BigInt(roundTiesEven(mantissa * Math.pow(2, fracBits)));
@@ -1513,7 +1641,7 @@
         if (off < 0 || off % kind.size !== 0)
           throw new RangeError("start offset of " + name +
             " should be a multiple of " + kind.size);
-        var blen = bufferBrand.get(buffer).bytes.length;
+        var blen = bufLen(bufferBrand.get(buffer));
         if (off > blen) throw new RangeError("Invalid typed array length");
         if (length === undefined) {
           if ((blen - off) % kind.size !== 0)
@@ -1675,6 +1803,30 @@
     var internal = viewInternal(this, "TypedArray.prototype.set");
     offset = toIntegerOrInfinity(offset || 0);
     if (offset < 0) throw new RangeError("offset is out of bounds");
+    // Bulk path: Uint8Array.set(Uint8Array) is a byte copy
+    // (wasm Memory.grow copies the whole memory this way;
+    // per-element JS over tens of MiB is minutes).
+    if (internal.kind === "Uint8Array" && isTypedArray(source)) {
+      var srcInternal = viewBrand.get(source);
+      if (srcInternal.kind === "Uint8Array") {
+        if (offset + source.length > viewLength(internal))
+          throw new RangeError("offset is out of bounds");
+        bufCopy(bufferBrand.get(internal.buffer),
+                internal.byteOffset + offset,
+                bufferBrand.get(srcInternal.buffer),
+                srcInternal.byteOffset, source.length);
+        return;
+      }
+    }
+    if (internal.kind === "Uint8Array" &&
+        Array.isArray(source)) {
+      if (offset + source.length > viewLength(internal))
+        throw new RangeError("offset is out of bounds");
+      bufWriteArray(bufferBrand.get(internal.buffer),
+                    internal.byteOffset + offset,
+                    source, 0, source.length);
+      return;
+    }
     var items;
     if (isTypedArray(source)) {
       items = [];
@@ -1703,6 +1855,14 @@
     var from = clampIndex(toIntegerOrInfinity(begin || 0), len);
     var to = end === undefined ? len : clampIndex(toIntegerOrInfinity(end), len);
     var out = new internal.ctor(Math.max(to - from, 0));
+    if (internal.kind === "Uint8Array") {
+      var outInternal = viewBrand.get(out);
+      bufCopy(bufferBrand.get(outInternal.buffer),
+              outInternal.byteOffset,
+              bufferBrand.get(internal.buffer),
+              internal.byteOffset + from, Math.max(to - from, 0));
+      return out;
+    }
     for (var i = from; i < to; i++) out[i - from] = this[i];
     return out;
   });
@@ -1711,6 +1871,18 @@
     var len = viewLength(internal);
     var from = clampIndex(toIntegerOrInfinity(start || 0), len);
     var to = end === undefined ? len : clampIndex(toIntegerOrInfinity(end), len);
+    if (internal.kind === "Uint8Array" && to > from) {
+      var b = bufferBrand.get(internal.buffer);
+      if (b.bytes) {
+        for (var k = from; k < to; k++)
+          b.bytes[internal.byteOffset + k] = Number(value) & 255;
+      } else {
+        bufEnsure(b);
+        tokBytes(6, b.nb, internal.byteOffset + from,
+                 to - from, Number(value) & 255);
+      }
+      return this;
+    }
     for (var i = from; i < to; i++) writeElement(internal, i, value);
     return this;
   });
@@ -1947,7 +2119,7 @@
     requireNew(this, DataView, "DataView");
     if (!isArrayBuffer(buffer))
       throw new TypeError("DataView: first argument is not an ArrayBuffer");
-    var blen = bufferBrand.get(buffer).bytes.length;
+    var blen = bufLen(bufferBrand.get(buffer));
     var off = toIntegerOrInfinity(byteOffset || 0);
     if (off < 0 || off > blen) throw new RangeError("Invalid DataView offset");
     var len = byteLength === undefined ? blen - off :
@@ -1988,18 +2160,18 @@
     return {
       get: function (offset, littleEndian) {
         var c = dvCheck(this, offset, size, "DataView get");
-        var bytes = bufferBrand.get(c.internal.buffer).bytes;
+        var b = bufferBrand.get(c.internal.buffer);
         if (bigint) {
           var v = 0n;
           for (var i = 0; i < 8; i++) {
-            var byte = bytes[c.at + (littleEndian ? 7 - i : i)];
+            var byte = bufGet(b, c.at + (littleEndian ? 7 - i : i));
             v = (v << 8n) | BigInt(byte);
           }
           return signed ? BigInt.asIntN(64, v) : v;
         }
         var uv = 0;
         for (var j = 0; j < size; j++) {
-          var bj = bytes[c.at + (littleEndian ? size - 1 - j : j)];
+          var bj = bufGet(b, c.at + (littleEndian ? size - 1 - j : j));
           uv = uv * 256 + bj;
         }
         if (signed && uv >= Math.pow(2, size * 8 - 1))
@@ -2008,11 +2180,12 @@
       },
       set: function (offset, value, littleEndian) {
         var c = dvCheck(this, offset, size, "DataView set");
-        var bytes = bufferBrand.get(c.internal.buffer).bytes;
+        var b = bufferBrand.get(c.internal.buffer);
         if (bigint) {
           var bv = BigInt.asUintN(64, BigInt(value));
           for (var i = 0; i < 8; i++) {
-            bytes[c.at + (littleEndian ? i : 7 - i)] = Number(bv & 255n);
+            bufSet(b, c.at + (littleEndian ? i : 7 - i),
+                   Number(bv & 255n));
             bv >>= 8n;
           }
           return;
@@ -2020,7 +2193,8 @@
         var uv = Number(value) >>> 0;
         if (size === 1) uv = Number(value) & 255;
         for (var j = 0; j < size; j++) {
-          bytes[c.at + (littleEndian ? j : size - 1 - j)] = uv & 255;
+          bufSet(b, c.at + (littleEndian ? j : size - 1 - j),
+                 uv & 255);
           uv = Math.floor(uv / 256);
         }
       }
@@ -2037,13 +2211,13 @@
   [["Float32", 4], ["Float64", 8]].forEach(function (spec) {
     defMethod(dataViewProto, "get" + spec[0], function (offset, le) {
       var c = dvCheck(this, offset, spec[1], "DataView get" + spec[0]);
-      return readFloat(bufferBrand.get(c.internal.buffer).bytes,
-                       c.at, spec[1], !!le);
+      return bufReadFloat(bufferBrand.get(c.internal.buffer),
+                          c.at, spec[1], !!le);
     });
     defMethod(dataViewProto, "set" + spec[0], function (offset, value, le) {
       var c = dvCheck(this, offset, spec[1], "DataView set" + spec[0]);
-      writeFloat(bufferBrand.get(c.internal.buffer).bytes,
-                 c.at, Number(value), spec[1], !!le);
+      bufWriteFloat(bufferBrand.get(c.internal.buffer),
+                    c.at, Number(value), spec[1], !!le);
     });
   });
   iface("DataView", DataView, dataViewProto);
@@ -2076,12 +2250,10 @@
         var b = bufferBrand.get(v);
         if (b.detached)
           throw new DOMException("ArrayBuffer is detached", "DataCloneError");
-        out = bufferFromBytes(b.bytes);
+        out = new ArrayBuffer(b.len);
+        bufCopy(bufferBrand.get(out), 0, b, 0, b.len);
         seen.set(v, out);
-        if (transfer.indexOf(v) >= 0) {
-          b.detached = true;
-          b.bytes = [];
-        }
+        if (transfer.indexOf(v) >= 0) bufDetach(b);
         return out;
       }
       if (isTypedArray(v) || dataViewBrand.has(v)) {
@@ -4135,9 +4307,9 @@
         "getRandomValues: quota exceeded", "QuotaExceededError");
     var bytes = b64ToBytes(hostRandomB64(array.byteLength) || "");
     var internal = viewBrand.get(array);
-    var target = bufferBrand.get(internal.buffer).bytes;
-    for (var i = 0; i < bytes.length; i++)
-      target[internal.byteOffset + i] = bytes[i];
+    bufWriteArray(bufferBrand.get(internal.buffer),
+                  internal.byteOffset, bytes, 0,
+                  bytes.length);
     return array;
   });
   defMethod(cryptoProto, "randomUUID", function () {

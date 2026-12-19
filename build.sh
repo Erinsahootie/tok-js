@@ -2,7 +2,7 @@
 set -e
 cd "$(dirname "$0")"
 python3 scripts/gen_runtime_prelude.py
-python3 ../tok-lang/tokc.py cli.tok --target x86_64 --arena-mib 288 -o tok-js
+python3 ../tok-lang/tokc.py cli.tok --target x86_64 --arena-mib 320 -o tok-js
 # libcurl for fetch: prefer -lcurl (dev package), fall back to the
 # versioned runtime library when only that is installed.
 CURL_LIB="-lcurl"

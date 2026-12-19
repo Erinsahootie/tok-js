@@ -1,7 +1,7 @@
 // Host ABI test (embedding stage 2): parse errors return, realm
 // survives syntax/exception/deadline/memory failures, completion
 // values, host drain. Build like embed_example:
-//   python3 ../tok-lang/tokc.py tests/host.tok --target x86_64 --arena-mib 288 -o /tmp/host
+//   python3 ../tok-lang/tokc.py tests/host.tok --target x86_64 --arena-mib 320 -o /tmp/host
 //   clang /tmp/host.s jit_shim.c -lm -lcurl -lz -lpthread -o /tmp/host.elf && /tmp/host.elf
 use "../js.tok"
 

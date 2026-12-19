@@ -2244,3 +2244,41 @@ pseudo tree done R21.)
 Next queued: R22 only if Erin asks (Wasm SIMD
 is the big remaining item; otherwise the
 beyond-100 list is exhausted).
+
+## tok-wasm baseline JIT (2026-12-18, local, unpushed)
+
+Erin approved both wasm directions 17:31 MST: JIT
+first, tokc->wasm compiler target after. The RT3
+family now offers each instance for native compilation
+in tok-js (CLI + Pluto tok-js; QuickJS unchanged,
+always interprets): serializer in both byte-identical
+`wasm_family.js` copies, translator/registry in
+`tok-js/wasm_jit.tok`, `__tokWasm` bridge mirroring
+`__tokHost`, host trampolines in `jit_shim.c` + Pluto
+`tok_host.rs`, `build.rs` snapshot hash covers
+`wasm_jit.tok`. Eligible modules (MVP numeric/control,
+imports, funcref tables/call_indirect, memory/table/
+global sync, traps interpreter-identical) run as
+x86-64 baseline code; ineligible (exceptions, tail
+calls, externref/exnref, ref-typed params/results,
+caps, JIT off) fall back whole-module to the
+interpreter, reason-coded, host-logged once per
+module, page console silent, counted in
+`__tokWasmStats()`. Full design/coverage/partials/
+bench in `docs/RUNTIME-COMPAT.md` (tok-wasm bullet).
+Proof: CLI `wasm_07-tok-wasm` + `wasm_08-large-memory`
+(grow 1/4/16 MiB JIT + forced fallback) identical
+tok-js/Node/Bun, tok-only `06-tok-wasm` stats/trap
+messages; Pluto `dom_stage_wasm` sync + async
+identical QuickJS vs tok native (incl. large-memory
+script). Large-memory fix 2026-12-18: native-backed
+ArrayBuffers >= 64 KiB (`__tokBytes`, both preludes),
+shared as wasm linear-memory backing, emit buffer
+4 MiB; root cause + partials in RUNTIME-COMPAT
+(tok-wasm bullet). Tok->wasm target has since landed
+(tok-lang docs/WASM.md, run_wasm 167/0 incl. sieve +
+tokc.wasm self-compile under this JIT). Bench ranges
+and instantiate cost are in RUNTIME-COMPAT (shared
+CPU, wide ranges; instantiate dominated by JS
+validator+serializer in tok-js). No on-box proof
+(sandbox only). Local only, no push.
