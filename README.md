@@ -376,7 +376,11 @@ from Tok (no bit ops in Tok — immediates are encoded with division/modulo):
   `%` and `**` also compile. The interpreter has a Math fast path
   (cached slot + builtin-id validation, numeric args) so interpreted
   `Math.floor(x)` loops skip method-call dispatch; overwriting or
-  deleting a Math builtin misses it, as it should. Constants
+  deleting a Math builtin misses it, as it should. The interpreter
+  paths call Tok's math builtins (hardware sqrt/fabs/floor/ceil/
+  trunc/fmin/fmax, libm sin/cos/.../pow with no hand-declared
+  externs; `Math.round` keeps its JS half-up wrapper over
+  `floor`, since Tok `round` is half-to-even). Constants
   LN2/LN10/LOG2E/LOG10E/SQRT1_2/SQRT2 are present; `Math.fround`,
   hypot/cbrt/log2/log10 and the hyperbolics are not yet.
 - **Register allocation:** hottest numeric locals live in xmm2–xmm7 when

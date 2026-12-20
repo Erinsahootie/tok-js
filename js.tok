@@ -2670,7 +2670,7 @@ fn mathFastTry(objPos:i64, argc:i64, name:i64) -> bool !io {
   else if code == 2 { r = fabs(a) }
   else if code == 3 { r = floor(a) }
   else if code == 4 { r = ceil(a) }
-  else if code == 5 { if a < 0.0 { r = ceil(a) } else { r = floor(a) } }
+  else if code == 5 { r = trunc(a) }
   else if code == 6 {
     if a != a { r = a } else if a > 0.0 { r = 1.0 }
     else if a < 0.0 { r = -1.0 } else { r = a }
@@ -2682,15 +2682,10 @@ fn mathFastTry(objPos:i64, argc:i64, name:i64) -> bool !io {
     } else {
       r = a
       for i in 1..argc {
-        x := stN[objPos + 1 + i]
-        if x != x || r != r { r = 0.0 / 0.0 }
-        else if code == 9 {
-          if x > r { r = x }
-          else if x == r && x == 0.0 && 1.0 / x > 0.0 { r = 0.0 }
-        } else {
-          if x < r { r = x }
-          else if x == r && x == 0.0 && 1.0 / x < 0.0 { r = -0.0 }
-        }
+        // Tok fmin/fmax already match JS Math.min/max:
+        // NaN propagates, -0 orders below +0
+        if code == 9 { r = fmax(r, stN[objPos + 1 + i]) }
+        else { r = fmin(r, stN[objPos + 1 + i]) }
       }
     }
   }
@@ -10091,22 +10086,12 @@ fn setPropObj(obj:i64, name:[]u8, tag:i64, target:i64) !io {
   objSetVal(obj, internLit(name), v)
 }
 
-// extern math (libm)
-extern fn pow(x:f64, y:f64) -> f64
-extern fn sqrt(x:f64) -> f64
-extern fn floor(x:f64) -> f64
-extern fn ceil(x:f64) -> f64
+// Math: sqrt/fabs/floor/ceil/trunc/fmin/fmax are Tok hardware
+// builtins and pow/log/exp/sin/cos/tan/asin/acos/atan/atan2 are
+// Tok libm builtins (auto-declared extern, SPEC section 4) --
+// no extern declarations needed here. fmod is not in the
+// builtin set, so it stays an explicit extern.
 extern fn fmod(x:f64, y:f64) -> f64
-extern fn log(x:f64) -> f64
-extern fn exp(x:f64) -> f64
-extern fn sin(x:f64) -> f64
-extern fn cos(x:f64) -> f64
-extern fn tan(x:f64) -> f64
-extern fn asin(x:f64) -> f64
-extern fn acos(x:f64) -> f64
-extern fn atan(x:f64) -> f64
-extern fn atan2(y:f64, x:f64) -> f64
-extern fn fabs(x:f64) -> f64
 extern fn strtod(s:i64, e:i64) -> f64
 extern fn snprintf(buf:i64, n:i64, fmt:i64, prec:i64, x:f64) -> i32 !io
 fmtBuf := alloc(u8, 64)
@@ -17475,7 +17460,7 @@ protoAsyncIter := -1
 fn toInt32Js(x:f64) -> i64 {
   if x != x || x == 1.0 / 0.0 || x == 0.0 - 1.0 / 0.0 { ret 0 }
   r := fmod(x, 4294967296.0)
-  if r >= 0.0 { r = floor(r) } else { r = ceil(r) }
+  r = trunc(r)
   if r >= 2147483648.0 { r -= 4294967296.0 }
   if r < 0.0 - 2147483648.0 { r += 4294967296.0 }
   ret i64(r)
@@ -20286,8 +20271,7 @@ fn timeClip(x:f64) -> f64 {
   if x > 8640000000000000.0 || x < 0.0 - 8640000000000000.0 {
     ret 0.0 / 0.0
   }
-  if x >= 0.0 { ret floor(x) }
-  ret ceil(x)
+  ret trunc(x)
 }
 // fields as if UTC, with overflow normalisation; NaN out of range
 fn makeMsUTC(y:i64, mo:i64, d:i64, h:i64, mi:i64, secMs:i64) -> f64 {
@@ -22258,11 +22242,7 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
   if id == idbImul { finishNum(mathImulJs(argNum(0), argNum(1))); ret true }
   if id == idbClz32 { finishNum(mathClz32Js(argNum(0))); ret true }
   if id == idbRound { finishNum(mathRoundJs(argNum(0))); ret true }
-  if id == idbTrunc {
-    x := argNum(0)
-    if x < 0.0 { finishNum(ceil(x)) } else { finishNum(floor(x)) }
-    ret true
-  }
+  if id == idbTrunc { finishNum(trunc(argNum(0))); ret true }
   if id == idbSign {
     x := argNum(0)
     if x != x { finishNum(x) } else if x > 0.0 { finishNum(1.0) } else if x < 0.0 { finishNum(-1.0) } else { finishNum(x) }
@@ -22275,16 +22255,8 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
     }
     r := argNum(0)
     for i in 1..bArgc {
-      x := argNum(i)
-      if x != x || r != r {
-        r = 0.0 / 0.0
-      } else if id == idbMax {
-        if x > r { r = x }
-        else if x == r && x == 0.0 && 1.0 / x > 0.0 { r = 0.0 }
-      } else {
-        if x < r { r = x }
-        else if x == r && x == 0.0 && 1.0 / x < 0.0 { r = -0.0 }
-      }
+      if id == idbMax { r = fmax(r, argNum(i)) }
+      else { r = fmin(r, argNum(i)) }
     }
     finishNum(r); ret true
   }
