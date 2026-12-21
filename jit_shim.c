@@ -74,6 +74,13 @@ static double tok_math_pow(double x, double y) {
         return NAN;
     return pow(x, y);
 }
+// Exact cubes: libm cbrt(27) is 3.0000000000000004, JS wants 3.
+static double tok_math_cbrt(double x) {
+    double r = cbrt(x);
+    double n = tok_math_round(r);
+    if (n * n * n == x) return n;
+    return r;
+}
 // Addresses of libm / helper functions for JIT-emitted calls.
 // IDs must match jitLibmAddr callers in js.tok.
 long tok_libm_addr(long id) {
@@ -90,6 +97,18 @@ long tok_libm_addr(long id) {
     case 10: return (long)(void *)atan2;
     case 11: return (long)(void *)fmod;
     case 12: return (long)(void *)tok_math_round;
+    case 13: return (long)(void *)hypot;
+    case 14: return (long)(void *)log2;
+    case 15: return (long)(void *)log10;
+    case 16: return (long)(void *)log1p;
+    case 17: return (long)(void *)expm1;
+    case 18: return (long)(void *)tok_math_cbrt;
+    case 19: return (long)(void *)sinh;
+    case 20: return (long)(void *)cosh;
+    case 21: return (long)(void *)tanh;
+    case 22: return (long)(void *)asinh;
+    case 23: return (long)(void *)acosh;
+    case 24: return (long)(void *)atanh;
     default: return 0;
     }
 }

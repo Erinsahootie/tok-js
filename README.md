@@ -381,8 +381,13 @@ from Tok (no bit ops in Tok — immediates are encoded with division/modulo):
   trunc/fmin/fmax, libm sin/cos/.../pow with no hand-declared
   externs; `Math.round` keeps its JS half-up wrapper over
   `floor`, since Tok `round` is half-to-even). Constants
-  LN2/LN10/LOG2E/LOG10E/SQRT1_2/SQRT2 are present; `Math.fround`,
-  hypot/cbrt/log2/log10 and the hyperbolics are not yet.
+  LN2/LN10/LOG2E/LOG10E/SQRT1_2/SQRT2 are present. The full ES
+  Math surface is present: hypot (variadic; 2-arg JIT intrinsic),
+  log2/log10/log1p/expm1/cbrt and the hyperbolics
+  sinh/cosh/tanh/asinh/acosh/atanh via libm (JIT intrinsics when
+  the host shim knows the new libm ids, interpreter otherwise),
+  and `Math.fround` exact in pure Tok (ties-to-even, f32
+  subnormals, overflow to Infinity; no JIT intrinsic).
 - **Register allocation:** hottest numeric locals live in xmm2–xmm7 when
   the compiled region makes no calls; with self-recursion only (no
   libm), xmm6/7 are preserved by the callee prologue/epilogue so the
