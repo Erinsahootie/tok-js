@@ -72,7 +72,7 @@
     }, writable: true, configurable: true });
   } } catch (e) {}
 
-  var VERSION = "0.2.0";
+  var VERSION = "0.3.0";
   var engineConsole = globalThis.console;
 
   // ---- small utilities ----

@@ -521,7 +521,7 @@ static void *fetch_worker(void *ud) {
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, fetch_progress);
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, slot);
         if (!has_ua)
-            curl_easy_setopt(curl, CURLOPT_USERAGENT, "tok-js/0.2.0");
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, "tok-js/0.3.0");
         if (slot->redirect_mode == 0) {
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
             curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 20L);
