@@ -1,7 +1,7 @@
 // Host ABI test (embedding stage 2): parse errors return, realm
 // survives syntax/exception/deadline/memory failures, completion
 // values, host drain. Build like embed_example:
-//   python3 ../tok-lang/tokc.py tests/host.tok --target x86_64 --arena-mib 320 -o /tmp/host
+//   python3 ../tok-lang/tokc.py tests/host.tok --target x86_64 --arena-mib 384 -o /tmp/host
 //   clang /tmp/host.s jit_shim.c -lm -lcurl -lz -lpthread -o /tmp/host.elf && /tmp/host.elf
 use "../js.tok"
 
@@ -342,9 +342,9 @@ fn main() -> i64 !io {
     "var __p = 0;(async () => { for (var c = 0; c < 5; c++) { for (var i = 0; i < 4000; i++) { Promise.resolve(i).then(v => { __p += v % 3; }); } await null; } })();async function __af() { return 1; }for (var j = 0; j < 2000; j++) __af();true"))
   jsDrainJobs()
   print("  arena_mark: "); print(arena_mark())
-  print(" headroom: "); print(268435456 - arena_mark()); print("\n")
+  print(" headroom: "); print(402653184 - arena_mark()); print("\n")
   check("arena headroom >= 8MiB",
-        268435456 - arena_mark() >= 8388608)
+        402653184 - arena_mark() >= 8388608)
   // arena discipline: scratch allocs during evals are freed on
   // exit (static pools leave ~1.3 MiB headroom; closure compiles
   // alone leaked 6 KiB each before the mark/reset wrappers)

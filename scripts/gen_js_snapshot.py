@@ -87,7 +87,7 @@ SLICE = {
 # Sparse probed tables + small state: full capacity copy.
 FULL = {
     "inTab", "trPar", "trName", "trVal",
-    "biHashName", "biHashId",
+    "biHashName", "biHashId", "biWrap",
     "mfName", "mfCode", "mfSlot", "mfBuiltin",
     "regFree", "bpFreeList", "evFree", "dvFree", "ecFree",
     "jobA", "jobB", "jobC",
@@ -151,6 +151,7 @@ SKIP = {
     "rxNK", "rxNA", "rxNB", "rxNC", "rxND", "rxNext",
     "rxOp", "rxA", "rxB", "rxC", "rxD",
     "rxClsLo", "rxClsHi", "rxClsOff", "rxClsCnt", "rxClsNeg",
+    "rxClsPOff", "rxClsPCnt", "rxPropList",
     "rxStA", "rxStB", "rxCaps", "rxCapSt", "rxGName",
     "rxCacheBytes", "rxTmpLo", "rxTmpHi", "rxTmpBytes",
     # parse-gaps scratch: label/private scopes, eval private

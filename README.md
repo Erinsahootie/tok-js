@@ -58,7 +58,7 @@ AbortController/AbortSignal, Event/EventTarget/CustomEvent/
 MessageEvent/ErrorEvent/PromiseRejectionEvent, DOMException
 (`instanceof Error`), Crypto (`getRandomValues`, `randomUUID`,
 `subtle.digest` SHA-1/256/384/512), performance.now/timeOrigin
-+ mark/measure, `navigator.userAgent` (`tok-js/0.3.0`),
++ mark/measure, `navigator.userAgent` (`tok-js/0.4.0`),
 MessageChannel/MessagePort, BroadcastChannel (same-process),
 Readable/Writable/Transform streams, Compression/
 DecompressionStream (zlib), `self`, `reportError`, `onerror`/

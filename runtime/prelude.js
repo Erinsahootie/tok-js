@@ -72,7 +72,7 @@
     }, writable: true, configurable: true });
   } } catch (e) {}
 
-  var VERSION = "0.3.0";
+  var VERSION = "0.4.0";
   var engineConsole = globalThis.console;
 
   // ---- small utilities ----
@@ -528,6 +528,8 @@
       { value: message, writable: true, configurable: true });
     Object.defineProperty(this, "name",
       { value: name, writable: true, configurable: true });
+    if (Error.captureStackTrace)
+      Error.captureStackTrace(this, DOMException);
   }
   var domExcProto = Object.create(Error.prototype);
   defGetter(domExcProto, "code", function () {
