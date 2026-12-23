@@ -4,6 +4,17 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## 0.4.1 — 2026-12-23
+
+- Google/Reddit rounds: CAP_TOK/CAP_AST 524288 -> 1048576
+  (Google xjs bundle no longer deopts mid-document);
+  `'prototype' in Array` no longer throws for builtins
+  (test 44); spread of a member expression
+  `[...this.queue]` no longer traps (test 45); nested
+  async functions no longer clobber the coroutine outcome
+  and re-run module bodies (test 46). Erin approved push
+  2026-12-23.
+
 ## 0.4.0 — 2026-12-22
 
 - Private-member compile bug (X startup-vendor blank page,

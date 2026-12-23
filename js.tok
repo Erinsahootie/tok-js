@@ -64,8 +64,8 @@ T_TDZ := 13
 // cap -- a SyntaxError deopt on google.com. Funded by arena
 // 256 -> 288 MiB (+4 MiB tokens, +10.1 MiB AST, +1 MiB env
 // new.target pool; rest is scratch headroom).
-CAP_TOK := 524288 // 2026-12-22: X startup-vendor (1.15MB) is ~485k tokens; BSS arena is lazy-paged, RSS only for big scripts
-CAP_AST := 524288
+CAP_TOK := 1048576 // 2026-12-22: X startup-vendor (1.15MB) is ~485k tokens; 2026-12-23: google xjs hd bundle (1.24MB) crosses 524288, deopt lost the `google` global and the apps-grid handler never attached. BSS arena is lazy-paged, RSS only for big scripts
+CAP_AST := 1048576
 // CODE 393216 -> 524288 2026-12-18 (R17 tail): eager
 // DOM prelude families R6-R17 (trusted types, scheduler,
 // locks, Intl, WebTransport, GPU shape) exhausted the
@@ -5547,7 +5547,10 @@ fn parseArgs() -> i64 !io {
     for true {
       spread := eat(317)
       a := parseAssign()
-      if spread { nD[a] = 777 }
+      // Spread wrapper (kind 63): marking nD[a]=777 clobbered
+      // the operand's own nD (member optional/private flag),
+      // so [...o.q] / f(...o.q) trapped (Reddit SML queue).
+      if spread { w := node(63); nA[w] = a; nD[w] = 777; a = w }
       head = listAppend(head, a)
       if !eat(44) { break }
       if cur() == 41 { break }
@@ -5735,7 +5738,7 @@ fn parsePrimary() -> i64 !io {
       }
       spread := eat(317)
       e := parseAssign()
-      if spread { nD[e] = 777 }
+      if spread { w := node(63); nA[w] = e; nD[w] = 777; e = w }
       head = listAppend(head, e)
       if !eat(44) { break }
     }
@@ -7629,7 +7632,7 @@ fn eachChild(nd:i64, mode:i64, boundFrom:i64) !io {
   if k == 42 { walkNode(nA[nd], mode, boundFrom); walkList(nB[nd], mode, boundFrom); ret }
   if k == 44 { walkNode(nA[nd], mode, boundFrom); walkNode(nB[nd], mode, boundFrom); walkNode(nC[nd], mode, boundFrom); ret }
   if k == 50 || k == 52 { walkNode(nC[nd], mode, boundFrom); ret }
-  if k == 59 || k == 60 || k == 45 { walkNode(nA[nd], mode, boundFrom); ret }
+  if k == 59 || k == 60 || k == 45 || k == 63 { walkNode(nA[nd], mode, boundFrom); ret }
   if k == 56 { walkNode(nB[nd], mode, boundFrom); ret }
   if k == 58 {
     // inline class body: bindName is bound inside, other refs free
@@ -8411,6 +8414,7 @@ fn compileExprInner(nd:i64) !io {
   if k == 6 { emit(2, 0); ret }
   if k == 7 { emit(48, 0); ret }
   if k == 62 { emit(121, 0); ret } // new.target
+  if k == 63 { compileExpr(nA[nd]); ret } // spread wrapper
   if k == 3 {
     if nStr[nd] == internLit("undefined") && resolveName(nStr[nd]) == 2000000 {
       emit(2, 0); ret
@@ -9384,6 +9388,7 @@ fn compileDestrAssign(pat:i64, srcSlot:i64) !io {
 }
 fn assignToTarget(tgt:i64) !io {
   // value on stack; assign and leave value
+  if nKind[tgt] == 63 { assignToTarget(nA[tgt]); ret } // spread/rest wrapper
   if nKind[tgt] == 15 && nD[tgt] >= 3 {
     valSlot := declareHidden()
     emit(7, valSlot); emit(13, 0)
@@ -17321,7 +17326,11 @@ fn vmSlow(op:i64, arg:i64, pc:i64, base:i64) -> i64 !io {
     name := keyToNameAt(sp - 2)
     r := false
     if excFlag == 0 {
-      if !isObjTag(stT[sp - 1]) {
+      if !isObjTag(stT[sp - 1]) && stT[sp - 1] != T_BUILTIN {
+        // T_BUILTIN (Array, Math, ...) is an object for `in`:
+        // Closure's `'prototype' in Array` threw here and
+        // Google's og.js died before attaching the apps-grid
+        // handler (2026-12-23). hasPropTriple handles it.
         st := bufStart()
         bufLit("TypeError: Cannot use 'in' operator to search for '")
         bufStr(keyDisplay(name))
@@ -18577,16 +18586,22 @@ fn coroResumeFrame(o:i64, mode:i64, val:i64) -> i64 !io {
   }
   saveCoro := curCoroObj
   curCoroObj = o
+  // coroOutcome is per-coroutine-run state: a nested async call
+  // suspending inside this frame must not clobber the outcome
+  // this frame itself reports (Reddit SML: module body re-ran)
+  saveOutcome := coroOutcome
   coroOutcome = 0
   if pc != -2 { vmRunUntil(depth, pc) }
   curCoroObj = saveCoro
   if hN == barrier + 1 { hN -= 1 }
   if excFlag != 0 {
+    coroOutcome = saveOutcome
     coroFinish(o)
     sp = base
     ret 5
   }
   outcome := coroOutcome
+  coroOutcome = saveOutcome
   coroResVal = valOfTriple(stT[base], stN[base], stO[base])
   sp = base
   if outcome == 0 { coroFinish(o) }
@@ -18669,6 +18684,7 @@ fn coroCall(fnObj:i64, calleePos:i64, argc:i64,
   hPc[hN] = -2; hSp[hN] = calleePos; hFp[hN] = depth; hN += 1;
   saveCoro := curCoroObj
   curCoroObj = o
+  saveOutcome := coroOutcome
   coroOutcome = 0
   vmRunUntil(depth, npc)
   curCoroObj = saveCoro
@@ -18683,12 +18699,14 @@ fn coroCall(fnObj:i64, calleePos:i64, argc:i64,
     } else {
       sp = calleePos; pushUndef();
     }
+    coroOutcome = saveOutcome
     coroFinish(o)
     if kind == 0 { tmpPop() }
     tmpPop()
     ret
   }
   outcome := coroOutcome
+  coroOutcome = saveOutcome
   resVal := valOfTriple(stT[calleePos], stN[calleePos], stO[calleePos])
   tmpPush(resVal)
   if kind == 0 {
