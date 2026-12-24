@@ -4,6 +4,12 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## 0.4.4 — 2026-12-23
+
+- Error.stack V8 frame shape `at name (<anonymous>:1:1)`
+  (placeholder location; no per-pc position in bytecode).
+  Pluto iframe realm round.
+
 ## 0.4.3 — 2026-12-23
 
 - Function.prototype.toString on natives returns

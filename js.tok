@@ -10231,6 +10231,10 @@ fn stackStrId(nameId:i64, msgId:i64, skip:i64,
     nm := fName[fid]
     if nm == 0 || sLen[nm] == 0 { bufLit("<anonymous>") }
     else { bufStr(nm) }
+    // V8 frame shape "at name (url:line:col)": bytecode
+    // carries no per-pc position, so location is the
+    // anonymous placeholder parsers expect.
+    bufLit(" (<anonymous>:1:1)")
     shown += 1
   }
   ret bufDone(st, 0)
