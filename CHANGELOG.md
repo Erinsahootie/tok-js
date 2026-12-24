@@ -4,6 +4,17 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## 0.4.2 — 2026-12-23
+
+- Google apps grid in tok-js (Pluto): Symbol.dispose /
+  asyncDispose well-known symbols (test 47); Number.*
+  constants MAX_VALUE/MIN_VALUE/EPSILON/MAX_SAFE_INTEGER/
+  MIN_SAFE_INTEGER/POSITIVE_INFINITY/NEGATIVE_INFINITY/NaN
+  (test 48); String.prototype.substr (test 49);
+  Object.is SameValue (test 50); CAP_CODE 1048576 ->
+  2097152 (Google xjs+og cumulative bytecode deopted
+  mid-document, losing gbar). Erin approved push 2026-12-23.
+
 ## 0.4.1 — 2026-12-23
 
 - Google/Reddit rounds: CAP_TOK/CAP_AST 524288 -> 1048576

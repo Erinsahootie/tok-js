@@ -75,7 +75,7 @@ CAP_AST := 1048576
 // (codeOp/codeArg/icShape/icSlot i64 + osr u8s), funded
 // by arena headroom. Families must still budget/split/
 // reuse helpers; this raise is not a licence to bloat.
-CAP_CODE := 1048576 // 2026-12-22: X startup-vendor bytecode +
+CAP_CODE := 2097152 // 2026-12-23: Google xjs+og cumulative bytecode deopted mid-document (gbar lost); 2026-12-22: X startup-vendor bytecode +
 // prelude exceeded 524288 (clean pool-cap SyntaxError, blank
 // page). +17MiB pools; Pluto arena 320 -> 384 MiB funds it
 // (BSS lazy-paged, RSS only for code actually compiled)
@@ -251,6 +251,8 @@ symSearch := -1
 symSplit := -1
 symIsConcatSpreadable := -1
 symUnscopables := -1
+symDispose := -1
+symAsyncDispose := -1
 fn newSymbol(desc:i64, reg:i64) -> i64 !io {
   if symN >= CAP_SYM { throwOom(); ret oomSym }
   id := symN; symN += 1;
@@ -10397,6 +10399,10 @@ fn hasOwnKey(t:i64, n:f64, o:i64, key:i64) -> bool !io {
     if o == idbError && key == internLit("stackTraceLimit") {
       ret true
     }
+    if o == idbNumber && key < CAP_STR {
+      numberConst(key)
+      if numConstOk != 0 { ret true }
+    }
     for i in 0..statN {
       if statObj[i] == o && statName[i] == key { ret true }
     }
@@ -10719,6 +10725,10 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
       else { gpSet(T_NUM, errStackLimit, 0) }
       ret
     }
+    if o == idbNumber && key < CAP_STR {
+      nc := numberConst(key)
+      if numConstOk != 0 { gpSet(T_NUM, nc, 0); ret }
+    }
     for i in 0..statN {
       if statObj[i] == o && statName[i] == key {
         gpSet(T_BUILTIN, 0.0, statVal[i]); ret
@@ -10921,6 +10931,10 @@ fn hasPropTriple(t:i64, o:i64, key:i64) -> bool !io {
        key == idCall || key == idApply || key == idBind { ret true }
     if o == idbSymbol && key < CAP_STR && wellKnownSym(key) >= 0 {
       ret true
+    }
+    if o == idbNumber && key < CAP_STR {
+      numberConst(key)
+      if numConstOk != 0 { ret true }
     }
     for i in 0..statN {
       if statObj[i] == o && statName[i] == key { ret true }
@@ -17751,6 +17765,7 @@ idbReduceRight := 0
 idbCharAt := 0
 idbCharCodeAt := 0
 idbSubstring := 0
+idbSubstr := 0
 idbSplit := 0
 idbToUpper := 0
 idbToLower := 0
@@ -24310,6 +24325,23 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
     }
     ret true
   }
+  if id == idbObjectIs {
+    t0 := argTag(0); t1 := argTag(1)
+    same := false
+    if t0 == t1 {
+      if t0 == T_NUM {
+        n0 := stN[bPos + 1]; n1 := stN[bPos + 2]
+        if n0 != n0 && n1 != n1 { same = true }
+        else if n0 == n1 {
+          if n0 == 0.0 { same = (1.0 / n0) == (1.0 / n1) }
+          else { same = true }
+        }
+      } else if t0 == T_UNDEF || t0 == T_NULL { same = true }
+      else if t0 == T_BIG { same = bigEq(stO[bPos + 1], stO[bPos + 2]) }
+      else { same = stO[bPos + 1] == stO[bPos + 2] }
+    }
+    finishBool(same); ret true
+  }
   if id == idbHasOwnStatic {
     if argTag(0) == T_NULL || argTag(0) == T_UNDEF {
       throwType("Cannot convert undefined or null to object")
@@ -26707,10 +26739,15 @@ fn stringBuiltin(id:i64) -> bool !io {
     else { finishNum(f64(found)) }
     ret true
   }
-  if id == idbSlice || id == idbSubstring {
+  if id == idbSlice || id == idbSubstring || id == idbSubstr {
     a := argInt(0, 0); b := len;
     if bArgc > 1 && argTag(1) != T_UNDEF { b = argInt(1, len) }
-    if id == idbSlice {
+    if id == idbSubstr {
+      if a < 0 { a = len + a }
+      if a < 0 { a = 0 }
+      b = a + b
+      if bArgc <= 1 || argTag(1) == T_UNDEF { b = len }
+    } else if id == idbSlice {
       if a < 0 { a = len + a }
       if b < 0 { b = len + b }
     } else {
@@ -26907,6 +26944,13 @@ fn descObjFor(t:i64, n:f64, o:i64, key:i64) -> i64 !io {
       if o == idbSymbol && wk >= 0 {
         v := valOfTriple(T_SYM, 0.0, wk)
         ret makeDescObj(false, v, -1, -1, 0)
+      }
+      if o == idbNumber && key < CAP_STR {
+        nc := numberConst(key)
+        if numConstOk != 0 {
+          v := valOfTriple(T_NUM, nc, 0)
+          ret makeDescObj(false, v, -1, -1, 0)
+        }
       }
       if o == idbError && key == internLit("stackTraceLimit") {
         if errStackLimitBad != 0 {
@@ -27693,7 +27737,7 @@ fn objectBuiltin(id:i64) -> bool !io {
               }
             }
             if o == idbSymbol {
-              wk := alloc(i64, 13)
+              wk := alloc(i64, 15)
               wk[0] = internLit("asyncIterator")
               wk[1] = internLit("hasInstance")
               wk[2] = internLit("isConcatSpreadable")
@@ -27707,7 +27751,24 @@ fn objectBuiltin(id:i64) -> bool !io {
               wk[10] = internLit("toPrimitive")
               wk[11] = internLit("toStringTag")
               wk[12] = internLit("unscopables")
-              for k in 0..13 {
+              wk[13] = internLit("dispose")
+              wk[14] = internLit("asyncDispose")
+              for k in 0..15 {
+                kv := strVal(wk[k]); tmpPush(kv);
+                arrPushVal(out, kv); tmpPop();
+              }
+            }
+            if o == idbNumber {
+              wk := alloc(i64, 8)
+              wk[0] = internLit("EPSILON")
+              wk[1] = internLit("MAX_SAFE_INTEGER")
+              wk[2] = internLit("MAX_VALUE")
+              wk[3] = internLit("MIN_SAFE_INTEGER")
+              wk[4] = internLit("MIN_VALUE")
+              wk[5] = internLit("NaN")
+              wk[6] = internLit("NEGATIVE_INFINITY")
+              wk[7] = internLit("POSITIVE_INFINITY")
+              for k in 0..8 {
                 kv := strVal(wk[k]); tmpPush(kv);
                 arrPushVal(out, kv); tmpPop();
               }
@@ -30235,6 +30296,7 @@ idbIsFrozen := 0
 idbIsSealed := 0
 idbIsExtensible := 0
 idbHasOwnStatic := 0
+idbObjectIs := 0
 idbPropIsEnum := 0
 idbTokDefine := 0
 idbTokTemplate := 0
@@ -30265,7 +30327,25 @@ fn wellKnownSym(name:i64) -> i64 !io {
   if name == internLit("split") { ret symSplit }
   if name == internLit("isConcatSpreadable") { ret symIsConcatSpreadable }
   if name == internLit("unscopables") { ret symUnscopables }
+  if name == internLit("dispose") { ret symDispose }
+  if name == internLit("asyncDispose") { ret symAsyncDispose }
   ret -1
+}
+
+// Number.* constants by name id; numConstOk=0 when not one
+numConstOk := 0
+fn numberConst(key:i64) -> f64 !io {
+  numConstOk = 1
+  if key == internLit("MAX_VALUE") { ret 1.7976931348623157e308 }
+  if key == internLit("MIN_VALUE") { ret 5e-324 }
+  if key == internLit("EPSILON") { ret 2.220446049250313e-16 }
+  if key == internLit("MAX_SAFE_INTEGER") { ret 9007199254740991.0 }
+  if key == internLit("MIN_SAFE_INTEGER") { ret -9007199254740991.0 }
+  if key == internLit("POSITIVE_INFINITY") { ret 1.0 / 0.0 }
+  if key == internLit("NEGATIVE_INFINITY") { ret -1.0 / 0.0 }
+  if key == internLit("NaN") { ret 0.0 / 0.0 }
+  numConstOk = 0
+  ret 0.0
 }
 fn isRegexBuiltin(id:i64) -> bool {
   ret id == idbRegExp || id == idbRegExpExec || id == idbRegExpTest ||
@@ -30901,7 +30981,7 @@ fn jsInit() !io {
   idbQueueMicrotask = regB("queueMicrotask", 0)
   idbAt = regB("at", 3); idbReduceRight = regB("reduceRight", 1)
   idbCharAt = regB("charAt", 2); idbCharCodeAt = regB("charCodeAt", 2)
-  idbSubstring = regB("substring", 2); idbSplit = regB("split", 2)
+  idbSubstring = regB("substring", 2); idbSubstr = regB("substr", 2); idbSplit = regB("split", 2)
   idbToUpper = regB("toUpperCase", 2); idbToLower = regB("toLowerCase", 2)
   idbTrim = regB("trim", 2); idbRepeat = regB("repeat", 2)
   idbStartsWith = regB("startsWith", 2); idbEndsWith = regB("endsWith", 2)
@@ -31063,6 +31143,7 @@ fn jsInit() !io {
   idbIsSealed = regB("isSealed", 0)
   idbIsExtensible = regB("isExtensible", 0)
   idbHasOwnStatic = regB("hasOwn", 0)
+  idbObjectIs = regB("is", 0)
   idbPropIsEnum = regB("propertyIsEnumerable", 0)
   idbTokDefine = regB("__tokDefine", 0)
   idbTokTemplate = regB("__tokTemplate", 0)
@@ -31152,6 +31233,8 @@ fn jsInit() !io {
   symSplit = newSymbol(internLit("Symbol.split"), -1)
   symIsConcatSpreadable = newSymbol(internLit("Symbol.isConcatSpreadable"), -1)
   symUnscopables = newSymbol(internLit("Symbol.unscopables"), -1)
+  symDispose = newSymbol(internLit("Symbol.dispose"), -1)
+  symAsyncDispose = newSymbol(internLit("Symbol.asyncDispose"), -1)
   descModeSuppress = 1
   // prototypes
   protoObj = newObj(0)
@@ -31682,6 +31765,8 @@ fn jsResetScalars1() {
   symSplit = -1
   symIsConcatSpreadable = -1
   symUnscopables = -1
+  symDispose = -1
+  symAsyncDispose = -1
   propDescMode = 0
   descModeSuppress = 0
   eN = 0
@@ -32080,6 +32165,7 @@ fn jsResetScalars3() {
   idbCharAt = 0
   idbCharCodeAt = 0
   idbSubstring = 0
+  idbSubstr = 0
   idbSplit = 0
   idbToUpper = 0
   idbToLower = 0
@@ -32407,6 +32493,7 @@ fn jsResetScalars5() {
   idbIsSealed = 0
   idbIsExtensible = 0
   idbHasOwnStatic = 0
+  idbObjectIs = 0
   idbPropIsEnum = 0
   idbTokDefine = 0
   idbTokTemplate = 0
@@ -32485,7 +32572,7 @@ fn snapR(ptr:i64, len:i64) !io {
   snapBytes += len
 }
 // BEGIN GENERATED jsSnapshot tables (scripts/gen_js_snapshot.py)
-snapScalarsI := alloc(i64, 758)
+snapScalarsI := alloc(i64, 763)
 snapScalarsF := alloc(f64, 12)
 fn jsSnapScalarsI1Save() {
   snapScalarsI[0] = bpN
@@ -33942,6 +34029,11 @@ fn jsSnapScalarsI5Save() {
   snapScalarsI[755] = modResVisitN
   snapScalarsI[756] = idbModDynF
   snapScalarsI[757] = idbModDynR
+  snapScalarsI[758] = symDispose
+  snapScalarsI[759] = symAsyncDispose
+  snapScalarsI[760] = idbSubstr
+  snapScalarsI[761] = numConstOk
+  snapScalarsI[762] = idbObjectIs
 }
 fn jsSnapScalarsI5Restore() {
   rxPPos = snapScalarsI[680]
@@ -34022,6 +34114,11 @@ fn jsSnapScalarsI5Restore() {
   modResVisitN = snapScalarsI[755]
   idbModDynF = snapScalarsI[756]
   idbModDynR = snapScalarsI[757]
+  symDispose = snapScalarsI[758]
+  symAsyncDispose = snapScalarsI[759]
+  idbSubstr = snapScalarsI[760]
+  numConstOk = snapScalarsI[761]
+  idbObjectIs = snapScalarsI[762]
 }
 fn jsSnapScalarsISave() {
   jsSnapScalarsI1Save()
@@ -34461,6 +34558,7 @@ fn initStatics() !io {
   addStatic(idbObject, "getOwnPropertyNames", idbGetOwnNames)
   addStatic(idbObject, "getOwnPropertySymbols", idbGetOwnSymbols)
   addStatic(idbObject, "hasOwn", idbHasOwnStatic)
+  addStatic(idbObject, "is", idbObjectIs)
   addStatic(idbObject, "getPrototypeOf", idbGetProto)
   addStatic(idbObject, "setPrototypeOf", idbSetProtoOf)
   addStatic(idbSymbol, "for", idbSymbolFor)

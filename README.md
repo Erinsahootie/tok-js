@@ -58,7 +58,7 @@ AbortController/AbortSignal, Event/EventTarget/CustomEvent/
 MessageEvent/ErrorEvent/PromiseRejectionEvent, DOMException
 (`instanceof Error`), Crypto (`getRandomValues`, `randomUUID`,
 `subtle.digest` SHA-1/256/384/512), performance.now/timeOrigin
-+ mark/measure, `navigator.userAgent` (`tok-js/0.4.1`),
++ mark/measure, `navigator.userAgent` (`tok-js/0.4.2`),
 MessageChannel/MessagePort, BroadcastChannel (same-process),
 Readable/Writable/Transform streams, Compression/
 DecompressionStream (zlib), `self`, `reportError`, `onerror`/
@@ -1073,3 +1073,7 @@ Honest remaining gaps, and why they remain:
 Push order reminder: tok-lang is already pushed; **tok-js first,
 then Pluto, each only on Erin's word**. Nothing in this stage is
 pushed.
+
+## Licence
+
+GPL-3.0-or-later (see LICENSE). Dependencies keep their own licences.
