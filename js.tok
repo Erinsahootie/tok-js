@@ -3136,7 +3136,7 @@ fn primStrAt(i:i64) -> i64 !io {
   if t == T_FN {
     st := bufStart(); bufLit("function ")
     if oName[stO[i]] != 0 { bufStr(oName[stO[i]]) }
-    bufLit("() { [tok-js code] }")
+    bufLit("() { [native code] }")
     ret bufDone(st, 0)
   }
   if t == T_BUILTIN {

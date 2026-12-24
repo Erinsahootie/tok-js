@@ -4,6 +4,11 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## 0.4.3 — 2026-12-23
+
+- Function.prototype.toString on natives returns
+  `[native code]` (was `[tok-js code]` fingerprint).
+
 ## 0.4.2 — 2026-12-23
 
 - Google apps grid in tok-js (Pluto): Symbol.dispose /
