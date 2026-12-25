@@ -205,6 +205,7 @@ jobB := alloc(i64, CAP_JOB)
 jobC := alloc(i64, CAP_JOB)
 jobHead := 0
 jobTail := 0
+jobDrainDepth := 0
 // rejected promises with no handler yet, checked at each drain checkpoint
 prUnhandled := alloc(i64, CAP_OBJ)
 prUnhandledN := 0
@@ -2431,6 +2432,45 @@ fn ownSlot(o:i64, key:i64) -> i64 {
   if slot >= 0 && vTag[pv[oPOff[o] + slot]] == 0 - 4 { ret -1 }
   ret slot
 }
+fn arrHasNamedIndex(o:i64) -> bool !io {
+  if oKind[o] != 1 { ret false }
+  cnt := shCount[oShape[o]]
+  enc := encAcquire(cnt)
+  shapeEncList(o, enc)
+  found := false
+  for k in 0..cnt {
+    if vTag[pv[oPOff[o] + k]] == 0 - 4 { continue }
+    if nameToIndex(enc[k] / 16) >= 0 { found = true; break }
+  }
+  encRelease()
+  ret found
+}
+fn arrNamedIndexAtOrAfter(o:i64, n:i64) -> i64 !io {
+  cnt := shCount[oShape[o]]
+  enc := encAcquire(cnt)
+  shapeEncList(o, enc)
+  best := -1
+  for k in 0..cnt {
+    if vTag[pv[oPOff[o] + k]] == 0 - 4 { continue }
+    idx := nameToIndex(enc[k] / 16)
+    if idx >= n && (best < 0 || idx < best) { best = idx }
+  }
+  encRelease()
+  ret best
+}
+fn arrDeleteNamedFrom(o:i64, n:i64) -> i64 !io {
+  // returns blocking non-configurable index or -1; deletes others >=n
+  for true {
+    idx := arrNamedIndexAtOrAfter(o, n)
+    if idx < 0 { ret -1 }
+    key := internStr(numToStr(f64(idx)))
+    slot := ownSlot(o, key)
+    if slot < 0 { ret -1 }
+    if shapeAttrAt(oShape[o], slot) / 2 % 2 == 0 { ret idx }
+    vTag[pv[oPOff[o] + slot]] = 0 - 4
+  }
+  ret -1
+}
 // get prop value id or -1, walking proto chain. NOTE: the value may
 // be an accessor pair (tag T_ACCESSOR); callers that expose it to JS
 // must go through getPropTriple, which invokes the getter.
@@ -2605,8 +2645,14 @@ fn ownEntries(o:i64, isArr:bool, buf:[]i64, cap:i64) -> i64 !io {
     if phys > oECap[o] { phys = oECap[o] }
     for k in 0..phys {
       if arrIsHole(o, k) { continue }
-      buf[n] = internStr(numToStr(f64(k)))
-      buf[cap + n] = 0 - 1 - k; buf[2 * cap + n] = 7; n += 1;
+      key := internStr(numToStr(f64(k)))
+      if ownSlot(o, key) >= 0 { continue }
+      buf[n] = key
+      buf[cap + n] = 0 - 1 - k
+      attr := 7
+      if oFlags[o] % 4 == 3 { attr = 1 }
+      else if oFlags[o] % 4 == 2 { attr = 5 }
+      buf[2 * cap + n] = attr; n += 1;
     }
   }
   cnt := shCount[oShape[o]]
@@ -3944,7 +3990,9 @@ fn gc() !io {
   if modGateCoroObj >= 0 { markObj(modGateCoroObj) }
   for i in jobHead..jobTail {
     if jobA[i] < 0 { markReaction(0 - jobA[i] - 1) }
-    else { markVal(jobA[i]); markVal(jobB[i]); markVal(jobC[i]) }
+    else if jobA[i] == 1000000000 || jobA[i] == 1000000001 {
+      markVal(jobB[i]); markVal(jobC[i])
+    } else { markVal(jobA[i]); markVal(jobB[i]); markVal(jobC[i]) }
   }
   for i in 0..prUnhandledN { markObj(prUnhandled[i]) }
   if curCoroObj >= 0 { markObj(curCoroObj) }
@@ -4684,6 +4732,7 @@ fn inspErrorHeader(dispId:i64, nameIsStr:bool, msgId:i64) !io {
 }
 fn inspectAt(i:i64, nested:bool) !io {
   t := stT[i]
+  if t == T_OBJ && oKind[stO[i]] == 1 { t = T_ARR }
   if isObjTag(t) && isProxyObj(stO[i]) {
     po := stO[i]
     if oEnv[po] != 0 { conLit("<Revoked Proxy>"); ret }
@@ -4954,10 +5003,21 @@ fn inspectAt(i:i64, nested:bool) !io {
     first2 := true
     k := 0
     for k < oELen[o] {
+      namedSlot := ownSlot(o, internStr(numToStr(f64(k))))
+      if namedSlot >= 0 {
+        if !first2 {
+          if multi2 { conLit(",\n") } else { conLit(", ") }
+        }
+        first2 = false
+        if multi2 { conSpaces(inspDepth * 2) }
+        inspectVal(pv[oPOff[o] + namedSlot], true)
+        k += 1
+        continue
+      }
       if arrIsHole(o, k) {
         // Node groups consecutive holes: <1 empty item> / <3 empty items>
         run := 0
-        for k < oELen[o] && k < oECap[o] && arrIsHole(o, k) {
+        for k < oELen[o] && k < oECap[o] && arrIsHole(o, k) && ownSlot(o, internStr(numToStr(f64(k)))) < 0 {
           run += 1; k += 1
         }
         if k >= oECap[o] && k < oELen[o] {
@@ -4988,6 +5048,7 @@ fn inspectAt(i:i64, nested:bool) !io {
       buf2 := alloc(i64, 3 * cap2)
       n2 := ownEntries(o, false, buf2, cap2)
       for k in 0..n2 {
+        if nameToIndex(buf2[k]) >= 0 && nameToIndex(buf2[k]) < oELen[o] { continue }
         if buf2[2 * cap2 + k] % 2 == 0 { continue }
         if !first2 {
           if multi2 { conLit(",\n") } else { conLit(", ") }
@@ -5136,6 +5197,7 @@ fn jsonKeyDesc(keyId:i64) -> i64 !io {
 }
 fn jsonValBuf(v:i64, keyId:i64, holder:i64) -> bool !io {
   t := vTag[v]
+  if t == T_OBJ && oKind[vObj[v]] == 1 { t = T_ARR; vTag[v] = T_ARR }
   if isObjTag(t) || t == T_BUILTIN {
     // toJSON lookup (Date's is on its prototype as a builtin);
     // spec order: toJSON first, then the replacer function
@@ -6994,6 +7056,26 @@ fn scanOctalTokens(from:i64, to:i64) !io {
     }
   }
 }
+// accessor arity (Test262 language/function-code): a getter
+// takes no parameters, a setter exactly one non-rest one
+fn checkAccessorParams(params:i64, isGet:bool) !io {
+  cnt := 0
+  p := params
+  for p >= 0 { cnt += 1; p = nNext[p] }
+  if isGet {
+    if cnt != 0 {
+      parseErr("Getter must not have any formal parameters.")
+    }
+    ret
+  }
+  if cnt != 1 {
+    parseErr("Setter must have exactly one formal parameter.")
+    ret
+  }
+  if nA[params] == 1 {
+    parseErr("Setter function argument must not be a rest parameter")
+  }
+}
 fn parseParams() -> i64 !io {
   expect(40, "(")
   head := -1
@@ -7003,24 +7085,34 @@ fn parseParams() -> i64 !io {
       p := node(50)
       if cur() == 123 || cur() == 91 {
         // destructuring parameter: hidden name holds the argument,
-        // pattern (nB) expands in the prologue (compileFn)
-        if rest { parseErr("rest parameter cannot be a pattern") }
+        // pattern (nB) expands in the prologue (compileFn). A
+        // rest pattern (...[a, b] / ...{length}) destructures
+        // the rest array the same way (round 137).
         paramCtr += 1
         st := bufStart(); bufLit("__param"); fmtIntBuf(paramCtr);
         nStr[p] = internSb(st, sbN - st)
         nB[p] = parsePattern()
+        if rest { nA[p] = 1 }
       } else {
         if cur() != 3 { parseErr("parameter name expected") }
         checkBinding(curVal())
         nStr[p] = curVal(); tp += 1;
         if rest { nA[p] = 1 }
       }
-      if eat(61) {
+      if cur() == 61 {
+        if rest {
+          parseErr("Rest parameter may not have a default initializer")
+        }
+        tp += 1
         nC[p] = parseAssign()
         if nB[p] < 0 { setInferredName(nC[p], nStr[p]) }
       }
       head = listAppend(head, p)
       if !eat(44) { break }
+      if rest {
+        parseErr("Rest parameter must be last formal parameter")
+        break
+      }
       if cur() == 41 { break }
     }
   }
@@ -7486,6 +7578,7 @@ fn parsePrimary() -> i64 !io {
           if cur() != 40 { parseErr("accessor method expected") }
           saveSuper := pSuperName; pSuperName = 0;
           f := parseMethodRest(false, false, 0)
+          checkAccessorParams(nA[f], accKind == 2)
           setNodeSrc(f, propStart)
           pSuperName = saveSuper
           if computed < 0 {
@@ -7913,6 +8006,7 @@ fn parseClassExpr() -> i64 !io {
       if isStatic { pSuperStatic = 1 } else { pSuperStatic = 0 }
     } else { pSuperName = 0 }
     f := parseMethodRest(isAsync, isGen, 0)
+    if accKind != 0 { checkAccessorParams(nA[f], accKind == 1) }
     setNodeSrc(f, memberStart)
     nD[f] += 16
     pSuperName = saveSuper; pSuperStatic = saveStatic;
@@ -8415,6 +8509,10 @@ fn expandPattern(head:i64, pat:i64, srcName:i64, outerIt:i64) -> i64 !io {
     ks := node(2); nStr[ks] = k0
     fn0 := node(3); nStr[fn0] = internLit("__tokDestrCheck") nD[fn0] = 562;
     args0 := listAppend(idn0, ks)
+    if outerIt >= 0 {
+      one := node(1); nNum[one] = 1.0;
+      args0 = listAppend(args0, one)
+    }
     call0 := node(14); nA[call0] = fn0; nB[call0] = args0
     cd0 := node(52); nStr[cd0] = patTemp("__v")
     nC[cd0] = mkGuard(outerIt, call0)
@@ -11074,7 +11172,7 @@ fn compileUnary(nd:i64) !io {
     if nKind[e] == 3 && ctxStrict[ctxDepth - 1] != 0 {
       if jsParseErr == 0 {
         errReset(2)
-        errLit("SyntaxError: Delete of an unqualified identifier in strict mode")
+        errLit("SyntaxError: Delete of an unqualified identifier in strict mode.")
       }
       jsParseErr = 1
       emit(4, 0); ret
@@ -12883,6 +12981,7 @@ fn validWeakKey(t:i64, o:i64) -> bool {
   ret false
 }
 fn hasOwnKey(t:i64, n:f64, o:i64, key:i64) -> bool !io {
+  if t == T_OBJ && oKind[o] == 1 { t = T_ARR }
   if t == T_STR {
     if key == idLength { ret true }
     idx := nameToIndex(key)
@@ -12894,6 +12993,7 @@ fn hasOwnKey(t:i64, n:f64, o:i64, key:i64) -> bool !io {
   }
   if t == T_ARR {
     if key == idLength { ret true }
+    if ownSlot(o, key) >= 0 { ret true }
     idx := nameToIndex(key)
     if idx >= 0 && idx < oELen[o] && !arrIsHole(o, idx) { ret true }
   }
@@ -12942,6 +13042,7 @@ fn hasOwnKey(t:i64, n:f64, o:i64, key:i64) -> bool !io {
   ret false
 }
 fn propEnumKey(t:i64, n:f64, o:i64, key:i64) -> bool !io {
+  if t == T_OBJ && oKind[o] == 1 { t = T_ARR }
   if t == T_STR {
     idx := nameToIndex(key)
     ret idx >= 0 && idx < strUnitLen(o)
@@ -12953,6 +13054,8 @@ fn propEnumKey(t:i64, n:f64, o:i64, key:i64) -> bool !io {
     ret descAttrOf(desc) % 2 == 1
   }
   if t == T_ARR {
+    slot0 := ownSlot(o, key)
+    if slot0 >= 0 { ret shapeAttrAt(oShape[o], slot0) % 2 == 1 }
     idx := nameToIndex(key)
     if idx >= 0 && idx < oELen[o] && !arrIsHole(o, idx) {
       ret true
@@ -13158,6 +13261,7 @@ fn fnIsClass(o:i64) -> bool {
 // result in gp*; excFlag on error. Accessors are invoked with the
 // original receiver as `this`.
 fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
+  if t == T_OBJ && oKind[o] == 1 { t = T_ARR }
   if t == T_UNDEF || t == T_NULL {
     st := bufStart()
     if t == T_UNDEF { bufLit("Cannot read properties of undefined (reading '") }
@@ -13252,7 +13356,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
       else if o == idbWeakSetCtor { gpSet(T_OBJ, 0.0, protoWeakSet) }
       else if o == idbWeakRefCtor { gpSet(T_OBJ, 0.0, protoWeakRef) }
       else if o == idbFinalizationRegistryCtor { gpSet(T_OBJ, 0.0, protoFinalizationRegistry) }
-      else if o == idbFunction { gpSet(T_OBJ, 0.0, protoFn) }
+      else if o == idbFunction { gpSet(T_FN, 0.0, protoFn) }
       else if o == idbGenFnCtor { gpSet(T_OBJ, 0.0, protoGenFn) }
       else if o == idbAsyncFnCtor { gpSet(T_OBJ, 0.0, protoAsyncFn) }
       else if o == idbAsyncGenFnCtor {
@@ -13439,6 +13543,10 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
   if t == T_ARR && key < CAP_STR {
     aidx := nameToIndex(key)
     if aidx >= 0 {
+      if ownSlot(o, key) >= 0 {
+        if chainGet(o, key, t, n, o) { ret }
+        gpUndef(); ret
+      }
       if aidx < oELen[o] && !arrIsHole(o, aidx) {
         if arrIsDbl(o) { gpSet(T_NUM, dv[oEOff[o] + aidx], 0) }
         else {
@@ -13616,6 +13724,7 @@ fn chainHas(o:i64, key:i64) -> bool !io {
   ret false
 }
 fn hasPropTriple(t:i64, o:i64, key:i64) -> bool !io {
+  if t == T_OBJ && oKind[o] == 1 { t = T_ARR }
   if t == T_UNDEF || t == T_NULL {
     throwType("Cannot use 'in' operator to search for property in undefined/null")
     ret false
@@ -13625,6 +13734,7 @@ fn hasPropTriple(t:i64, o:i64, key:i64) -> bool !io {
   if t == T_ARR && key < CAP_STR {
     aidx := nameToIndex(key)
     if aidx >= 0 {
+      if ownSlot(o, key) >= 0 { ret true }
       if aidx < oELen[o] && !arrIsHole(o, aidx) { ret true }
       ret oProto[o] >= 0 && chainHas(oProto[o], key)
     }
@@ -13771,6 +13881,7 @@ fn throwDeleteFail2(key:i64, t:i64, o:i64) !io {
 }
 fn setPropAt(i:i64, key:i64, j:i64) !io {
   t := stT[i]
+  if t == T_OBJ && oKind[stO[i]] == 1 { t = T_ARR; stT[i] = T_ARR }
   if t == T_UNDEF || t == T_NULL {
     st := bufStart()
     if t == T_UNDEF { bufLit("Cannot set properties of undefined (setting '") }
@@ -13928,12 +14039,46 @@ fn setPropAt(i:i64, key:i64, j:i64) !io {
        x != f64(i64(x)) {
       throwError("RangeError", "Invalid array length"); ret
     }
+    if i64(x) < oELen[o] {
+      block := arrDeleteNamedFrom(o, i64(x))
+      if block >= 0 {
+        arrSetLen(o, block + 1)
+        if jsStrictSet != 0 {
+          st := bufStart()
+          bufLit("Cannot delete property '"); fmtIntBuf(block)
+          bufLit("' of [object Array]")
+          throwErrorStr(internLit("TypeError"), bufDone(st, 0))
+        }
+        ret
+      }
+    }
     arrSetLen(o, i64(x))
     ret
   }
   if t == T_ARR && key < CAP_STR {
     aidx := nameToIndex(key)
     if aidx >= 0 && aidx < 100000000 {
+      nslot := ownSlot(o, key)
+      if nslot >= 0 {
+        nv := pv[oPOff[o] + nslot]
+        if vTag[nv] == T_ACCESSOR {
+          if !invokeSetter(vObj[nv], t, stN[i], o, j) {
+            // Node wording for arrays
+            if jsStrictSet != 0 {
+              st := bufStart()
+              bufLit("Cannot set property "); bufStr(keyDisplay(key))
+              bufLit(" of [object Array] which has only a getter")
+              throwErrorStr(internLit("TypeError"), bufDone(st, 0))
+            }
+          }
+          ret
+        }
+        if shapeAttrAt(oShape[o], nslot) % 8 < 4 {
+          strictSetFailKind(key, 0, 7); ret
+        }
+        setValFromStack(nv, j)
+        ret
+      }
       if aidx < oELen[o] && !arrIsHole(o, aidx) {
         if level == 3 { strictSetFailKind(key, 0, 7); ret }
         arrSetFromStack(o, aidx, j)
@@ -14551,6 +14696,7 @@ fn targetExtensible(t:i64, o:i64) -> bool !io {
 }
 // tag a prototype object id should carry as a value
 fn protoTagOf(o:i64) -> i64 {
+  if o == protoFn { ret T_FN }
   if oKind[o] == 1 { ret T_ARR }
   if oKind[o] == 2 || oKind[o] == 3 { ret T_FN }
   if oKind[o] == 15 {
@@ -15193,6 +15339,7 @@ fn collectOwnDone() {
 // statics): appended by collectOwn for proxies (attrs via
 // descriptor) and left to existing caller code otherwise.
 fn collectOwn(t:i64, o:i64, needAttrs:bool) -> i64 !io {
+  if t == T_OBJ && oKind[o] == 1 { t = T_ARR }
   collectOwnBegin()
   buf := coBuf; cap := coCap
   if isObjTag(t) && isProxyObj(o) {
@@ -15783,6 +15930,11 @@ fn argsArrayFromStack(pos:i64, argc:i64) -> i64 !io {
 proxyNewTargetVal := -1
 fn callSync(calleePos:i64, argc:i64, thisT:i64, thisN:f64, thisO:i64) !io {
   t := stT[calleePos]
+  if (t == T_FN || t == T_OBJ) && stO[calleePos] == protoFn &&
+     protoFn >= 0 {
+    // %Function.prototype% is itself a callable empty function
+    sp = calleePos; pushUndef(); ret
+  }
   if t == T_BUILTIN {
     callBuiltin(stO[calleePos], calleePos, argc, thisT, thisN, thisO)
     ret
@@ -19891,6 +20043,7 @@ fn throwErrorStr(nameId:i64, msgId:i64) !io {
 // inherited property is true. Null/undefined receivers throw.
 fn deletePropAt(i:i64, key:i64) -> bool !io {
   t := stT[i]
+  if t == T_OBJ && oKind[stO[i]] == 1 { t = T_ARR; stT[i] = T_ARR }
   if t == T_NULL || t == T_UNDEF {
     st := bufStart()
     bufLit("TypeError: Cannot convert undefined or null to object")
@@ -19964,6 +20117,12 @@ fn deletePropAt(i:i64, key:i64) -> bool !io {
   if o == protoArray || o == protoStr { methodEpoch += 1 }
   if t == T_ARR {
     if key == idLength { ret false }
+    aslot := ownSlot(o, key)
+    if aslot >= 0 && nameToIndex(key) >= 0 {
+      if shapeAttrAt(oShape[o], aslot) / 2 % 2 == 0 { ret false }
+      vTag[pv[oPOff[o] + aslot]] = 0 - 4
+      ret true
+    }
     idx := nameToIndex(key)
     if idx >= 0 && idx < oELen[o] && !arrIsHole(o, idx) {
       if oFlags[o] % 4 >= 2 { ret false }
@@ -20898,6 +21057,9 @@ fn doNew(calleePos:i64, argc:i64, spread:bool, pc:i64) -> i64 !io {
   if !isObjTag(stT[calleePos]) {
     stT[calleePos] = T_OBJ; stO[calleePos] = obj;
   }
+  if stT[calleePos] == T_OBJ && oKind[stO[calleePos]] == 1 {
+    stT[calleePos] = T_ARR
+  }
   sp = calleePos + 1
   ret -2
 }
@@ -20980,6 +21142,125 @@ fn finishThis() {
   sp = bPos
   stT[sp] = bThisT; stN[sp] = bThisN; stO[sp] = bThisO; sp += 1;
 }
+fn constructVal(ctorVal:i64, argVal:i64) -> i64 !io {
+  tmpPush(ctorVal)
+  if argVal >= 0 { tmpPush(argVal) }
+  base := sp
+  pushVal(ctorVal)
+  argc := 0
+  if argVal >= 0 { pushVal(argVal); argc = 1 }
+  doNew(base, argc, false, 0)
+  if excFlag != 0 {
+    sp = base
+    if argVal >= 0 { tmpPop() }
+    tmpPop(); ret -1
+  }
+  r := valOfTriple(stT[base], stN[base], stO[base])
+  sp = base
+  if argVal >= 0 { tmpPop() }
+  tmpPop()
+  ret r
+}
+fn speciesCtorFor(thisVal:i64, defaultId:i64, isPromise:bool) -> i64 !io {
+  tmpPush(thisVal)
+  getPropTriple(vTag[thisVal], vNum[thisVal], vObj[thisVal], idConstructor)
+  if excFlag != 0 { tmpPop(); ret -1 }
+  ctorVal := valOfTriple(gpT, gpN, gpO); tmpPush(ctorVal)
+  if vTag[ctorVal] == T_UNDEF {
+    r := makeBuiltinVal(defaultId)
+    tmpPop(); tmpPop(); ret r
+  }
+  if !isObjTag(vTag[ctorVal]) && vTag[ctorVal] != T_BUILTIN {
+    if isPromise {
+      throwType("object.constructor is not an object")
+      tmpPop(); tmpPop(); ret -1
+    }
+    r := makeBuiltinVal(defaultId)
+    tmpPop(); tmpPop(); ret r
+  }
+  getPropTriple(vTag[ctorVal], vNum[ctorVal], vObj[ctorVal], symKey(symSpecies))
+  if excFlag != 0 { tmpPop(); tmpPop(); ret -1 }
+  spVal := valOfTriple(gpT, gpN, gpO); tmpPush(spVal)
+  if vTag[spVal] == T_UNDEF || vTag[spVal] == T_NULL {
+    r := makeBuiltinVal(defaultId)
+    tmpPop(); tmpPop(); tmpPop(); ret r
+  }
+  if !isCtorVal(spVal) {
+    throwType("object.constructor[Symbol.species] is not a constructor")
+    tmpPop(); tmpPop(); tmpPop(); ret -1
+  }
+  tmpPop(); tmpPop(); tmpPop()
+  ret spVal
+}
+fn speciesCtorStatic(thisT:i64, thisN:f64, thisO:i64, defaultId:i64) -> i64 !io {
+  thisVal := valOfTriple(thisT, thisN, thisO); tmpPush(thisVal)
+  if !isObjTag(thisT) && thisT != T_BUILTIN {
+    throwType("object.constructor[Symbol.species] is not a constructor")
+    tmpPop(); ret -1
+  }
+  getPropTriple(thisT, thisN, thisO, symKey(symSpecies))
+  if excFlag != 0 { tmpPop(); ret -1 }
+  spVal := valOfTriple(gpT, gpN, gpO); tmpPush(spVal)
+  if vTag[spVal] == T_UNDEF || vTag[spVal] == T_NULL {
+    r := makeBuiltinVal(defaultId)
+    tmpPop(); tmpPop(); ret r
+  }
+  if !isCtorVal(spVal) {
+    throwType("object.constructor[Symbol.species] is not a constructor")
+    tmpPop(); tmpPop(); ret -1
+  }
+  tmpPop(); tmpPop()
+  ret spVal
+}
+fn defineIndexVal(objVal:i64, idx:i64, v:i64) -> bool !io {
+  if isArrayVal(objVal) && !isProxyObj(vObj[objVal]) &&
+     !arrHasNamedIndex(vObj[objVal]) && oFlags[vObj[objVal]] % 4 == 0 {
+    arr := vObj[objVal]
+    tmpPush(objVal); tmpPush(v)
+    if idx == oELen[arr] { arrPushVal(arr, v) }
+    else {
+      if idx >= oELen[arr] { arrSetLen(arr, idx + 1) }
+      arrSetValAt(arr, idx, v)
+    }
+    tmpPop(); tmpPop()
+    ret excFlag == 0
+  }
+  tmpPush(objVal); tmpPush(v)
+  root := newVal(); tmpPush(root)
+  d := newObj(0); oProto[d] = protoObj
+  vTag[root] = T_OBJ; vNum[root] = 0.0; vObj[root] = d
+  objSetVal(d, internLit("value"), v)
+  tv := valOfTriple(T_BOOL, 0.0, 1); tmpPush(tv)
+  objSetVal(d, internLit("writable"), tv)
+  objSetVal(d, internLit("enumerable"), tv)
+  objSetVal(d, internLit("configurable"), tv)
+  tmpPop()
+  definePropertyImpl(vTag[objVal], vNum[objVal], vObj[objVal],
+                     internStr(numToStr(f64(idx))), root)
+  ok := excFlag == 0
+  tmpPop(); tmpPop(); tmpPop()
+  ret ok
+}
+fn setLengthVal(objVal:i64, n:i64) -> bool !io {
+  tmpPush(objVal)
+  base := sp
+  pushVal(objVal); pushNum(f64(n))
+  saveStrict := jsStrictSet; jsStrictSet = 1
+  setPropAt(base, idLength, base + 1)
+  jsStrictSet = saveStrict
+  sp = base
+  tmpPop()
+  ret excFlag == 0
+}
+fn isArrayVal(v:i64) -> bool {
+  if vTag[v] == T_ARR { ret true }
+  if vTag[v] == T_OBJ && oKind[vObj[v]] == 1 { ret true }
+  if isObjTag(vTag[v]) && isProxyObj(vObj[v]) {
+    tv := oName[vObj[v]]
+    ret isArrayVal(tv)
+  }
+  ret false
+}
 statObj := alloc(i64, 512)
 statName := alloc(i64, 512)
 statVal := alloc(i64, 512)
@@ -21056,6 +21337,7 @@ idbFromEntries := 0
 idbIsSafeInteger := 0
 idbIsInteger := 0
 idbQueueMicrotask := 0
+idbNextTick := 0
 idbAt := 0
 idbReduceRight := 0
 idbCharAt := 0
@@ -21182,6 +21464,7 @@ idbSetIsSuperset := 0
 idbSetIsDisjoint := 0
 idbPromiseWithResolvers := 0
 idbPromiseTry := 0
+idbPromiseCapture := 0
 idbObjectGroupBy := 0
 idbMapGroupBy := 0
 idbRegExpEscape := 0
@@ -21544,8 +21827,16 @@ fn enqueueJob(kind:i64, a:i64, b:i64, c:i64) !io {
     jobHead = 0; jobTail = n;
     if jobTail >= CAP_JOB { throwOom(); ret }
   }
-  // kind 0 (reaction) is encoded as a negative jobA
-  if kind == 0 { jobA[jobTail] = 0 - a - 1 } else { jobA[jobTail] = a }
+  // kind 0 (reaction) is encoded as a negative jobA;
+  // kind 2 (Node nextTick) uses a marker above any value id
+  if kind == 0 { jobA[jobTail] = 0 - a - 1 }
+  else if kind == 2 {
+    // nextTick queued from inside a microtask runs after the
+    // microtask queue empties (Node checkpoint order)
+    if jobDrainDepth > 0 { jobA[jobTail] = 1000000001 }
+    else { jobA[jobTail] = 1000000000 }
+  }
+  else { jobA[jobTail] = a }
   jobB[jobTail] = b; jobC[jobTail] = c;
   jobTail += 1
 }
@@ -21634,10 +21925,11 @@ fn makeBoundBuiltin(bid:i64, a1:i64, a2:i64) -> i64 !io {
   eThisT[env] = T_UNDEF; eThisN[env] = 0.0; eThisO[env] = 0;
   arrPushVal(o, a1)
   if a2 >= 0 { arrPushVal(o, a2) }
-  if bid == idbPResolveFn || bid == idbPRejectFn {
-    // resolving functions: name "", length 1 (Node)
+  if bid == idbPResolveFn || bid == idbPRejectFn ||
+     bid == idbPromiseCapture {
     lv := newVal(); tmpPush(lv)
-    vTag[lv] = T_NUM; vNum[lv] = 1.0; vObj[lv] = 0
+    vTag[lv] = T_NUM; vObj[lv] = 0
+    if bid == idbPromiseCapture { vNum[lv] = 2.0 } else { vNum[lv] = 1.0 }
     defineOwn(o, idLength, 2, lv); tmpPop()
     nv := strVal(internLit("")); tmpPush(nv)
     defineOwn(o, internLit("name"), 2, nv); tmpPop()
@@ -21711,6 +22003,116 @@ fn callGuarded(calleeVal:i64, argc:i64, a1:i64, a2:i64,
   sp = base
   ret r
 }
+fn holderResolve(holder:i64, v:i64) !io {
+  tmpPush(holder); tmpPush(v)
+  if vTag[holder] == T_ARR {
+    fnV := ev[oEOff[vObj[holder]] + 1]; tmpPush(fnV)
+    res := callGuarded(fnV, 1, v, -1, -1)
+    tmpPop()
+    if callThrew != 0 && jsInterrupt == 0 {
+      throwVal(vTag[res], vNum[res], vObj[res])
+    }
+  } else {
+    resolvePromise(vObj[holder], v)
+  }
+  tmpPop(); tmpPop()
+}
+fn holderReject(holder:i64, v:i64) !io {
+  tmpPush(holder); tmpPush(v)
+  if vTag[holder] == T_ARR {
+    fnV := ev[oEOff[vObj[holder]] + 2]; tmpPush(fnV)
+    res := callGuarded(fnV, 1, v, -1, -1)
+    tmpPop()
+    if callThrew != 0 && jsInterrupt == 0 {
+      throwVal(vTag[res], vNum[res], vObj[res])
+    }
+  } else {
+    settlePromise(vObj[holder], 2, v)
+  }
+  tmpPop(); tmpPop()
+}
+fn speciesCreatePromise(ctorVal:i64) -> i64 !io {
+  tmpPush(ctorVal)
+  root := newVal(); tmpPush(root)
+  holder := newArray()
+  vTag[root] = T_ARR; vNum[root] = 0.0; vObj[root] = holder
+  undef := undefVal(); tmpPush(undef)
+  arrPushVal(holder, undef); arrPushVal(holder, undef); arrPushVal(holder, undef)
+  tmpPop()
+  if vTag[ctorVal] == T_BUILTIN && vObj[ctorVal] == idbPromise {
+    proot := newVal(); tmpPush(proot)
+    prom := newPromiseRooted(proot)
+    pairRoot := newVal(); tmpPush(pairRoot)
+    pair := newObj(0); oProto[pair] = protoObj; oFunc[pair] = 0
+    vTag[pairRoot] = T_OBJ; vNum[pairRoot] = 0.0; vObj[pairRoot] = pair
+    resFn := makeBoundBuiltin(idbPResolveFn, proot, pairRoot); tmpPush(resFn)
+    rejFn := makeBoundBuiltin(idbPRejectFn, proot, pairRoot); tmpPush(rejFn)
+    arrSetValAt(holder, 0, proot)
+    arrSetValAt(holder, 1, resFn)
+    arrSetValAt(holder, 2, rejFn)
+    tmpPop(); tmpPop(); tmpPop(); tmpPop()
+    tmpPop(); tmpPop()
+    ret root
+  }
+  executor := makeBoundBuiltin(idbPromiseCapture, root, -1); tmpPush(executor)
+  promVal := constructVal(ctorVal, executor)
+  tmpPop()
+  if promVal < 0 { tmpPop(); tmpPop(); ret -1 }
+  tmpPush(promVal)
+  arrSetValAt(holder, 0, promVal)
+  resFn := ev[oEOff[holder] + 1]
+  rejFn := ev[oEOff[holder] + 2]
+  if !callableVal(resFn) || !callableVal(rejFn) {
+    throwType("Promise resolve or reject function is not callable")
+    tmpPop(); tmpPop(); tmpPop(); ret -1
+  }
+  tmpPop(); tmpPop(); tmpPop()
+  ret root
+}
+fn promiseResolveCtorVal(ctorVal:i64, x:i64) -> i64 !io {
+  tmpPush(ctorVal); tmpPush(x)
+  if isPromiseVal(x) {
+    getPropTriple(vTag[x], vNum[x], vObj[x], idConstructor)
+    if excFlag != 0 { tmpPop(); tmpPop(); ret -1 }
+    if gpT == vTag[ctorVal] && gpO == vObj[ctorVal] {
+      r := vObj[x]; tmpPop(); tmpPop(); ret r
+    }
+  }
+  spCtor := speciesCtorStatic(vTag[ctorVal], vNum[ctorVal], vObj[ctorVal], idbPromise)
+  if spCtor < 0 { tmpPop(); tmpPop(); ret -1 }
+  tmpPush(spCtor)
+  holder := speciesCreatePromise(spCtor)
+  tmpPop()
+  if holder < 0 { tmpPop(); tmpPop(); ret -1 }
+  tmpPush(holder)
+  promVal := ev[oEOff[vObj[holder]] + 0]; tmpPush(promVal)
+  holderResolve(holder, x)
+  r := -1
+  if excFlag == 0 && isPromiseVal(promVal) { r = vObj[promVal] }
+  tmpPop(); tmpPop(); tmpPop(); tmpPop()
+  ret r
+}
+fn promiseThenHolder(o:i64, onF:i64, onR:i64, holder:i64) !io {
+  tmpPush(onF); tmpPush(onR); tmpPush(holder)
+  r := newReaction(onF, onR, holder)
+  if (prState[o] / 4) % 2 == 0 {
+    prState[o] += 4
+    if prState[o] % 4 == 2 && (prState[o] / 8) % 2 == 1 {
+      undef := undefVal(); tmpPush(undef)
+      fireRejectionHook("__tokFireRejectionHandled", undef, o)
+      tmpPop()
+    }
+  }
+  if prState[o] % 4 != 0 {
+    rState[r] = prState[o] % 4; rVal[r] = oName[o]
+    enqueueJob(0, r, -1, -1)
+  } else {
+    if oFunc[o] >= 0 { rNext[oFunc[o]] = r }
+    else { prReact[o] = r }
+    oFunc[o] = r
+  }
+  tmpPop(); tmpPop(); tmpPop()
+}
 // attach a reaction; returns the child promise object
 fn promiseThen(o:i64, onF:i64, onR:i64) -> i64 !io {
   tmpPush(onF); tmpPush(onR);
@@ -21741,27 +22143,25 @@ fn promiseThen(o:i64, onF:i64, onR:i64) -> i64 !io {
 fn runReaction(r:i64) !io {
   saveReaction := curReaction
   curReaction = r
-  child := vObj[rChild[r]]
-  tmpPush(rChild[r]); tmpPush(rVal[r]);
-  tmpPush(rOnF[r]); tmpPush(rOnR[r]);
+  tmpPush(rChild[r]); tmpPush(rVal[r])
+  tmpPush(rOnF[r]); tmpPush(rOnR[r])
   handler := rOnR[r]
   if rState[r] == 1 { handler = rOnF[r] }
   if !callableVal(handler) {
-    if rState[r] == 1 { resolvePromise(child, rVal[r]) }
-    else { settlePromise(child, 2, rVal[r]) }
+    if rState[r] == 1 { holderResolve(rChild[r], rVal[r]) }
+    else { holderReject(rChild[r], rVal[r]) }
   } else {
     res := callGuarded(handler, 1, rVal[r], -1, -1)
     tmpPush(res)
     if jsInterrupt != 0 {
-      // leave child pending; drain stops, host reports interrupt
-    } else if callThrew != 0 { settlePromise(child, 2, res) }
-    else { resolvePromise(child, res) }
+    } else if callThrew != 0 { holderReject(rChild[r], res) }
+    else { holderResolve(rChild[r], res) }
     tmpPop()
   }
-  tmpPop(); tmpPop(); tmpPop(); tmpPop();
+  tmpPop(); tmpPop(); tmpPop(); tmpPop()
   curReaction = saveReaction
   rState[r] = 0 - 1
-  rNext[r] = rFree; rFree = r;
+  rNext[r] = rFree; rFree = r
 }
 fn runThenableJob(pVal:i64, xVal:i64, thenVal:i64) !io {
   tmpPush(pVal); tmpPush(xVal); tmpPush(thenVal);
@@ -21843,6 +22243,33 @@ fn reportUnhandled() !io {
 // returns how many jobs ran. Unhandled rejections are reported at the
 // end of the drain. Hosts call this at each task boundary; jsEval also
 // drains automatically after a successful script (see jsEval).
+fn runNextTickJob(cbVal:i64, argsVal:i64) !io {
+  tmpPush(cbVal); tmpPush(argsVal)
+  argc := 0
+  if vTag[argsVal] == T_ARR { argc = oELen[vObj[argsVal]] }
+  base := sp
+  pushVal(cbVal)
+  for i in 0..argc {
+    av := ev[oEOff[vObj[argsVal]] + i]
+    pushVal(av)
+  }
+  if hN >= 4096 { die("exception handler stack overflow") }
+  barrier := hN
+  hPc[hN] = -2; hSp[hN] = base; hFp[hN] = fp; hN += 1;
+  callSync(base, argc, T_UNDEF, 0.0, 0)
+  if hN == barrier + 1 { hN -= 1 }
+  if excFlag != 0 && jsInterrupt == 0 {
+    // uncaught nextTick error: report like an unhandled rejection
+    reason := excValCopy(); excFlag = 0;
+    if jsUnhandledFlag == 0 {
+      errReset(5)
+      errFromTriple(vTag[reason], vNum[reason], vObj[reason])
+    }
+    jsUnhandledFlag = 1
+  }
+  sp = base
+  tmpPop(); tmpPop()
+}
 fn jsDrainJobsInner() -> i64 !io {
   jsInit()
   if jsInEval == 0 {
@@ -21852,18 +22279,64 @@ fn jsDrainJobsInner() -> i64 !io {
     jsArmBudget()
   }
   count := 0
+  jobDrainDepth += 1
   for jobHead < jobTail {
-    a := jobA[jobHead]; b := jobB[jobHead]; c := jobC[jobHead];
-    jobHead += 1
+    // Node nextTick queue drains before promise microtasks,
+    // including microtasks queued earlier in the same task;
+    // nextTick queued inside a microtask (marker ...001)
+    // waits until no regular jobs remain
+    ntIdx := -1
+    for i in jobHead..jobTail {
+      if jobA[i] == 1000000000 { ntIdx = i; break }
+    }
+    if ntIdx < 0 {
+      hasRegular := false
+      for i in jobHead..jobTail {
+        if jobA[i] != 1000000001 { hasRegular = true; break }
+      }
+      if !hasRegular {
+        for i in jobHead..jobTail {
+          if jobA[i] == 1000000001 { ntIdx = i; break }
+        }
+      }
+    }
+    if ntIdx >= 0 {
+      b := jobB[ntIdx]; c := jobC[ntIdx];
+      for i in ntIdx..jobTail - 1 {
+        jobA[i] = jobA[i + 1]; jobB[i] = jobB[i + 1]; jobC[i] = jobC[i + 1]
+      }
+      jobTail -= 1
+      count += 1
+      runNextTickJob(b, c)
+      if jsInterrupt != 0 { jobDrainDepth -= 1; ret count }
+      continue
+    }
+    regIdx := jobHead
+    if jobA[regIdx] == 1000000001 {
+      for i in jobHead..jobTail {
+        if jobA[i] != 1000000001 { regIdx = i; break }
+      }
+    }
+    a := jobA[regIdx]; b := jobB[regIdx]; c := jobC[regIdx];
+    if regIdx == jobHead { jobHead += 1 }
+    else {
+      for i in regIdx..jobTail - 1 {
+        jobA[i] = jobA[i + 1]; jobB[i] = jobB[i + 1];
+        jobC[i] = jobC[i + 1]
+      }
+      jobTail -= 1
+    }
     count += 1
     if a < 0 { runReaction(0 - a - 1) }
     else { runThenableJob(a, b, c) }
     if jsInterrupt != 0 {
       // remaining jobs stay queued for the next drain
+      jobDrainDepth -= 1
       ret count
     }
   }
   jobHead = 0; jobTail = 0;
+  jobDrainDepth -= 1
   reportUnhandled()
   ret count
 }
@@ -22453,18 +22926,18 @@ fn isPromiseBuiltin(id:i64) -> bool {
       id == idbFinallyPass || id == idbFinallyThrow ||
       id == idbCombFulfilled || id == idbCombRejected ||
       id == idbAggregateError || id == idbPromiseWithResolvers ||
-      id == idbPromiseTry
+      id == idbPromiseTry || id == idbPromiseCapture
 }
 // combinator state array elems: [child, results, remaining, kind, errors]
 // kind: 0 all, 1 race, 2 allSettled, 3 any
 fn combSettleCheck(state:i64) !io {
-  child := vObj[ev[oEOff[state] + 0]]
+  child := ev[oEOff[state] + 0]
   kind := i64(vNum[ev[oEOff[state] + 3]])
   remVal := ev[oEOff[state] + 2]
   vNum[remVal] = vNum[remVal] - 1.0
   if vNum[remVal] > 0.0 { ret }
   if kind == 0 || kind == 2 {
-    resolvePromise(child, ev[oEOff[state] + 1])
+    holderResolve(child, ev[oEOff[state] + 1])
   }
   if kind == 3 {
     root := newVal(); tmpPush(root);
@@ -22478,7 +22951,7 @@ fn combSettleCheck(state:i64) !io {
     defineOwn(o, internLit("message"), 6,
               strVal(internLit("All promises were rejected")))
     defineOwn(o, internLit("errors"), 6, ev[oEOff[state] + 4])
-    settlePromise(child, 2, root)
+    holderReject(child, root)
     tmpPop()
   }
 }
@@ -22498,40 +22971,47 @@ fn installErrorCause(o:i64, argIdx:i64) !io {
   tmpPop()
 }
 fn promiseBuiltin(id:i64) -> bool !io {
+  if id == idbPromiseCapture {
+    holder := argValCopy(0); tmpPush(holder)
+    resFn := argValCopy(1); tmpPush(resFn)
+    rejFn := argValCopy(2); tmpPush(rejFn)
+    arrSetValAt(vObj[holder], 1, resFn)
+    arrSetValAt(vObj[holder], 2, rejFn)
+    tmpPop(); tmpPop(); tmpPop()
+    finishUndef(); ret true
+  }
   if id == idbPromiseWithResolvers {
-    root := newVal(); tmpPush(root)
-    p := newPromiseRooted(root)
-    pairRoot := newVal(); tmpPush(pairRoot)
-    pair := newObj(0)
-    oProto[pair] = protoObj
-    oFunc[pair] = 0
-    vTag[pairRoot] = T_OBJ; vNum[pairRoot] = 0.0; vObj[pairRoot] = pair
-    resFn := makeBoundBuiltin(idbPResolveFn, root, pairRoot)
-    tmpPush(resFn)
-    rejFn := makeBoundBuiltin(idbPRejectFn, root, pairRoot)
-    tmpPush(rejFn)
+    ctorVal := speciesCtorStatic(bThisT, bThisN, bThisO, idbPromise)
+    if ctorVal < 0 { finishUndef(); ret true }
+    tmpPush(ctorVal)
+    holder := speciesCreatePromise(ctorVal)
+    tmpPop()
+    if holder < 0 { finishUndef(); ret true }
+    tmpPush(holder)
     outRoot := newVal(); tmpPush(outRoot)
-    out := newObj(0)
-    oProto[out] = protoObj
+    out := newObj(0); oProto[out] = protoObj
     vTag[outRoot] = T_OBJ; vNum[outRoot] = 0.0; vObj[outRoot] = out
-    objSetVal(out, internLit("promise"), root)
-    objSetVal(out, internLit("resolve"), resFn)
-    objSetVal(out, internLit("reject"), rejFn)
-    tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+    objSetVal(out, internLit("promise"), ev[oEOff[vObj[holder]] + 0])
+    objSetVal(out, internLit("resolve"), ev[oEOff[vObj[holder]] + 1])
+    objSetVal(out, internLit("reject"), ev[oEOff[vObj[holder]] + 2])
+    tmpPop(); tmpPop()
     finishObj(T_OBJ, out); ret true
   }
   if id == idbPromiseTry {
+    ctorVal := speciesCtorStatic(bThisT, bThisN, bThisO, idbPromise)
+    if ctorVal < 0 { finishUndef(); ret true }
+    tmpPush(ctorVal)
+    holder := speciesCreatePromise(ctorVal)
+    tmpPop()
+    if holder < 0 { finishUndef(); ret true }
+    tmpPush(holder)
+    promVal := ev[oEOff[vObj[holder]] + 0]; tmpPush(promVal)
     if bArgc < 1 || !callableVal(argValCopy(0)) {
-      // Promise.try(non-callable) rejects, does not throw
-      reason := undefVal(); tmpPush(reason)
       throwType("Promise.try argument is not a function")
-      reason = excValCopy(); excFlag = 0
-      tmpPop(); tmpPush(reason)
-      root := newVal(); tmpPush(root)
-      p := newPromiseRooted(root)
-      settlePromise(p, 2, reason)
+      reason := excValCopy(); excFlag = 0
+      tmpPush(reason); holderReject(holder, reason); tmpPop()
       tmpPop(); tmpPop()
-      finishObj(T_OBJ, p); ret true
+      sp = bPos; pushVal(promVal); ret true
     }
     cb := argValCopy(0); tmpPush(cb)
     base := sp
@@ -22540,49 +23020,50 @@ fn promiseBuiltin(id:i64) -> bool !io {
     callSync(base, bArgc - 1, T_UNDEF, 0.0, 0)
     if excFlag != 0 {
       reason := excValCopy(); excFlag = 0
-      sp = base; tmpPush(reason)
-      root := newVal(); tmpPush(root)
-      p := newPromiseRooted(root)
-      settlePromise(p, 2, reason)
+      sp = base; tmpPush(reason); holderReject(holder, reason); tmpPop()
       tmpPop(); tmpPop(); tmpPop()
-      finishObj(T_OBJ, p); ret true
+      sp = bPos; pushVal(promVal); ret true
     }
     res := valOfTriple(stT[base], stN[base], stO[base])
-    sp = base; tmpPush(res)
-    p := promiseResolveObj(res)
-    tmpPop(); tmpPop()
-    finishObj(T_OBJ, p); ret true
+    sp = base; tmpPush(res); holderResolve(holder, res); tmpPop()
+    tmpPop(); tmpPop(); tmpPop()
+    sp = bPos; pushVal(promVal); ret true
   }
   if id == idbPromise {
-    if bIsNew == 0 {
+    subThis := bIsNew == 0 && bThisT == T_OBJ && oKind[bThisO] == 0 &&
+      protoChainHas(bThisO, protoPromise)
+    if bIsNew == 0 && !subThis {
       throwType("Promise constructor cannot be invoked without 'new'")
       finishUndef(); ret true
     }
     if bArgc < 1 || (argTag(0) != T_FN && argTag(0) != T_BUILTIN) {
-      throwType("Promise resolver is not a function")
-      finishUndef(); ret true
+      xv := argValCopy(0); tmpPush(xv)
+      st := bufStart(); bufLit("Promise resolver ")
+      bufStr(displayValId(xv)); bufLit(" is not a function")
+      throwErrorStr(internLit("TypeError"), bufDone(st, 0))
+      tmpPop(); finishUndef(); ret true
     }
-    executor := argValCopy(0)
-    tmpPush(executor)
-    root := newVal(); tmpPush(root);
-    p := newPromiseRooted(root)
-    pairRoot := newVal(); tmpPush(pairRoot);
-    pair := newObj(0)
-    oProto[pair] = protoObj
-    oFunc[pair] = 0
-    vTag[pairRoot] = T_OBJ; vNum[pairRoot] = 0.0; vObj[pairRoot] = pair;
-    resFn := makeBoundBuiltin(idbPResolveFn, root, pairRoot)
-    tmpPush(resFn)
-    rejFn := makeBoundBuiltin(idbPRejectFn, root, pairRoot)
-    tmpPush(rejFn)
+    executor := argValCopy(0); tmpPush(executor)
+    root := newVal(); tmpPush(root)
+    p := 0
+    if subThis {
+      p = bThisO
+      oKind[p] = 4; prState[p] = 0; oName[p] = -1; prReact[p] = -1; oFunc[p] = -1
+      vTag[root] = T_OBJ; vNum[root] = 0.0; vObj[root] = p
+    } else {
+      p = newPromiseRooted(root)
+    }
+    pairRoot := newVal(); tmpPush(pairRoot)
+    pair := newObj(0); oProto[pair] = protoObj; oFunc[pair] = 0
+    vTag[pairRoot] = T_OBJ; vNum[pairRoot] = 0.0; vObj[pairRoot] = pair
+    resFn := makeBoundBuiltin(idbPResolveFn, root, pairRoot); tmpPush(resFn)
+    rejFn := makeBoundBuiltin(idbPRejectFn, root, pairRoot); tmpPush(rejFn)
     res := callGuarded(executor, 2, resFn, rejFn, -1)
     if callThrew != 0 && oFunc[pair] == 0 {
       oFunc[pair] = 1
-      tmpPush(res)
-      settlePromise(p, 2, res)
-      tmpPop()
+      tmpPush(res); settlePromise(p, 2, res); tmpPop()
     }
-    tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop();
+    tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
     finishObj(T_OBJ, p); ret true
   }
   if id == idbPResolveFn || id == idbPRejectFn {
@@ -22654,49 +23135,57 @@ fn promiseBuiltin(id:i64) -> bool !io {
       tmpPop(); tmpPop(); tmpPop()
       ret true
     }
-    thisVal := valOfTriple(bThisT, bThisN, bThisO)
-    tmpPush(thisVal)
-    child := -1
+    thisVal := valOfTriple(bThisT, bThisN, bThisO); tmpPush(thisVal)
+    ctorVal := speciesCtorFor(thisVal, idbPromise, true)
+    if ctorVal < 0 { tmpPop(); finishUndef(); ret true }
+    tmpPush(ctorVal)
+    holder := speciesCreatePromise(ctorVal)
+    tmpPop()
+    if holder < 0 { tmpPop(); finishUndef(); ret true }
+    tmpPush(holder)
+    promVal := ev[oEOff[vObj[holder]] + 0]; tmpPush(promVal)
     if id == idbPromiseThen {
-      onF := argValCopy(0); tmpPush(onF);
-      onR := argValCopy(1); tmpPush(onR);
-      child = promiseThen(bThisO, onF, onR)
-      tmpPop(); tmpPop();
+      onF := argValCopy(0); tmpPush(onF)
+      onR := argValCopy(1); tmpPush(onR)
+      promiseThenHolder(bThisO, onF, onR, holder)
+      tmpPop(); tmpPop()
     } else if id == idbPromiseCatch {
-      onF := undefVal(); tmpPush(onF);
-      onR := argValCopy(0); tmpPush(onR);
-      child = promiseThen(bThisO, onF, onR)
-      tmpPop(); tmpPop();
+      onF := undefVal(); tmpPush(onF)
+      onR := argValCopy(0); tmpPush(onR)
+      promiseThenHolder(bThisO, onF, onR, holder)
+      tmpPop(); tmpPop()
     } else {
-      cb := argValCopy(0); tmpPush(cb);
+      cb := argValCopy(0); tmpPush(cb)
       if !callableVal(cb) {
-        child = promiseThen(bThisO, cb, cb)
+        promiseThenHolder(bThisO, cb, cb, holder)
       } else {
-        onF := makeBoundBuiltin(idbFinallyFulfilled, cb, -1)
-        tmpPush(onF)
-        onR := makeBoundBuiltin(idbFinallyRejected, cb, -1)
-        tmpPush(onR)
-        child = promiseThen(bThisO, onF, onR)
-        tmpPop(); tmpPop();
+        onF := makeBoundBuiltin(idbFinallyFulfilled, cb, ctorVal); tmpPush(onF)
+        onR := makeBoundBuiltin(idbFinallyRejected, cb, ctorVal); tmpPush(onR)
+        promiseThenHolder(bThisO, onF, onR, holder)
+        tmpPop(); tmpPop()
       }
       tmpPop()
     }
-    tmpPop()
-    finishObj(T_OBJ, child); ret true
+    tmpPop(); tmpPop(); tmpPop()
+    sp = bPos; pushVal(promVal); ret true
   }
   if id == idbFinallyFulfilled || id == idbFinallyRejected {
     // bound arg: callback; call arg: value/reason
-    cb := argValCopy(0); tmpPush(cb);
-    orig := argValCopy(1); tmpPush(orig);
+    cb := argValCopy(0); tmpPush(cb)
+    ctorVal := argValCopy(1); tmpPush(ctorVal)
+    orig := argValCopy(2); tmpPush(orig)
     res := callGuarded(cb, 0, -1, -1, -1)
     if callThrew != 0 {
-      // rethrow: reaction runner rejects the finally child with res
       throwVal(vTag[res], vNum[res], vObj[res])
-      tmpPop(); tmpPop();
+      tmpPop(); tmpPop(); tmpPop()
       finishUndef(); ret true
     }
     tmpPush(res)
-    waited := promiseResolveObj(res)
+    waited := promiseResolveCtorVal(ctorVal, res)
+    if waited < 0 {
+      tmpPop(); tmpPop(); tmpPop(); tmpPop()
+      finishUndef(); ret true
+    }
     waitedVal := valOfTriple(T_OBJ, 0.0, waited)
     tmpPush(waitedVal)
     passId := idbFinallyPass
@@ -22705,7 +23194,7 @@ fn promiseBuiltin(id:i64) -> bool !io {
     tmpPush(pass)
     onR := undefVal(); tmpPush(onR);
     child := promiseThen(waited, pass, onR)
-    tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop();
+    tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
     finishObj(T_OBJ, child); ret true
   }
   if id == idbFinallyPass {
@@ -22719,21 +23208,41 @@ fn promiseBuiltin(id:i64) -> bool !io {
     finishUndef(); ret true
   }
   if id == idbPromiseResolve {
-    if bArgc >= 1 && argTag(0) == T_OBJ && oKind[stO[bPos + 1]] == 4 {
-      finishObj(T_OBJ, stO[bPos + 1]); ret true
+    x := argValCopy(0); tmpPush(x)
+    if isPromiseVal(x) {
+      getPropTriple(vTag[x], vNum[x], vObj[x], idConstructor)
+      if excFlag != 0 { tmpPop(); finishUndef(); ret true }
+      if gpT == bThisT && gpO == bThisO {
+        tmpPop(); sp = bPos; pushVal(x); ret true
+      }
     }
-    x := argValCopy(0); tmpPush(x);
-    p := promiseResolveObj(x)
+    ctorVal := speciesCtorStatic(bThisT, bThisN, bThisO, idbPromise)
+    if ctorVal < 0 { tmpPop(); finishUndef(); ret true }
+    tmpPush(ctorVal)
+    holder := speciesCreatePromise(ctorVal)
     tmpPop()
-    finishObj(T_OBJ, p); ret true
+    if holder < 0 { tmpPop(); finishUndef(); ret true }
+    tmpPush(holder)
+    promVal := ev[oEOff[vObj[holder]] + 0]; tmpPush(promVal)
+    holderResolve(holder, x)
+    tmpPop(); tmpPop(); tmpPop()
+    if excFlag != 0 { finishUndef(); ret true }
+    sp = bPos; pushVal(promVal); ret true
   }
   if id == idbPromiseReject {
-    reason := argValCopy(0); tmpPush(reason);
-    root := newVal(); tmpPush(root);
-    p := newPromiseRooted(root)
-    settlePromise(p, 2, reason)
-    tmpPop(); tmpPop();
-    finishObj(T_OBJ, p); ret true
+    reason := argValCopy(0); tmpPush(reason)
+    ctorVal := speciesCtorStatic(bThisT, bThisN, bThisO, idbPromise)
+    if ctorVal < 0 { tmpPop(); finishUndef(); ret true }
+    tmpPush(ctorVal)
+    holder := speciesCreatePromise(ctorVal)
+    tmpPop()
+    if holder < 0 { tmpPop(); finishUndef(); ret true }
+    tmpPush(holder)
+    promVal := ev[oEOff[vObj[holder]] + 0]; tmpPush(promVal)
+    holderReject(holder, reason)
+    tmpPop(); tmpPop(); tmpPop()
+    if excFlag != 0 { finishUndef(); ret true }
+    sp = bPos; pushVal(promVal); ret true
   }
   if id == idbAggregateError {
     root := newVal(); tmpPush(root);
@@ -22767,12 +23276,12 @@ fn promiseBuiltin(id:i64) -> bool !io {
     state := stO[bPos + 1]
     idx := i64(stN[bPos + 2])
     kind := i64(vNum[ev[oEOff[state] + 3]])
-    child := vObj[ev[oEOff[state] + 0]]
+    child := ev[oEOff[state] + 0]
     val := argValCopy(2); tmpPush(val);
     stateVal := valOfTriple(T_ARR, 0.0, state); tmpPush(stateVal);
     if kind == 1 {
-      if id == idbCombFulfilled { resolvePromise(child, val) }
-      else { settlePromise(child, 2, val) }
+      if id == idbCombFulfilled { holderResolve(child, val) }
+      else { holderReject(child, val) }
     } else if kind == 2 {
       root := newVal(); tmpPush(root);
       o := newObj(0)
@@ -22791,7 +23300,7 @@ fn promiseBuiltin(id:i64) -> bool !io {
       combSettleCheck(state)
     } else if id == idbCombFulfilled {
       if kind == 3 {
-        resolvePromise(child, val)
+        holderResolve(child, val)
       } else {
         results := vObj[ev[oEOff[state] + 1]]
         arrSetValAt(results, idx, val)
@@ -22799,7 +23308,7 @@ fn promiseBuiltin(id:i64) -> bool !io {
       }
     } else {
       if kind == 0 {
-        settlePromise(child, 2, val)
+        holderReject(child, val)
       } else {
         errors := vObj[ev[oEOff[state] + 4]]
         arrSetValAt(errors, idx, val)
@@ -22814,8 +23323,14 @@ fn promiseBuiltin(id:i64) -> bool !io {
   if id == idbPromiseRace { kind = 1 }
   if id == idbPromiseAllSettled { kind = 2 }
   if id == idbPromiseAny { kind = 3 }
-  root := newVal(); tmpPush(root);
-  child := newPromiseRooted(root)
+  ctorVal := speciesCtorStatic(bThisT, bThisN, bThisO, idbPromise)
+  if ctorVal < 0 { finishUndef(); ret true }
+  tmpPush(ctorVal)
+  root := speciesCreatePromise(ctorVal)
+  tmpPop()
+  if root < 0 { finishUndef(); ret true }
+  tmpPush(root)
+  promVal := ev[oEOff[vObj[root]] + 0]; tmpPush(promVal)
   // snapshot input elements through the iterator protocol
   // (arrays, strings, Map/Set, iterators; snapshot semantics)
   snapRoot := newVal(); tmpPush(snapRoot);
@@ -22836,9 +23351,9 @@ fn promiseBuiltin(id:i64) -> bool !io {
     if excFlag == 0 { throwType("value is not iterable") }
     reason := excValCopy(); excFlag = 0;
     tmpPush(reason)
-    settlePromise(child, 2, reason)
-    tmpPop(); tmpPop(); tmpPop();
-    finishObj(T_OBJ, child); ret true
+    holderReject(root, reason)
+    tmpPop(); tmpPop(); tmpPop(); tmpPop();
+    sp = bPos; pushVal(promVal); ret true
   }
   n := oELen[snap]
   if n == 0 {
@@ -22846,7 +23361,7 @@ fn promiseBuiltin(id:i64) -> bool !io {
       eroot := newVal(); tmpPush(eroot);
       earr := newArray()
       vTag[eroot] = T_ARR; vNum[eroot] = 0.0; vObj[eroot] = earr;
-      settlePromise(child, 1, eroot)
+      holderResolve(root, eroot)
       tmpPop()
     } else if kind == 3 {
       // any([]) rejects with an empty AggregateError
@@ -22868,8 +23383,8 @@ fn promiseBuiltin(id:i64) -> bool !io {
       tmpPop(); tmpPop();
     }
     // race([]) stays pending
-    tmpPop(); tmpPop();
-    finishObj(T_OBJ, child); ret true
+    tmpPop(); tmpPop(); tmpPop();
+    sp = bPos; pushVal(promVal); ret true
   }
   // state array [child, results, remaining, kind, errors]
   sroot := newVal(); tmpPush(sroot);
@@ -22895,7 +23410,15 @@ fn promiseBuiltin(id:i64) -> bool !io {
   for i in 0..n {
     elem := arrElemVal(snap, i)
     tmpPush(elem)
-    ep := promiseResolveObj(elem)
+    thisVal := valOfTriple(bThisT, bThisN, bThisO); tmpPush(thisVal)
+    ep := promiseResolveCtorVal(thisVal, elem)
+    tmpPop()
+    if ep < 0 {
+      reason := excValCopy(); excFlag = 0
+      tmpPush(reason); holderReject(root, reason); tmpPop()
+      tmpPop()
+      break
+    }
     epVal := valOfTriple(T_OBJ, 0.0, ep)
     tmpPush(epVal)
     idxVal := valOfTriple(T_NUM, f64(i), 0)
@@ -22908,7 +23431,7 @@ fn promiseBuiltin(id:i64) -> bool !io {
     tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop();
   }
   tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop();
-  finishObj(T_OBJ, child); ret true
+  sp = bPos; pushVal(promVal); ret true
 }
 
 // async generator request queue (see asyncGen section below
@@ -25778,71 +26301,80 @@ fn mapSetBuiltin(id:i64) -> bool !io {
       o = newMapSetRooted(kind, root)
     }
     if bArgc >= 1 && argTag(0) != T_UNDEF && argTag(0) != T_NULL {
-      srcVal := argValCopy(0); tmpPush(srcVal);
+      srcVal := argValCopy(0); tmpPush(srcVal)
+      thisVal := valOfTriple(T_OBJ, 0.0, o); tmpPush(thisVal)
+      adderName := internLit("set")
+      if kind == 6 || kind == 10 { adderName = internLit("add") }
+      getPropTriple(T_OBJ, 0.0, o, adderName)
+      if excFlag != 0 {
+        tmpPop(); tmpPop(); tmpPop(); finishUndef(); ret true
+      }
+      adder := valOfTriple(gpT, gpN, gpO); tmpPush(adder)
+      if !callableVal(adder) {
+        st := bufStart(); bufStr(displayTypedValId(adder))
+        bufLit(" is not a function")
+        throwErrorStr(internLit("TypeError"), bufDone(st, 0))
+        tmpPop(); tmpPop(); tmpPop(); tmpPop(); finishUndef(); ret true
+      }
       iterMsgCannotRead = 1
-      snap := iterSnapshot(srcVal)
+      it := iterInit(srcVal)
       iterMsgCannotRead = 0
-      if snap < 0 {
-        tmpPop(); tmpPop();
+      if it < 0 {
+        tmpPop(); tmpPop(); tmpPop(); tmpPop(); finishUndef(); ret true
+      }
+      itVal := valOfTriple(T_OBJ, 0.0, it); tmpPush(itVal)
+      for oFunc[it] >= 0 {
+        evv := newVal(); tmpPush(evv)
+        done := iterNext(it, evv)
+        if excFlag != 0 { tmpPop(); break }
+        if done { tmpPop(); break }
+        kv := -1; vv := -1
+        if kind == 6 || kind == 10 {
+          kv = evv; vv = evv
+        } else {
+          if !isObjTag(vTag[evv]) && vTag[evv] != T_BUILTIN {
+            pushVal(evv)
+            vs := toStrAt(sp - 1); sp -= 1
+            if excFlag == 0 {
+              mst := bufStart(); bufLit("Iterator value ")
+              bufStr(vs); bufLit(" is not an entry object")
+              throwErrorStr(internLit("TypeError"), bufDone(mst, 0))
+            }
+            tmpPop(); break
+          }
+          getPropTriple(vTag[evv], vNum[evv], vObj[evv], internLit("0"))
+          if excFlag != 0 { tmpPop(); break }
+          kv = valOfTriple(gpT, gpN, gpO); tmpPush(kv)
+          getPropTriple(vTag[evv], vNum[evv], vObj[evv], internLit("1"))
+          if excFlag != 0 { tmpPop(); tmpPop(); break }
+          vv = valOfTriple(gpT, gpN, gpO); tmpPush(vv)
+        }
+        // call adder(this, kv[, vv])
+        base := sp
+        pushVal(adder); pushVal(kv)
+        argc2 := 1
+        if kind == 5 || kind == 9 { pushVal(vv); argc2 = 2 }
+        callSync(base, argc2, T_OBJ, 0.0, o)
+        sp = base
+        if kind == 5 || kind == 9 { tmpPop(); tmpPop() }
+        tmpPop()
+        if excFlag != 0 { break }
+      }
+      if excFlag != 0 {
+        // next() throw: iterNext marks closed (oFunc=-1) and
+        // spec does not close; adder/entry throw: close once.
+        // Distinguish: if iterator still open, close quietly.
+        if oFunc[it] >= 0 && jsInterrupt == 0 {
+          savedT := excT; savedN := excN; savedO := excO
+          excFlag = 0
+          iterClose(it, true)
+          excFlag = 0
+          throwVal(savedT, savedN, savedO)
+        }
+        tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
         finishUndef(); ret true
       }
-      snapVal := valOfTriple(T_ARR, 0.0, snap); tmpPush(snapVal);
-      for k in 0..oELen[snap] {
-        evv := arrElemVal(snap, k)
-        if kind == 6 || kind == 10 {
-          if kind == 10 && !validWeakKey(vTag[evv], vObj[evv]) {
-            throwType("Invalid value used in weak set")
-            tmpPop(); tmpPop(); tmpPop();
-            finishUndef(); ret true
-          }
-          v := valOfTriple(vTag[evv], vNum[evv], vObj[evv])
-          tmpPush(v)
-          mapSetEntry(o, v, v)
-          tmpPop()
-        } else {
-          if !isObjTag(vTag[evv]) {
-            pushVal(evv)
-            vs := toStrAt(sp - 1); sp -= 1;
-            mst := bufStart(); bufLit("Iterator value ");
-            bufStr(vs); bufLit(" is not an entry object");
-            throwErrorStr(internLit("TypeError"), bufDone(mst, 0))
-            tmpPop(); tmpPop(); tmpPop();
-            finishUndef(); ret true
-          }
-          entry := vObj[evv]
-          kv := 0
-          vv := 0
-          if vTag[evv] == T_ARR {
-            if oELen[entry] > 0 && !arrIsHole(entry, 0) {
-              kv = arrElemVal(entry, 0)
-            } else { kv = undefVal() }
-            tmpPush(kv)
-            if oELen[entry] > 1 && !arrIsHole(entry, 1) {
-              vv = arrElemVal(entry, 1)
-            } else { vv = undefVal() }
-          } else {
-            getPropTriple(vTag[evv], vNum[evv], vObj[evv],
-                          internLit("0"))
-            kv = valOfTriple(gpT, gpN, gpO)
-            tmpPush(kv)
-            getPropTriple(vTag[evv], vNum[evv], vObj[evv],
-                          internLit("1"))
-            vv = valOfTriple(gpT, gpN, gpO)
-          }
-          k2 := valOfTriple(vTag[kv], vNum[kv], vObj[kv])
-          tmpPush(k2)
-          if kind == 9 && !validWeakKey(vTag[k2], vObj[k2]) {
-            throwType("Invalid value used as weak map key")
-            tmpPop(); tmpPop(); tmpPop(); tmpPop();
-            finishUndef(); ret true
-          }
-          v2 := valOfTriple(vTag[vv], vNum[vv], vObj[vv])
-          tmpPush(v2)
-          mapSetEntry(o, k2, v2)
-          tmpPop(); tmpPop(); tmpPop();
-        }
-      }
-      tmpPop(); tmpPop();
+      tmpPop(); tmpPop(); tmpPop(); tmpPop()
     }
     tmpPop()
     finishObj(T_OBJ, o); ret true
@@ -25885,6 +26417,7 @@ fn mapSetBuiltin(id:i64) -> bool !io {
     bThisO = wrapPrim(bThisT, bThisN, bThisO)
     bThisT = T_OBJ; bThisN = 0.0
   }
+  if bThisT == T_OBJ && oKind[bThisO] == 1 { bThisT = T_ARR }
   if wantKind == 0 && (bThisT == T_ARR || bThisT == T_OBJ ||
       bThisT == T_FN || bThisT == T_BUILTIN) &&
      (id == idbKeys || id == idbValues || id == idbEntries) {
@@ -27047,7 +27580,7 @@ fn reflectBuiltin(id:i64) -> bool !io {
     if argTag(0) == T_BUILTIN {
       if biWrap[stO[bPos + 1]] != 0 {
         finishProto(oProto[biWrap[stO[bPos + 1]] - 1])
-      } else { finishObj(T_OBJ, protoFn) }
+      } else { finishObj(T_FN, protoFn) }
       ret true
     }
     finishProto(oProto[stO[bPos + 1]])
@@ -27167,7 +27700,22 @@ fn evalSyntaxMsg() -> i64 !io {
   st := bufStart()
   start := 0
   if jsErrLen > 13 { start = 13 }
-  for i in start..jsErrLen { bpPush(jsErrBuf[i]) }
+  end := jsErrLen
+  // Node SyntaxError messages carry no " at line N" suffix;
+  // strip the parser's location tail for catchable errors
+  // (round 156). Top-level uncaught reporting keeps it via
+  // the raw jsErrBuf path.
+  i := end - 1
+  for i >= start && jsErrBuf[i] >= 48 && jsErrBuf[i] <= 57 { i -= 1 }
+  if i > start + 9 && jsErrBuf[i] == 32 {
+    tail := " at line"
+    ok := true
+    for k in 0..8 {
+      if jsErrBuf[i - 8 + k] != tail[k] { ok = false }
+    }
+    if ok { end = i - 8 }
+  }
+  for i2 in start..end { bpPush(jsErrBuf[i2]) }
   ret bufDone(st, 0)
 }
 fn evalCompileRun(srcId:i64, mode:i64, resultPos:i64) -> bool !io {
@@ -28078,6 +28626,24 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
     tmpPop(); tmpPop(); tmpPop()
     finishUndef(); ret true
   }
+  if id == idbNextTick {
+    if argTag(0) != T_FN && argTag(0) != T_BUILTIN {
+      throwType("nextTick callback is not a function")
+      finishUndef(); ret true
+    }
+    cbVal := argValCopy(0); tmpPush(cbVal)
+    root := newVal(); tmpPush(root)
+    argsObj := newArray()
+    vTag[root] = T_ARR; vNum[root] = 0.0; vObj[root] = argsObj
+    for i in 1..bArgc {
+      av := argValCopy(i); tmpPush(av)
+      arrPushVal(argsObj, av)
+      tmpPop()
+    }
+    enqueueJob(2, 0, cbVal, root)
+    tmpPop(); tmpPop()
+    finishUndef(); ret true
+  }
   if id == idbNumber {
     x := 0.0
     if bArgc > 0 && argTag(0) == T_BIG {
@@ -28178,6 +28744,25 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
     finishBig(bigAsIntN(bits, r, id == idbAsIntN)); ret true
   }
   if id == idbArray {
+    if bIsNew == 0 && bThisT == T_OBJ && oKind[bThisO] == 0 &&
+       protoChainHas(bThisO, protoArray) {
+      arr := bThisO
+      oKind[arr] = 1; oName[arr] = EK_DBL; oELen[arr] = 0; oECap[arr] = 0; oEOff[arr] = -1
+      if bArgc == 1 && argTag(0) == T_NUM {
+        x := stN[bPos + 1]
+        if x < 0.0 || x != x || x > 4294967295.0 || x != f64(i64(x)) {
+          throwError("RangeError", "Invalid array length")
+          finishUndef(); ret true
+        }
+        arrSetLen(arr, i64(x))
+      } else {
+        for i in 0..bArgc {
+          v := newVal(); tmpPush(v); setValFromStack(v, bPos + 1 + i)
+          arrPushVal(arr, v); tmpPop()
+        }
+      }
+      finishObj(T_ARR, arr); ret true
+    }
     // Array(len): a single numeric argument is a length and
     // must be a valid uint32 (ToUint32(len) === len), else
     // RangeError -- truncating via argInt made Array(-1)
@@ -28222,135 +28807,162 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
       proxyRevokedThrow("IsArray")
       finishUndef(); ret true
     }
-    finishBool(argTag(0) == T_ARR); ret true
+    finishBool(argTag(0) == T_ARR || (argTag(0) == T_OBJ && oKind[stO[bPos + 1]] == 1)); ret true
   }
   if id == idbArrayOf {
-    // Array.of(...items): plain Array of the arguments
-    // (species constructor not consulted, as Array.from)
-    root := newVal(); tmpPush(root)
-    arr := newArray()
-    vTag[root] = T_ARR; vObj[root] = arr
+    thisVal := valOfTriple(bThisT, bThisN, bThisO); tmpPush(thisVal)
+    ctorVal := thisVal
+    if !isCtorVal(thisVal) { ctorVal = makeBuiltinVal(idbArray); tmpPush(ctorVal) } else { tmpPush(ctorVal) }
+    lenVal := valOfTriple(T_NUM, f64(bArgc), 0); tmpPush(lenVal)
+    outVal := constructVal(ctorVal, lenVal)
+    tmpPop(); tmpPop(); tmpPop()
+    if outVal < 0 { finishUndef(); ret true }
+    tmpPush(outVal)
     for i in 0..bArgc {
-      v := argValCopy(i); tmpPush(v); arrPushVal(arr, v); tmpPop()
+      v := argValCopy(i); tmpPush(v)
+      ok := defineIndexVal(outVal, i, v)
+      tmpPop()
+      if !ok { tmpPop(); finishUndef(); ret true }
     }
+    if !setLengthVal(outVal, bArgc) { tmpPop(); finishUndef(); ret true }
     tmpPop()
-    finishObj(T_ARR, arr); ret true
+    sp = bPos; pushVal(outVal); ret true
   }
   if id == idbFrom {
-    // Array.from(iterable[, mapFn[, thisArg]]): Symbol.iterator
-    // protocol when present (must be callable), else array-like
-    root := newVal(); tmpPush(root);
-    arr := newArray()
-    vTag[root] = T_ARR; vNum[root] = 0.0; vObj[root] = arr;
     if bArgc < 1 || argTag(0) == T_UNDEF || argTag(0) == T_NULL {
       throwType("Array.from requires an iterable or array-like argument")
-      tmpPop()
       finishUndef(); ret true
     }
     if bArgc >= 2 && argTag(1) != T_UNDEF &&
        argTag(1) != T_FN && argTag(1) != T_BUILTIN {
       throwType("Array.from: when provided, the second argument must be a function")
-      tmpPop()
       finishUndef(); ret true
     }
-    srcVal := argValCopy(0); tmpPush(srcVal);
-    getPropTriple(argTag(0), stN[bPos + 1], stO[bPos + 1],
-                  symKey(symIterator))
+    thisVal := valOfTriple(bThisT, bThisN, bThisO); tmpPush(thisVal)
+    ctorVal := thisVal
+    if !isCtorVal(thisVal) { ctorVal = makeBuiltinVal(idbArray) }
+    tmpPush(ctorVal)
+    srcVal := argValCopy(0); tmpPush(srcVal)
+    cbVal := argValCopy(1); tmpPush(cbVal)
+    thisArg := argValCopy(2); tmpPush(thisArg)
+    getPropTriple(vTag[srcVal], vNum[srcVal], vObj[srcVal], symKey(symIterator))
     if excFlag != 0 {
-      tmpPop(); tmpPop(); finishUndef(); ret true
+      tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+      finishUndef(); ret true
     }
     if gpT != T_UNDEF && gpT != T_NULL {
       if gpT != T_FN && gpT != T_BUILTIN {
         throwType("%Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function")
-        tmpPop(); tmpPop(); finishUndef(); ret true
+        tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+        finishUndef(); ret true
       }
+      outVal := constructVal(ctorVal, -1)
+      if outVal < 0 {
+        tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+        finishUndef(); ret true
+      }
+      tmpPush(outVal)
       it := iterInit(srcVal)
       if it < 0 {
-        tmpPop(); tmpPop(); finishUndef(); ret true
+        tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+        finishUndef(); ret true
       }
-      itVal := valOfTriple(T_OBJ, 0.0, it); tmpPush(itVal);
-      cbVal := argValCopy(1); tmpPush(cbVal);
-      thisArg := argValCopy(2); tmpPush(thisArg);
+      itVal := valOfTriple(T_OBJ, 0.0, it); tmpPush(itVal)
       idx := 0
       for oFunc[it] >= 0 {
-        outVal := newVal(); tmpPush(outVal);
-        done := iterNext(it, outVal)
+        outItem := newVal(); tmpPush(outItem)
+        done := iterNext(it, outItem)
         if excFlag != 0 { tmpPop(); break }
         if done { tmpPop(); break }
-        if vTag[cbVal] == T_FN || vTag[cbVal] == T_BUILTIN {
+        itemVal := outItem
+        if callableVal(cbVal) {
           base := sp
-          pushVal(cbVal)
-          pushVal(outVal)
-          pushNum(f64(idx))
-          callSync(base, 2, vTag[thisArg], vNum[thisArg],
-                   vObj[thisArg])
+          pushVal(cbVal); pushVal(outItem); pushNum(f64(idx))
+          callSync(base, 2, vTag[thisArg], vNum[thisArg], vObj[thisArg])
           if excFlag != 0 {
-            sp = base
-            tmpPop()
+            sp = base; tmpPop()
             if jsInterrupt == 0 {
-              savedT := excT; savedN := excN; savedO := excO;
-              excFlag = 0
-              iterClose(it, true)
-              excFlag = 0
+              savedT := excT; savedN := excN; savedO := excO
+              excFlag = 0; iterClose(it, true); excFlag = 0
               throwVal(savedT, savedN, savedO)
             }
             break
           }
-          resVal := valOfTriple(stT[base], stN[base], stO[base])
-          sp = base
-          tmpPush(resVal)
-          arrPushVal(arr, resVal)
-          tmpPop()
-        } else {
-          arrPushVal(arr, outVal)
+          itemVal = valOfTriple(stT[base], stN[base], stO[base])
+          sp = base; tmpPush(itemVal)
         }
+        ok := defineIndexVal(outVal, idx, itemVal)
+        if callableVal(cbVal) { tmpPop() }
         tmpPop()
+        if !ok {
+          if jsInterrupt == 0 {
+            savedT := excT; savedN := excN; savedO := excO
+            excFlag = 0; iterClose(it, true); excFlag = 0
+            throwVal(savedT, savedN, savedO)
+          }
+          break
+        }
         idx += 1
       }
-      tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop();
-      finishObj(T_ARR, arr); ret true
+      tmpPop()
+      if excFlag == 0 && !setLengthVal(outVal, idx) { }
+      tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+      if excFlag != 0 { tmpPop(); finishUndef(); ret true }
+      tmpPop()
+      sp = bPos; pushVal(outVal); ret true
     }
-    // array-like path
-    if isObjTag(argTag(0)) || argTag(0) == T_STR {
-      getPropTriple(argTag(0), stN[bPos + 1], stO[bPos + 1], idLength)
+    len := 0
+    if isObjTag(vTag[srcVal]) || vTag[srcVal] == T_STR ||
+       vTag[srcVal] == T_BUILTIN {
+      getPropTriple(vTag[srcVal], vNum[srcVal], vObj[srcVal], idLength)
       if excFlag != 0 {
-        tmpPop(); tmpPop(); finishUndef(); ret true
+        tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+        finishUndef(); ret true
       }
       pushVal(valOfTriple(gpT, gpN, gpO))
-      lenF := toNumAt(sp - 1); sp -= 1;
-      len := 0
-      if lenF == lenF && lenF > 0.0 { len = i64(lenF) }
-      if len > 1000000 { len = 1000000 }
-      for k in 0..len {
-        name := internStr(numToStr(f64(k)))
-        getPropTriple(argTag(0), stN[bPos + 1], stO[bPos + 1], name)
-        if excFlag != 0 { break }
-        v := valOfTriple(gpT, gpN, gpO)
-        tmpPush(v); arrPushVal(arr, v); tmpPop();
+      lenF := toNumAt(sp - 1); sp -= 1
+      if excFlag != 0 {
+        tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+        finishUndef(); ret true
+      }
+      if lenF == lenF && lenF > 0.0 {
+        if lenF > 1000000.0 { len = 1000000 } else { len = i64(lenF) }
       }
     }
-    if excFlag == 0 && bArgc >= 2 &&
-       (argTag(1) == T_FN || argTag(1) == T_BUILTIN) {
-      cbVal := argValCopy(1); tmpPush(cbVal);
-      thisArg := argValCopy(2); tmpPush(thisArg);
-      for k in 0..oELen[arr] {
+    lenVal := valOfTriple(T_NUM, f64(len), 0); tmpPush(lenVal)
+    outVal := constructVal(ctorVal, lenVal)
+    tmpPop()
+    if outVal < 0 {
+      tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+      finishUndef(); ret true
+    }
+    tmpPush(outVal)
+    for k in 0..len {
+      name := internStr(numToStr(f64(k)))
+      getPropTriple(vTag[srcVal], vNum[srcVal], vObj[srcVal], name)
+      if excFlag != 0 { break }
+      itemVal := valOfTriple(gpT, gpN, gpO); tmpPush(itemVal)
+      if callableVal(cbVal) {
         base := sp
-        pushVal(cbVal)
-        arrPushElem(arr, k)
-        pushNum(f64(k))
+        pushVal(cbVal); pushVal(itemVal); pushNum(f64(k))
         callSync(base, 2, vTag[thisArg], vNum[thisArg], vObj[thisArg])
-        if excFlag != 0 {
-          sp = base
-          tmpPop(); tmpPop(); tmpPop(); tmpPop();
-          finishUndef(); ret true
-        }
-        arrSetFromStack(arr, k, base)
-        sp = base
+        if excFlag != 0 { sp = base; tmpPop(); break }
+        resVal := valOfTriple(stT[base], stN[base], stO[base])
+        sp = base; tmpPush(resVal)
+        ok := defineIndexVal(outVal, k, resVal)
+        tmpPop(); tmpPop()
+        if !ok { break }
+      } else {
+        ok := defineIndexVal(outVal, k, itemVal)
+        tmpPop()
+        if !ok { break }
       }
-      tmpPop(); tmpPop();
     }
-    tmpPop(); tmpPop();
-    finishObj(T_ARR, arr); ret true
+    if excFlag == 0 && !setLengthVal(outVal, len) { }
+    tmpPop(); tmpPop(); tmpPop(); tmpPop(); tmpPop()
+    if excFlag != 0 { tmpPop(); finishUndef(); ret true }
+    tmpPop()
+    sp = bPos; pushVal(outVal); ret true
   }
   if id == idbCaptureStackTrace {
     if bArgc < 1 || !isObjTag(argTag(0)) {
@@ -28957,7 +29569,7 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
     } else if bThisT == T_BUILTIN {
       if biWrap[bThisO] != 0 {
         finishProto(oProto[biWrap[bThisO] - 1])
-      } else { finishObj(T_OBJ, protoFn) }
+      } else { finishObj(T_FN, protoFn) }
     } else if bThisT == T_STR { finishObj(T_OBJ, protoStr) }
     else if bThisT == T_NUM { finishObj(T_OBJ, protoNum) }
     else if bThisT == T_BOOL { finishObj(T_OBJ, protoBool) }
@@ -29105,10 +29717,21 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
     // with V8 destructuring wording
     if argTag(0) == T_UNDEF || argTag(0) == T_NULL {
       st := bufStart()
+      if bArgc > 2 {
+        // iterator element pattern: V8 reads the property
+        bufLit("TypeError: Cannot read properties of ")
+        if argTag(0) == T_NULL { bufLit("null") }
+        else { bufLit("undefined") }
+        bufLit(" (reading '")
+        if bArgc > 1 { bufStr(flattenStr(stO[bPos + 2])) }
+        bufLit("')")
+        throwErrId(bufDone(st, 0))
+        finishUndef(); ret true
+      }
       bufLit("TypeError: Cannot destructure property '")
       if bArgc > 1 { bufStr(flattenStr(stO[bPos + 2])) }
       bufLit("' of '")
-      bufStr(displayStackId(bPos + 1))
+      if argTag(0) == T_NULL { bufLit("null") } else { bufLit("undefined") }
       bufLit("' as it is ")
       if argTag(0) == T_NULL { bufLit("null") } else { bufLit("undefined") }
       bufLit(".")
@@ -29206,7 +29829,7 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
     getPropTriple(T_FN, 0.0, ctorO, idPrototype)
     if isObjTag(gpT) { oProto[gpO] = protoO }
     if supT == T_FN { oProto[ctorO] = supO }
-    else { oProto[ctorO] = protoFn }
+    else { oProto[ctorO] = builtinProtoObj(supO) }
     methodEpoch += 1
     finishUndef(); ret true
   }
@@ -29288,7 +29911,7 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
     } else if argTag(0) == T_BUILTIN {
       if biWrap[stO[bPos + 1]] != 0 {
         finishProto(oProto[biWrap[stO[bPos + 1]] - 1])
-      } else { finishObj(T_OBJ, protoFn) }
+      } else { finishObj(T_FN, protoFn) }
     } else if argTag(0) == T_STR { finishObj(T_OBJ, protoStr) }
     else if argTag(0) == T_NUM { finishObj(T_OBJ, protoNum) }
     else if argTag(0) == T_BOOL { finishObj(T_OBJ, protoBool) }
@@ -29978,11 +30601,25 @@ fn parseFloatStr(s:i64) -> f64 !io {
 }
 fn builtinCallApplyBind(id:i64) -> bool !io {
   // this = function
-  if bThisT != T_FN && bThisT != T_BUILTIN {
+  if bThisT != T_FN && bThisT != T_BUILTIN &&
+     !(bThisT == T_OBJ && bThisO == protoFn) {
     if id == idbBind {
       throwType("Bind must be called on a function")
+    } else if id == idbCall {
+      throwType("Function.prototype.call.call is not a function")
     } else {
-      throwType("value is not a function")
+      st := bufStart()
+      bufLit("Function.prototype.apply was called on ")
+      bufStr(displayValId(valOfTriple(bThisT, bThisN, bThisO)))
+      bufLit(", which is ")
+      if bThisT == T_NUM { bufLit("a number") }
+      else if bThisT == T_STR { bufLit("a string") }
+      else if bThisT == T_BOOL { bufLit("a boolean") }
+      else if bThisT == T_NULL { bufLit("null") }
+      else if bThisT == T_UNDEF { bufLit("undefined") }
+      else { bufLit("an object") }
+      bufLit(" and not a function")
+      throwErrorStr(internLit("TypeError"), bufDone(st, 0))
     }
     finishUndef(); ret true
   }
@@ -30047,6 +30684,14 @@ fn builtinCallApplyBind(id:i64) -> bool !io {
       argc2 += 1
     }
   } else {
+    if bArgc > 1 && argTag(1) != T_NULL && argTag(1) != T_UNDEF &&
+       !isObjTag(argTag(1)) && argTag(1) != T_BUILTIN {
+      // CreateListFromArrayLike: a primitive argument list
+      // (number/string/boolean/symbol/bigint) is a TypeError,
+      // not an empty list (round 138)
+      throwType("CreateListFromArrayLike called on non-object")
+      finishUndef(); ret true
+    }
     if bArgc > 1 && isObjTag(argTag(1)) &&
        (argTag(1) != T_ARR || isProxyObj(stO[bPos + 2])) {
       // generic array-like / Proxy argument list
@@ -30055,7 +30700,16 @@ fn builtinCallApplyBind(id:i64) -> bool !io {
         pushVal2Done()
         lenF := toNumAt(sp - 1); sp -= 1
         alen := 0
-        if lenF == lenF && lenF > 0.0 && lenF < 1000000.0 {
+        if lenF == lenF && lenF > 4294967295.0 {
+          throwError("RangeError", "Invalid array length")
+          finishUndef(); ret true
+        }
+        if lenF == lenF && lenF > 0.0 {
+          if lenF >= 1000000.0 {
+            throwError("RangeError",
+                       "Maximum call stack size exceeded")
+            finishUndef(); ret true
+          }
           alen = i64(lenF)
         }
         for k in 0..alen {
@@ -30098,6 +30752,7 @@ fn builtinCallApplyBind(id:i64) -> bool !io {
 }
 
 fn thisArray() -> i64 {
+  if bThisT == T_OBJ && oKind[bThisO] == 1 { bThisT = T_ARR }
   if bThisT == T_ARR { ret bThisO }
   ret -1
 }
@@ -30126,6 +30781,10 @@ fn callbackCallTriple(cbPos:i64, et:i64, en:f64, eo:i64, idx:i64,
 // stores a string, deletes an element, ...) are honoured.
 fn arrElemTriple(arr:i64, k:i64) -> bool !io {
   if k >= oELen[arr] { gpUndef(); ret false }
+  if ownSlot(arr, internStr(numToStr(f64(k)))) >= 0 {
+    getPropTriple(T_ARR, 0.0, arr, internStr(numToStr(f64(k))))
+    ret excFlag == 0
+  }
   if arrIsDbl(arr) && k < oECap[arr] {
     gpSet(T_NUM, dv[oEOff[arr] + k], 0); ret true
   }
@@ -30254,7 +30913,7 @@ fn gaFlatInto(out:i64, srcVal:i64, depth:i64, level:i64) -> bool !io {
   // srcVal is rooted by the caller (receiver frame at the
   // top, the parent's tmpPush(evv) when recursing); one tmp
   // root per level keeps the 8192 cap past this guard
-  if level > 7000 {
+  if level > 2000 {
     throwError("RangeError", "Maximum call stack size exceeded")
     ret false
   }
@@ -30285,6 +30944,59 @@ fn gaFlatInto(out:i64, srcVal:i64, depth:i64, level:i64) -> bool !io {
     tmpPop()
   }
   ret true
+}
+fn gaFlatIntoVal(outVal:i64, srcVal:i64, depth:i64, level:i64, startIdx:i64) -> i64 !io {
+  // three tmp roots per level: guard before the 8192 cap,
+  // still past the 1000-deep flat test
+  if level > 1200 {
+    throwError("RangeError", "Maximum call stack size exceeded")
+    ret -1
+  }
+  tmpPush(outVal); tmpPush(srcVal)
+  getPropTriple(vTag[srcVal], vNum[srcVal], vObj[srcVal], idLength)
+  if excFlag != 0 { tmpPop(); tmpPop(); ret -1 }
+  pushVal2Done()
+  lenF := toNumAt(sp - 1); sp -= 1
+  len := 0
+  if lenF == lenF && lenF > 0.0 && lenF < 2147483647.0 { len = i64(lenF) }
+  outIdx := startIdx
+  for k in 0..len {
+    name := internStr(numToStr(f64(k)))
+    if !hasPropTriple(vTag[srcVal], vObj[srcVal], name) {
+      if excFlag != 0 { tmpPop(); tmpPop(); ret -1 }
+      continue
+    }
+    getPropTriple(vTag[srcVal], vNum[srcVal], vObj[srcVal], name)
+    if excFlag != 0 { tmpPop(); tmpPop(); ret -1 }
+    evv := valOfTriple(gpT, gpN, gpO); tmpPush(evv)
+    if depth > 0 && isArrayVal(evv) {
+      outIdx = gaFlatIntoVal(outVal, evv, depth - 1, level + 1, outIdx)
+      tmpPop()
+      if outIdx < 0 { tmpPop(); tmpPop(); ret -1 }
+    } else {
+      ok := defineIndexVal(outVal, outIdx, evv)
+      tmpPop()
+      if !ok { tmpPop(); tmpPop(); ret -1 }
+      outIdx += 1
+    }
+  }
+  tmpPop(); tmpPop()
+  ret outIdx
+}
+fn speciesCreateArray(lenArg:i64) -> i64 !io {
+  thisVal := valOfTriple(bThisT, bThisN, bThisO); tmpPush(thisVal)
+  ctorVal := -1
+  if isArrayVal(thisVal) {
+    ctorVal = speciesCtorFor(thisVal, idbArray, false)
+  } else {
+    ctorVal = makeBuiltinVal(idbArray)
+  }
+  if ctorVal < 0 { tmpPop(); ret -1 }
+  tmpPush(ctorVal)
+  lenVal := valOfTriple(T_NUM, f64(lenArg), 0); tmpPush(lenVal)
+  outVal := constructVal(ctorVal, lenVal)
+  tmpPop(); tmpPop(); tmpPop()
+  ret outVal
 }
 fn proxyArrayBuiltin(id:i64) -> bool !io {
   if id == idbPush {
@@ -30377,38 +31089,57 @@ fn proxyArrayBuiltin(id:i64) -> bool !io {
     }
     len := gaLen()
     if excFlag != 0 { finishUndef(); ret true }
-    out := newArray()
-    root := valOfTriple(T_ARR, 0.0, out); tmpPush(root)
+    a := 0; b := len; depth := 1
     if id == idbSlice {
-      a := argInt(0, 0); b := argInt(1, len)
+      a = argInt(0, 0); b = argInt(1, len)
       if bArgc < 2 || argTag(1) == T_UNDEF { b = len }
       if a < 0 { a = len + a; if a < 0 { a = 0 } }
       if b < 0 { b = len + b; if b < 0 { b = 0 } }
       if a > len { a = len }
       if b > len { b = len }
+      if b < a { b = a }
+    }
+    if id == idbFlat && bArgc > 0 && argTag(0) != T_UNDEF {
+      dn := argNum(0)
+      if excFlag != 0 { finishUndef(); ret true }
+      if dn != dn || dn <= 0.0 { depth = 0 }
+      else if dn > 1000000.0 { depth = 1000000 }
+      else { depth = i64(dn) }
+    }
+    if (id == idbMap || id == idbFilter || id == idbFlatMap) &&
+       (bArgc < 1 || (argTag(0) != T_FN && argTag(0) != T_BUILTIN)) {
+      throwType("callback is not a function")
+      finishUndef(); ret true
+    }
+    ctorLen := 0
+    if id == idbSlice { ctorLen = b - a }
+    if id == idbMap { ctorLen = len }
+    root := speciesCreateArray(ctorLen)
+    if root < 0 { finishUndef(); ret true }
+    tmpPush(root)
+    outIdx := 0
+    if id == idbSlice {
       for k in a..b {
         if gaHas(k) {
           v := gaGet(k)
           if v < 0 { tmpPop(); finishUndef(); ret true }
-          tmpPush(v); arrPushVal(out, v); tmpPop()
-        } else {
-          if excFlag != 0 { tmpPop(); finishUndef(); ret true }
-          arrSetLen(out, oELen[out] + 1)
-        }
+          tmpPush(v)
+          ok := defineIndexVal(root, outIdx, v)
+          tmpPop()
+          if !ok { tmpPop(); finishUndef(); ret true }
+        } else if excFlag != 0 { tmpPop(); finishUndef(); ret true }
+        outIdx += 1
       }
+      if !setLengthVal(root, outIdx) { tmpPop(); finishUndef(); ret true }
     } else if id == idbConcat {
       for ai in -1..bArgc {
         item := 0
-        if ai < 0 {
-          item = valOfTriple(bThisT, bThisN, bThisO)
-        } else {
-          item = argValCopy(ai)
-        }
+        if ai < 0 { item = valOfTriple(bThisT, bThisN, bThisO) }
+        else { item = argValCopy(ai) }
         tmpPush(item)
-        spreadable := vTag[item] == T_ARR
-        if isObjTag(vTag[item]) {
-          getPropTriple(vTag[item], vNum[item], vObj[item],
-                        symKey(symIsConcatSpreadable))
+        spreadable := isArrayVal(item)
+        if isObjTag(vTag[item]) || vTag[item] == T_BUILTIN {
+          getPropTriple(vTag[item], vNum[item], vObj[item], symKey(symIsConcatSpreadable))
           if excFlag != 0 { tmpPop(); tmpPop(); finishUndef(); ret true }
           if gpT != T_UNDEF {
             pushVal2Done()
@@ -30421,53 +31152,40 @@ fn proxyArrayBuiltin(id:i64) -> bool !io {
           pushVal2Done()
           ilenF := toNumAt(sp - 1); sp -= 1
           ilen := 0
-          if ilenF == ilenF && ilenF > 0.0 && ilenF < 2147483647.0 {
-            ilen = i64(ilenF)
-          }
+          if ilenF == ilenF && ilenF > 0.0 && ilenF < 2147483647.0 { ilen = i64(ilenF) }
           for k in 0..ilen {
             name := internStr(numToStr(f64(k)))
             if hasPropTriple(vTag[item], vObj[item], name) {
               getPropTriple(vTag[item], vNum[item], vObj[item], name)
               if excFlag != 0 { tmpPop(); tmpPop(); finishUndef(); ret true }
               v := valOfTriple(gpT, gpN, gpO); tmpPush(v)
-              arrPushVal(out, v); tmpPop()
-            } else {
-              if excFlag != 0 { tmpPop(); tmpPop(); finishUndef(); ret true }
-              arrSetLen(out, oELen[out] + 1)
-            }
+              ok := defineIndexVal(root, outIdx, v)
+              tmpPop()
+              if !ok { tmpPop(); tmpPop(); finishUndef(); ret true }
+            } else if excFlag != 0 { tmpPop(); tmpPop(); finishUndef(); ret true }
+            outIdx += 1
           }
         } else {
-          arrPushVal(out, item)
+          ok := defineIndexVal(root, outIdx, item)
+          if !ok { tmpPop(); tmpPop(); finishUndef(); ret true }
+          outIdx += 1
         }
         tmpPop()
       }
+      if !setLengthVal(root, outIdx) { tmpPop(); finishUndef(); ret true }
     } else if id == idbFlat {
-      // depth: ToIntegerOrInfinity, NaN/negative -> 0,
-      // Infinity stays effectively unbounded (recursion
-      // guard in gaFlatInto turns cycles into RangeError)
-      depth := 1
-      if bArgc > 0 && argTag(0) != T_UNDEF {
-        dn := argNum(0)
-        if excFlag != 0 { tmpPop(); finishUndef(); ret true }
-        if dn != dn || dn <= 0.0 { depth = 0 }
-        else if dn > 1000000.0 { depth = 1000000 }
-        else { depth = i64(dn) }
-      }
-      thisVal := valOfTriple(bThisT, bThisN, bThisO)
-      if !gaFlatInto(out, thisVal, depth, 0) {
-        tmpPop(); finishUndef(); ret true
-      }
+      thisVal := valOfTriple(bThisT, bThisN, bThisO); tmpPush(thisVal)
+      outIdx = gaFlatIntoVal(root, thisVal, depth, 0, 0)
+      tmpPop()
+      if outIdx < 0 { tmpPop(); finishUndef(); ret true }
+      if !setLengthVal(root, outIdx) { tmpPop(); finishUndef(); ret true }
     } else {
-      if bArgc < 1 || (argTag(0) != T_FN && argTag(0) != T_BUILTIN) {
-        throwType("callback is not a function")
-        tmpPop(); finishUndef(); ret true
-      }
       cbVal := argValCopy(0); tmpPush(cbVal)
       thisArg := argValCopy(1); tmpPush(thisArg)
       for k in 0..len {
         if !gaHas(k) {
           if excFlag != 0 { break }
-          if id == idbMap { arrSetLen(out, oELen[out] + 1) }
+          if id == idbMap { outIdx += 1 }
           continue
         }
         v := gaGet(k)
@@ -30476,22 +31194,33 @@ fn proxyArrayBuiltin(id:i64) -> bool !io {
         r := gaCallback(cbVal, v, k, thisArg)
         tmpPush(r)
         if excFlag == 0 {
-          if id == idbMap { arrPushVal(out, r) }
-          else if id == idbFlatMap {
-            if vTag[r] == T_ARR {
-              if !gaFlatInto(out, r, 0, 0) { excFlag = 1 }
-            } else { arrPushVal(out, r) }
+          if id == idbMap {
+            if !defineIndexVal(root, k, r) { excFlag = 1 }
+            outIdx = k + 1
+          } else if id == idbFlatMap {
+            if isArrayVal(r) {
+              outIdx = gaFlatIntoVal(root, r, 0, 0, outIdx)
+              if outIdx < 0 { excFlag = 1 }
+            } else {
+              if !defineIndexVal(root, outIdx, r) { excFlag = 1 }
+              else { outIdx += 1 }
+            }
+          } else if truthyVal(r) {
+            if !defineIndexVal(root, outIdx, v) { excFlag = 1 }
+            else { outIdx += 1 }
           }
-          else if truthyVal(r) { arrPushVal(out, v) }
         }
         tmpPop(); tmpPop()
         if excFlag != 0 { break }
       }
       tmpPop(); tmpPop()
       if excFlag != 0 { tmpPop(); finishUndef(); ret true }
+      if id != idbMap && !setLengthVal(root, outIdx) {
+        tmpPop(); finishUndef(); ret true
+      }
     }
     tmpPop()
-    finishObj(T_ARR, out); ret true
+    sp = bPos; pushVal(root); ret true
   }
   if id == idbCopyWithin {
     // Array.prototype.copyWithin(target, start[, end]):
@@ -30857,18 +31586,20 @@ fn proxyArrayBuiltin(id:i64) -> bool !io {
     if bArgc == 0 { delCount = 0 }
     insCount := 0
     if bArgc > 2 { insCount = bArgc - 2 }
-    out := newArray()
-    root := valOfTriple(T_ARR, 0.0, out); tmpPush(root)
+    root := speciesCreateArray(delCount)
+    if root < 0 { finishUndef(); ret true }
+    tmpPush(root)
     for k in 0..delCount {
       if gaHas(start + k) {
         v := gaGet(start + k)
         if v < 0 { tmpPop(); finishUndef(); ret true }
-        tmpPush(v); arrPushVal(out, v); tmpPop()
-      } else {
-        if excFlag != 0 { tmpPop(); finishUndef(); ret true }
-        arrSetLen(out, oELen[out] + 1)
-      }
+        tmpPush(v)
+        ok := defineIndexVal(root, k, v)
+        tmpPop()
+        if !ok { tmpPop(); finishUndef(); ret true }
+      } else if excFlag != 0 { tmpPop(); finishUndef(); ret true }
     }
+    if !setLengthVal(root, delCount) { tmpPop(); finishUndef(); ret true }
     shift := insCount - delCount
     if shift < 0 {
       for k in start + delCount..len {
@@ -30914,7 +31645,7 @@ fn proxyArrayBuiltin(id:i64) -> bool !io {
     }
     if !gaSetLen(len + shift) { tmpPop(); finishUndef(); ret true }
     tmpPop()
-    finishObj(T_ARR, out); ret true
+    sp = bPos; pushVal(root); ret true
   }
   if id == idbToSorted || id == idbToReversed {
     len := gaLen()
@@ -31142,8 +31873,17 @@ fn arrayBuiltin(id:i64) -> bool !io {
     bThisO = wrapPrim(bThisT, bThisN, bThisO)
     bThisT = T_OBJ; bThisN = 0.0
   }
+  if bThisT == T_OBJ && oKind[bThisO] == 1 { bThisT = T_ARR }
   if isObjTag(bThisT) && isProxyObj(bThisO) {
     if proxyArrayBuiltin(id) { ret true }
+  }
+  if bThisT == T_ARR && arrHasNamedIndex(bThisO) {
+    if proxyArrayBuiltin(id) { ret true }
+  }
+  if id == idbSlice || id == idbConcat || id == idbFilter ||
+     id == idbMap || id == idbSplice || id == idbFlat ||
+     id == idbFlatMap {
+    ret proxyArrayBuiltin(id)
   }
   // newer methods live in the generic (array-like) path only
   if id == idbFlat || id == idbFlatMap || id == idbFindLast ||
@@ -33126,18 +33866,45 @@ fn locExpand(arr:[]i64, cap:i64, n:i64, cp:i64,
   }
   ret locSingle(arr, cap, n, cp, (tertIn) + (0) * 64)
 }
+fn locIsPunct(cp:i64) -> bool {
+  if cp <= 32 { ret true }
+  if cp >= 33 && cp <= 47 { ret true }
+  if cp >= 58 && cp <= 64 { ret true }
+  if cp >= 91 && cp <= 96 { ret true }
+  if cp >= 123 && cp <= 126 { ret true }
+  if cp == 0xA1 || cp == 0xAB || cp == 0xB7 || cp == 0xBB ||
+     cp == 0xBF { ret true }
+  if cp >= 0x2000 && cp <= 0x206F { ret true }
+  if cp >= 0x2E00 && cp <= 0x2E7F { ret true }
+  if cp >= 0x3000 && cp <= 0x303F { ret true }
+  if cp >= 0xFE50 && cp <= 0xFE6F { ret true }
+  if cp >= 0xFF01 && cp <= 0xFF0F { ret true }
+  if cp >= 0xFF1A && cp <= 0xFF20 { ret true }
+  if cp >= 0xFF3B && cp <= 0xFF40 { ret true }
+  if cp >= 0xFF5B && cp <= 0xFF65 { ret true }
+  ret false
+}
 fn locBuild(sid:i64, arr:[]i64, cap:i64) -> i64 !io {
+  ret locBuildOpt(sid, arr, cap, 0)
+}
+fn locBuildOpt(sid:i64, arr:[]i64, cap:i64,
+               ignorePunct:i64) -> i64 !io {
   normTmpN = 0
   n := 0
   pos := 0
   for pos < sLen[sid] {
     utfDecode(sOff[sid], pos, sLen[sid])
     cp := decCp; pos += decLen
+    if ignorePunct != 0 && locIsPunct(cp) { continue }
     n = locExpand(arr, cap, n, cp, 0)
   }
   ret n
 }
-fn localeCompareSign(a:i64, b:i64) -> i64 !io {
+// sens: 0 base, 1 accent, 2 case, 3 variant.
+// caseFirst: 0 default/false/lower, 1 upper, 2 lower.
+fn localeCompareSignOpt(a:i64, b:i64, sens:i64,
+                        caseFirst:i64,
+                        ignorePunct:i64) -> i64 !io {
   cap := 4096
   arr := locScr
   need := sLen[a] + sLen[b]
@@ -33145,14 +33912,14 @@ fn localeCompareSign(a:i64, b:i64) -> i64 !io {
     cap = need * 2 + 16
     arr = alloc(i64, 8 * cap)
   }
-  na := locBuild(a, arr, cap)
+  na := locBuildOpt(a, arr, cap, ignorePunct)
   // copy A units to second half, build B in first half
   for i in 0..na {
     arr[4 * cap + i] = arr[i]
     arr[5 * cap + i] = arr[cap + i]
     arr[6 * cap + i] = arr[2 * cap + i]
   }
-  nb := locBuild(b, arr, cap)
+  nb := locBuildOpt(b, arr, cap, ignorePunct)
   m := na
   if nb < m { m = nb }
   for i in 0..m {
@@ -33165,17 +33932,92 @@ fn localeCompareSign(a:i64, b:i64) -> i64 !io {
     if na < nb { ret -1 }
     ret 1
   }
-  for i in 0..na {
-    if arr[5 * cap + i] != arr[cap + i] {
-      if arr[5 * cap + i] < arr[cap + i] { ret -1 }
-      ret 1
+  if sens == 1 || sens == 3 {
+    for i in 0..na {
+      if arr[5 * cap + i] != arr[cap + i] {
+        if arr[5 * cap + i] < arr[cap + i] { ret -1 }
+        ret 1
+      }
     }
   }
-  for i in 0..na {
-    if arr[6 * cap + i] != arr[2 * cap + i] {
-      if arr[6 * cap + i] < arr[2 * cap + i] { ret -1 }
-      ret 1
+  if sens == 2 || sens == 3 {
+    for i in 0..na {
+      ta := arr[6 * cap + i]; tb := arr[2 * cap + i]
+      if caseFirst == 1 {
+        if ta >= 16 { ta -= 16 } else { ta += 16 }
+        if tb >= 16 { tb -= 16 } else { tb += 16 }
+      }
+      if ta != tb {
+        if ta < tb { ret -1 }
+        ret 1
+      }
     }
+  }
+  ret 0
+}
+fn localeCompareSign(a:i64, b:i64) -> i64 !io {
+  ret localeCompareSignOpt(a, b, 3, 0, 0)
+}
+fn locSubId(sid:i64, start:i64, end:i64) -> i64 !io {
+  st := bufStart()
+  for i in start..end { bpPush(bp[sOff[sid] + i]) }
+  ret bufDone(st, 0)
+}
+fn localeCompareNumeric(a:i64, b:i64, sens:i64,
+                        caseFirst:i64,
+                        ignorePunct:i64) -> i64 !io {
+  ia := 0; ib := 0
+  for ia < sLen[a] || ib < sLen[b] {
+    ca := -1; cb := -1
+    if ia < sLen[a] { ca = i64(bp[sOff[a] + ia]) }
+    if ib < sLen[b] { cb = i64(bp[sOff[b] + ib]) }
+    da := ca >= 48 && ca <= 57
+    db := cb >= 48 && cb <= 57
+    if da && db {
+      sa := ia; sb := ib
+      for ia < sLen[a] {
+        c := i64(bp[sOff[a] + ia])
+        if c < 48 || c > 57 { break }
+        ia += 1
+      }
+      for ib < sLen[b] {
+        c := i64(bp[sOff[b] + ib])
+        if c < 48 || c > 57 { break }
+        ib += 1
+      }
+      for sa < ia && bp[sOff[a] + sa] == 48 { sa += 1 }
+      for sb < ib && bp[sOff[b] + sb] == 48 { sb += 1 }
+      la := ia - sa; lb := ib - sb
+      if la != lb {
+        if la < lb { ret -1 }
+        ret 1
+      }
+      for k in 0..la {
+        xa := i64(bp[sOff[a] + sa + k])
+        xb := i64(bp[sOff[b] + sb + k])
+        if xa != xb {
+          if xa < xb { ret -1 }
+          ret 1
+        }
+      }
+      continue
+    }
+    sa := ia; sb := ib
+    for ia < sLen[a] {
+      c := i64(bp[sOff[a] + ia])
+      if c >= 48 && c <= 57 { break }
+      ia += 1
+    }
+    for ib < sLen[b] {
+      c := i64(bp[sOff[b] + ib])
+      if c >= 48 && c <= 57 { break }
+      ib += 1
+    }
+    segA := locSubId(a, sa, ia)
+    segB := locSubId(b, sb, ib)
+    r := localeCompareSignOpt(segA, segB, sens, caseFirst,
+                              ignorePunct)
+    if r != 0 { ret r }
   }
   ret 0
 }
@@ -33952,12 +34794,110 @@ fn stringBuiltin(id:i64) -> bool !io {
     finishStr(bufDone(st, 0)); ret true
   }
   if id == idbLocaleCompare {
-    // String.prototype.localeCompare, sign only, no Intl:
-    // multi-level ICU root/en-like collation (round 113,
-    // localeCompareSign); locale/options ignored.
+    // String.prototype.localeCompare, sign only, no Intl
+    // object: multi-level ICU root/en-like collation
+    // (round 113) plus Collator options numeric /
+    // sensitivity / caseFirst / ignorePunctuation and
+    // enum validation (round 139). Locale tag is accepted
+    // (root collation); collation value is accepted.
     other := flattenStr(argStr(0))
     if excFlag != 0 { finishUndef(); ret true }
-    finishNum(f64(localeCompareSign(s, other))); ret true
+    sens := 3; caseFirst := 0; numeric := 0; ignorePunct := 0
+    if bArgc > 1 && argTag(1) == T_ARR {
+      // locale list entries must be strings/objects
+      getPropTriple(T_ARR, 0.0, stO[bPos + 2], idLength)
+      ln := 0
+      if gpT == T_NUM && gpN > 0.0 { ln = i64(gpN) }
+      for li in 0..ln {
+        getPropTriple(T_ARR, 0.0, stO[bPos + 2],
+                      internStr(numToStr(f64(li))))
+        if excFlag != 0 { finishUndef(); ret true }
+        if gpT != T_STR && !isObjTag(gpT) && gpT != T_BUILTIN {
+          throwType("Language ID should be string or object.")
+          finishUndef(); ret true
+        }
+      }
+    }
+    if bArgc > 2 && argTag(2) != T_UNDEF {
+      if argTag(2) == T_NULL {
+        throwType(
+          "String.prototype.localeCompare called on null or undefined")
+        finishUndef(); ret true
+      }
+      ot := argTag(2); on := stN[bPos + 3]; oo := stO[bPos + 3]
+      // enum options: usage, localeMatcher, sensitivity,
+      // caseFirst. Values are stringified for the message.
+      for oi in 0..4 {
+        key := internLit("usage")
+        if oi == 1 { key = internLit("localeMatcher") }
+        if oi == 2 { key = internLit("sensitivity") }
+        if oi == 3 { key = internLit("caseFirst") }
+        getPropTriple(ot, on, oo, key)
+        if excFlag != 0 { finishUndef(); ret true }
+        if gpT == T_UNDEF { continue }
+        pushVal2Done()
+        vs := flattenStr(toStrAt(sp - 1)); sp -= 1
+        if excFlag != 0 { finishUndef(); ret true }
+        ok := false
+        if oi == 0 {
+          ok = strEq(vs, internLit("sort")) ||
+               strEq(vs, internLit("search"))
+        } else if oi == 1 {
+          ok = strEq(vs, internLit("lookup")) ||
+               strEq(vs, internLit("best fit"))
+        } else if oi == 2 {
+          if strEq(vs, internLit("base")) { sens = 0; ok = true }
+          if strEq(vs, internLit("accent")) { sens = 1; ok = true }
+          if strEq(vs, internLit("case")) { sens = 2; ok = true }
+          if strEq(vs, internLit("variant")) { sens = 3; ok = true }
+        } else {
+          if strEq(vs, internLit("upper")) {
+            caseFirst = 1; ok = true
+          }
+          if strEq(vs, internLit("lower")) {
+            caseFirst = 2; ok = true
+          }
+          if strEq(vs, internLit("false")) {
+            caseFirst = 0; ok = true
+          }
+        }
+        if !ok {
+          mst := bufStart(); bufLit("Value "); bufStr(vs)
+          bufLit(" out of range for String.prototype.")
+          bufLit("localeCompare options property ")
+          bufStr(key)
+          throwErrorStr(internLit("RangeError"),
+                        bufDone(mst, 0))
+          finishUndef(); ret true
+        }
+      }
+      getPropTriple(ot, on, oo, internLit("numeric"))
+      if excFlag != 0 { finishUndef(); ret true }
+      if gpT != T_UNDEF {
+        pushVal2Done()
+        if truthyAt(sp - 1) { numeric = 1 }
+        sp -= 1
+      }
+      getPropTriple(ot, on, oo, internLit("ignorePunctuation"))
+      if excFlag != 0 { finishUndef(); ret true }
+      if gpT != T_UNDEF {
+        pushVal2Done()
+        if truthyAt(sp - 1) { ignorePunct = 1 }
+        sp -= 1
+      }
+      // collation accepted (root order); read for getter
+      // side effects / errors like Node
+      getPropTriple(ot, on, oo, internLit("collation"))
+      if excFlag != 0 { finishUndef(); ret true }
+    }
+    if numeric != 0 {
+      finishNum(f64(localeCompareNumeric(
+        s, other, sens, caseFirst, ignorePunct)))
+    } else {
+      finishNum(f64(localeCompareSignOpt(
+        s, other, sens, caseFirst, ignorePunct)))
+    }
+    ret true
   }
   if id == idbTrim || id == idbTrimStart || id == idbTrimEnd {
     a := 0; b := len;
@@ -34078,6 +35018,7 @@ fn makeDescObj(isAcc:bool, val:i64, getV:i64, setV:i64,
   ret d
 }
 fn descObjFor(t:i64, n:f64, o:i64, key:i64) -> i64 !io {
+  if t == T_OBJ && oKind[o] == 1 { t = T_ARR }
   if t == T_STR {
     if key == idLength {
       v := valOfTriple(T_NUM, f64(strUnitLen(o)), 0)
@@ -34101,7 +35042,7 @@ fn descObjFor(t:i64, n:f64, o:i64, key:i64) -> i64 !io {
       ret makeDescObj(false, v, -1, -1, attr)
     }
     idx := nameToIndex(key)
-    if idx >= 0 && idx < oELen[o] && !arrIsHole(o, idx) {
+    if idx >= 0 && ownSlot(o, key) < 0 && idx < oELen[o] && !arrIsHole(o, idx) {
       v := arrElemVal(o, idx)
       attr := 7
       if oFlags[o] % 4 == 3 { attr = 1 }
@@ -34244,6 +35185,7 @@ fn cannotRedefine(key:i64) !io {
 // value id. Throws via excFlag on invalid definitions.
 fn definePropertyImpl(t:i64, n:f64, o:i64, key:i64,
                       descVal:i64) !io {
+  if t == T_OBJ && oKind[o] == 1 { t = T_ARR }
   if !isObjTag(t) && t != T_BUILTIN {
     st := bufStart()
     bufLit("TypeError: Object.defineProperty called on non-object")
@@ -34445,6 +35387,14 @@ fn definePropertyImpl(t:i64, n:f64, o:i64, key:i64,
       }
       if level == 3 || oFlags[o] >= 8 {
         if i64(x) != oELen[o] { cannotRedefine(key); ret }
+      } else if i64(x) < oELen[o] {
+        block := arrDeleteNamedFrom(o, i64(x))
+        if block >= 0 {
+          arrSetLen(o, block + 1)
+          // writable:false in same descriptor still applies? Node: length set fails, descriptor not applied for writable? test length shrink non-configurable expects shrunk label? Actually assignment case. For define, throw cannot redefine length
+          cannotRedefine(key); ret
+        }
+        arrSetLen(o, i64(x))
       } else {
         arrSetLen(o, i64(x))
       }
@@ -34462,26 +35412,126 @@ fn definePropertyImpl(t:i64, n:f64, o:i64, key:i64,
   if t == T_ARR {
     idx := nameToIndex(key)
     if idx >= 0 {
-      exists := idx < oELen[o] && !arrIsHole(o, idx)
-      if isAccDesc {
-        // per-element accessors are not stored; honest failure
-        cannotRedefine(key); ret
+      slot0 := ownSlot(o, key)
+      existsElem := idx < oELen[o] && !arrIsHole(o, idx)
+      exists := slot0 >= 0 || existsElem
+      curAttr := 7
+      curAcc := false
+      curVal := -1
+      if slot0 >= 0 {
+        curAttr = shapeAttrAt(oShape[o], slot0)
+        curVal = pv[oPOff[o] + slot0]
+        curAcc = vTag[curVal] == T_ACCESSOR
+      } else if existsElem {
+        if level == 3 { curAttr = 1 }
+        else if level == 2 { curAttr = 5 }
+        curVal = arrElemVal(o, idx)
       }
-      if !exists && level != 0 {
-        st := bufStart()
-        bufLit("TypeError: Cannot define property ")
-        bufStr(keyDisplay(key))
-        bufLit(", object is not extensible")
-        throwErrId(bufDone(st, 0))
+      if !exists {
+        if level != 0 {
+          st := bufStart()
+          bufLit("TypeError: Cannot define property ")
+          bufStr(keyDisplay(key))
+          bufLit(", object is not extensible")
+          throwErrId(bufDone(st, 0))
+          ret
+        }
+        if idx >= oELen[o] {
+          if oFlags[o] >= 8 { cannotRedefine(idLength); ret }
+          arrSetLen(o, idx + 1)
+        }
+        if isAccDesc {
+          attr := 8
+          if fEnum >= 0 && truthyVal(fEnum) { attr += 1 }
+          if fConfig >= 0 && truthyVal(fConfig) { attr += 2 }
+          gv := -1; sv := -1
+          if fGet >= 0 && vTag[fGet] != T_UNDEF { gv = fGet }
+          if fSet >= 0 && vTag[fSet] != T_UNDEF { sv = fSet }
+          arrDeleteAt(o, idx)
+          defineAccessor(o, key, attr, gv, sv, false)
+        } else {
+          attr := 0
+          if fEnum >= 0 && truthyVal(fEnum) { attr += 1 }
+          if fConfig >= 0 && truthyVal(fConfig) { attr += 2 }
+          if fWritable >= 0 && truthyVal(fWritable) { attr += 4 }
+          v := fValue
+          if v < 0 { v = newVal(); vTag[v] = T_UNDEF }
+          if attr == 7 {
+            arrSetValAt(o, idx, v)
+          } else {
+            arrDeleteAt(o, idx)
+            tmpPush(v); defineOwn(o, key, attr, v); tmpPop()
+          }
+        }
         ret
       }
-      if exists && level == 3 && fValue >= 0 {
-        cur := arrElemVal(o, idx)
-        if !sameValueVal(cur, fValue) { cannotRedefine(key); ret }
+      // existing: validate non-configurable
+      if curAttr / 2 % 2 == 0 {
+        if fConfig >= 0 && truthyVal(fConfig) { cannotRedefine(key); ret }
+        if fEnum >= 0 && truthyVal(fEnum) != (curAttr % 2 == 1) { cannotRedefine(key); ret }
+        if (isAccDesc || isDataDesc) && isAccDesc != curAcc { cannotRedefine(key); ret }
+        if curAcc {
+          pair := vObj[curVal]
+          if fGet >= 0 {
+            want := -1
+            if vTag[fGet] != T_UNDEF { want = fGet }
+            if !sameFnVal(oName[pair], want) { cannotRedefine(key); ret }
+          }
+          if fSet >= 0 {
+            want := -1
+            if vTag[fSet] != T_UNDEF { want = fSet }
+            if !sameFnVal(oFunc[pair], want) { cannotRedefine(key); ret }
+          }
+        } else if curAttr % 8 < 4 {
+          if fWritable >= 0 && truthyVal(fWritable) { cannotRedefine(key); ret }
+          if fValue >= 0 && !sameValueVal(curVal, fValue) { cannotRedefine(key); ret }
+        }
       }
-      if fValue >= 0 {
+      newAttr := curAttr
+      if fEnum >= 0 {
+        if truthyVal(fEnum) { if newAttr % 2 == 0 { newAttr += 1 } }
+        else if newAttr % 2 == 1 { newAttr -= 1 }
+      }
+      if fConfig >= 0 {
+        if truthyVal(fConfig) { if newAttr / 2 % 2 == 0 { newAttr += 2 } }
+        else if newAttr / 2 % 2 == 1 { newAttr -= 2 }
+      }
+      if isAccDesc || (curAcc && !isDataDesc) {
+        if newAttr < 8 { newAttr += 8 }
+        if newAttr % 8 >= 4 { newAttr -= 4 }
+        gv := -1; sv := -1
+        if curAcc {
+          pair := vObj[curVal]; gv = oName[pair]; sv = oFunc[pair]
+        }
+        if fGet >= 0 {
+          if vTag[fGet] == T_UNDEF { gv = -1 } else { gv = fGet }
+        }
+        if fSet >= 0 {
+          if vTag[fSet] == T_UNDEF { sv = -1 } else { sv = fSet }
+        }
+        arrDeleteAt(o, idx)
+        defineAccessor(o, key, newAttr, gv, sv, false)
+        ret
+      }
+      if newAttr >= 8 { newAttr -= 8 }
+      if fWritable >= 0 {
+        if truthyVal(fWritable) { if newAttr % 8 < 4 { newAttr += 4 } }
+        else if newAttr % 8 >= 4 { newAttr -= 4 }
+      } else if curAcc {
+        if newAttr % 8 >= 4 { newAttr -= 4 }
+      }
+      v := fValue
+      if v < 0 {
+        if curAcc { v = newVal(); vTag[v] = T_UNDEF }
+        else { v = curVal }
+      }
+      if newAttr == 7 && level == 0 {
+        if slot0 >= 0 { vTag[pv[oPOff[o] + slot0]] = 0 - 4 }
         if idx >= oELen[o] { arrSetLen(o, idx + 1) }
-        arrSetValAt(o, idx, fValue)
+        arrSetValAt(o, idx, v)
+      } else {
+        arrDeleteAt(o, idx)
+        tmpPush(v); defineOwn(o, key, newAttr, v); tmpPop()
       }
       ret
     }
@@ -34756,9 +35806,18 @@ fn integrityLevel(t:i64, o:i64) -> i64 !io {
   }
   encRelease()
   if t == T_ARR {
-    if level < 2 { sealed = false; frozen = false }
-    if level < 3 { frozen = false }
-    if oFlags[o] < 8 { frozen = false }
+    plainElem := false
+    phys := oELen[o]
+    if phys > oECap[o] { phys = oECap[o] }
+    for k in 0..phys {
+      if !arrIsHole(o, k) &&
+         ownSlot(o, internStr(numToStr(f64(k)))) < 0 { plainElem = true }
+    }
+    if plainElem {
+      if level < 2 { sealed = false; frozen = false }
+      if level < 3 { frozen = false }
+    }
+    if plainElem && oFlags[o] < 8 { frozen = false }
   }
   if frozen { ret 3 }
   if sealed { ret 2 }
@@ -34873,7 +35932,13 @@ fn objectBuiltin(id:i64) -> bool !io {
       if excFlag != 0 { tmpPop(); break }
       if done { tmpPop(); break }
       if !isObjTag(vTag[entryVal]) {
-        throwType("Iterator value is not an entry object")
+        pushVal(entryVal)
+              vs := toStrAt(sp - 1); sp -= 1
+              if excFlag == 0 {
+                mst := bufStart(); bufLit("Iterator value ")
+                bufStr(vs); bufLit(" is not an entry object")
+                throwErrorStr(internLit("TypeError"), bufDone(mst, 0))
+              }
         tmpPop(); break
       }
       getPropTriple(vTag[entryVal], vNum[entryVal], vObj[entryVal],
@@ -36039,7 +37104,7 @@ fn rxNode(kind:i64, a:i64, b:i64, c:i64, d:i64) -> i64 !io {
   if kind == 1 || kind == 2 || kind == 3 || kind == 4 ||
      kind == 5 || kind == 6 || kind == 7 || kind == 12 ||
      kind == 14 || kind == 15 || kind == 17 || kind == 18 ||
-     kind == 19 {
+     kind == 19 || kind == 20 {
     rxND[id] = rxModMask
   }
   ret id
@@ -36849,6 +37914,13 @@ fn rxParseEscape(inClass:bool) -> i64 !io {
     ret rxNode(1, 120, 0, 0, 0)
   }
   if c == 117 {
+    if rxPeek() == 123 &&
+       !(rxHasFlag(rxMask, 16) || rxHasFlag(rxMask, 128)) {
+      // Annex B: without u/v, \u{41} is the identity escape
+      // \u followed by a {41} quantifier (in a class, the
+      // braces/digits are ordinary class characters)
+      ret rxNode(1, 117, 0, 0, 0)
+    }
     if rxPeek() == 123 {
       // scan ahead for valid \u{...}
       j := rxPPos + 1; v := 0; any := 0; ok := 1;
@@ -36926,9 +37998,148 @@ fn rxParseEscape(inClass:bool) -> i64 !io {
   }
   ret rxNode(1, c, 0, 0, 0)
 }
+// \q{...} string literal in a v-flag class (round 141):
+// node kind 20, A = alternation (kind 10) of concat
+// (kind 9) char-node chains; empty alternative is a
+// concat with A = -1.
+fn rxParseQString() -> i64 !io {
+  // rxPPos at backslash, peekAt(1) == q, peekAt(2) == {
+  rxPPos += 3
+  alt := -1
+  for true {
+    head := -1; tail := -1
+    for true {
+      c := rxPeek()
+      if c < 0 { ret rxFail("Unterminated character class") }
+      if c == 125 || c == 124 { break }
+      cp := -1
+      if c == 92 {
+        rxPPos += 1
+        e := rxPeek()
+        if e < 0 { ret rxFail("Invalid escape") }
+        if e >= 128 { ret rxFail("Invalid escape") }
+        rxPPos += 1
+        if e == 110 { cp = 10 }
+        else if e == 114 { cp = 13 }
+        else if e == 116 { cp = 9 }
+        else if e == 102 { cp = 12 }
+        else if e == 118 { cp = 11 }
+        else if e == 98 { cp = 8 }
+        else if e == 48 {
+          if rxIsDigitC(rxPeek()) { ret rxFail("Invalid escape") }
+          cp = 0
+        } else if e == 120 {
+          h1 := rxHexVal(rxPeek()); h2 := rxHexVal(rxPeekAt(1))
+          if h1 < 0 || h2 < 0 { ret rxFail("Invalid escape") }
+          rxPPos += 2; cp = h1 * 16 + h2
+        } else if e == 117 {
+          if rxPeek() == 123 {
+            rxPPos += 1; v := 0; any := 0
+            for rxPeek() >= 0 && rxPeek() != 125 {
+              hv := rxHexVal(rxPeek())
+              if hv < 0 { ret rxFail("Invalid Unicode escape") }
+              v = v * 16 + hv; any = 1; rxPPos += 1
+              if v > 1114111 {
+                ret rxFail("Invalid Unicode escape")
+              }
+            }
+            if rxPeek() != 125 || any == 0 {
+              ret rxFail("Invalid Unicode escape")
+            }
+            rxPPos += 1; cp = v
+          } else {
+            v := 0
+            for i in 0..4 {
+              hv := rxHexVal(rxPeekAt(i))
+              if hv < 0 { ret rxFail("Invalid Unicode escape") }
+              v = v * 16 + hv
+            }
+            rxPPos += 4; cp = v
+          }
+        } else if e == 99 {
+          n := rxPeek()
+          if !rxIsAlphaC(n) { ret rxFail("Invalid escape") }
+          rxPPos += 1; cp = n % 32
+        } else if rxIsAlphaC(e) || rxIsDigitC(e) {
+          ret rxFail("Invalid escape")
+        } else { cp = e }
+      } else if c == 40 || c == 41 || c == 91 || c == 93 ||
+                c == 123 || c == 47 || c == 45 {
+        ret rxFail("Invalid character in character class")
+      } else if c >= 128 {
+        utfDecode(rxPOff, rxPPos, rxPLen)
+        cp = decCp; rxPPos += decLen
+      } else {
+        cp = c; rxPPos += 1
+      }
+      nd := rxNode(1, cp, 0, 0, 0)
+      if nd < 0 { ret -1 }
+      if head < 0 { head = nd } else { rxNext[tail] = nd }
+      tail = nd
+    }
+    concat := rxNode(9, head, 0, 0, 0)
+    if concat < 0 { ret -1 }
+    if alt < 0 { alt = concat }
+    else {
+      alt = rxNode(10, alt, concat, 0, 0)
+      if alt < 0 { ret -1 }
+    }
+    if rxPeek() == 124 { rxPPos += 1; continue }
+    rxPPos += 1
+    break
+  }
+  ret rxNode(20, alt, 0, 0, 0)
+}
+fn rxQAltLen(concat:i64) -> i64 {
+  n := 0; ch := rxNA[concat]
+  for ch >= 0 { n += 1; ch = rxNext[ch] }
+  ret n
+}
+fn rxQHasNonSingle(nd:i64) -> bool {
+  if nd < 0 { ret false }
+  k := rxNK[nd]
+  if k == 20 {
+    // walk alternation tree
+    stack := alloc(i64, 256); sp2 := 0
+    stack[sp2] = rxNA[nd]; sp2 += 1
+    for sp2 > 0 {
+      sp2 -= 1; cur := stack[sp2]
+      if rxNK[cur] == 10 {
+        if sp2 < 254 {
+          stack[sp2] = rxNA[cur]; stack[sp2 + 1] = rxNB[cur]
+          sp2 += 2
+        }
+      } else if rxQAltLen(cur) != 1 { ret true }
+    }
+    ret false
+  }
+  if k == 15 {
+    if rxQHasNonSingle(rxNA[nd]) { ret true }
+    if rxNC[nd] != 3 && rxQHasNonSingle(rxNB[nd]) { ret true }
+  }
+  ret false
+}
+fn rxHasQ(nd:i64) -> bool {
+  if nd < 0 { ret false }
+  if rxNK[nd] == 20 { ret true }
+  if rxNK[nd] == 15 {
+    if rxHasQ(rxNA[nd]) { ret true }
+    if rxNC[nd] != 3 { ret rxHasQ(rxNB[nd]) }
+  }
+  ret false
+}
 // one class item: returns node (char or set class) or -1
 fn rxClassItem() -> i64 !io {
   c := rxPeek()
+  if c == 92 && rxHasFlag(rxMask, 128) &&
+     rxPeekAt(1) == 113 && rxPeekAt(2) == 123 {
+    ret rxParseQString()
+  }
+  if rxHasFlag(rxMask, 128) &&
+     (c == 40 || c == 41 || c == 123 || c == 125 ||
+      c == 124 || c == 47 || c == 45) {
+    ret rxFail("Invalid character in character class")
+  }
   if c == 92 {
     rxPPos += 1
     ret rxParseEscape(true)
@@ -36993,9 +38204,11 @@ fn rxParseClassSetExpr() -> i64 !io {
     ret left
   }
   for rxPeek() >= 0 && rxPeek() != 93 {
-    if (rxPeek() == 45 && rxPeekAt(1) == 45) ||
-       (rxPeek() == 38 && rxPeekAt(1) == 38) {
-      ret rxFail("Invalid character class")
+    if rxPeek() == 45 && rxPeekAt(1) == 45 {
+      ret rxFail("Invalid character in character class")
+    }
+    if rxPeek() == 38 && rxPeekAt(1) == 38 {
+      ret rxFail("Invalid set operation in character class")
     }
     right := rxParseClassOperand()
     if right < 0 { ret -1 }
@@ -37012,6 +38225,9 @@ fn rxParseClassV() -> i64 !io {
   if expr < 0 { ret -1 }
   if rxPeek() != 93 { ret rxFail("Unterminated character class") }
   rxPPos += 1
+  if neg && rxQHasNonSingle(expr) {
+    ret rxFail("Negated character class may contain strings")
+  }
   if neg {
     expr = rxNode(15, expr, -1, 3, 0)
     if expr < 0 { ret -1 }
@@ -37295,6 +38511,24 @@ fn rxSetMatchNode(nd:i64, cp:i64) -> bool {
     if rxNA[nd] == 115 { m = isWsCp(cp) }
     if rxNB[nd] == 1 { ret !m }
     ret m
+  }
+  if k == 20 {
+    // single-code-point view: a one-char alternative matches
+    stack := alloc(i64, 256); sp2 := 0
+    stack[sp2] = rxNA[nd]; sp2 += 1
+    for sp2 > 0 {
+      sp2 -= 1; cur := stack[sp2]
+      if rxNK[cur] == 10 {
+        if sp2 < 254 {
+          stack[sp2] = rxNA[cur]; stack[sp2 + 1] = rxNB[cur]
+          sp2 += 2
+        }
+      } else if rxQAltLen(cur) == 1 {
+        ch := rxNA[cur]
+        if rxCpEq(cp, rxNA[ch], rxND[ch]) { ret true }
+      }
+    }
+    ret false
   }
   if k == 15 {
     if rxNC[nd] == 0 {
@@ -37717,6 +38951,282 @@ fn rxProgressSlot() -> i64 {
   rxProgressN += 1
   ret slot
 }
+
+// ---- v-class string-set compilation (round 141) ----
+// Explicit candidate strings from enumerable leaves,
+// filtered by set-algebra membership, compiled longest
+// first; a residual single-char set atom covers
+// non-enumerable leaves (properties, negated sets,
+// large ranges) in union/difference/intersection spots.
+rxCandCps := alloc(i64, 16384)
+rxCandOff := alloc(i64, 1024)
+rxCandLen := alloc(i64, 1024)
+rxCandFlags := alloc(i64, 1024)
+rxCandN := 0
+rxCandCpN := 0
+fn rxCandAddChain(head:i64, flags:i64) {
+  len := 0; ch := head
+  for ch >= 0 { len += 1; ch = rxNext[ch] }
+  if rxCandN >= 1024 || rxCandCpN + len > 16384 { ret }
+  for i in 0..rxCandN {
+    if rxCandLen[i] == len && rxCandFlags[i] == flags {
+      same := true; ch2 := head
+      for k in 0..len {
+        if rxCandCps[rxCandOff[i] + k] != rxNA[ch2] {
+          same = false
+        }
+        ch2 = rxNext[ch2]
+      }
+      if same { ret }
+    }
+  }
+  rxCandOff[rxCandN] = rxCandCpN
+  rxCandLen[rxCandN] = len
+  rxCandFlags[rxCandN] = flags
+  ch = head
+  for ch >= 0 {
+    rxCandCps[rxCandCpN] = rxNA[ch]; rxCandCpN += 1
+    ch = rxNext[ch]
+  }
+  rxCandN += 1
+}
+fn rxCandAddCp(cp:i64, flags:i64) {
+  if rxCandN >= 1024 || rxCandCpN + 1 > 16384 { ret }
+  for i in 0..rxCandN {
+    if rxCandLen[i] == 1 && rxCandFlags[i] == flags &&
+       rxCandCps[rxCandOff[i]] == cp { ret }
+  }
+  rxCandOff[rxCandN] = rxCandCpN
+  rxCandLen[rxCandN] = 1
+  rxCandFlags[rxCandN] = flags
+  rxCandCps[rxCandCpN] = cp; rxCandCpN += 1
+  rxCandN += 1
+}
+fn rxLeafEnum(nd:i64) -> bool {
+  k := rxNK[nd]
+  if k == 1 || k == 19 || k == 20 { ret true }
+  if k == 17 { ret rxNB[nd] - rxNA[nd] <= 512 }
+  if k == 18 { ret rxNB[nd] == 0 }
+  if k == 3 {
+    if rxClsNeg[rxNA[nd]] == 1 { ret false }
+    if rxClsPCnt[rxNA[nd]] > 0 { ret false }
+    total := 0
+    for i in 0..rxClsCnt[rxNA[nd]] {
+      total += rxClsHi[rxClsOff[rxNA[nd]] + i] -
+               rxClsLo[rxClsOff[rxNA[nd]] + i] + 1
+      if total > 512 { ret false }
+    }
+    ret true
+  }
+  ret false
+}
+fn rxFullyEnum(nd:i64) -> bool {
+  if rxNK[nd] == 15 {
+    if rxNC[nd] == 0 {
+      ret rxFullyEnum(rxNA[nd]) && rxFullyEnum(rxNB[nd])
+    }
+    if rxNC[nd] == 1 {
+      ret rxFullyEnum(rxNA[nd]) || rxFullyEnum(rxNB[nd])
+    }
+    if rxNC[nd] == 2 { ret rxFullyEnum(rxNA[nd]) }
+    ret false
+  }
+  ret rxLeafEnum(nd)
+}
+fn rxCollectCand(nd:i64) {
+  k := rxNK[nd]
+  if k == 15 {
+    rxCollectCand(rxNA[nd])
+    if rxNC[nd] != 3 { rxCollectCand(rxNB[nd]) }
+    ret
+  }
+  if !rxLeafEnum(nd) { ret }
+  if k == 1 || k == 19 { rxCandAddCp(rxNA[nd], rxND[nd]); ret }
+  if k == 20 {
+    stack := alloc(i64, 256); sp2 := 0
+    stack[sp2] = rxNA[nd]; sp2 += 1
+    for sp2 > 0 {
+      sp2 -= 1; cur := stack[sp2]
+      if rxNK[cur] == 10 {
+        if sp2 < 254 {
+          stack[sp2] = rxNA[cur]; stack[sp2 + 1] = rxNB[cur]
+          sp2 += 2
+        }
+      } else {
+        fl := rxND[nd]
+        if rxNA[cur] >= 0 { fl = rxND[rxNA[cur]] }
+        rxCandAddChain(rxNA[cur], fl)
+      }
+    }
+    ret
+  }
+  if k == 17 {
+    for cp in rxNA[nd]..rxNB[nd] + 1 {
+      rxCandAddCp(cp, rxND[nd])
+    }
+    ret
+  }
+  if k == 18 {
+    if rxNA[nd] == 100 {
+      for cp in 48..58 { rxCandAddCp(cp, rxND[nd]) }
+    } else if rxNA[nd] == 119 {
+      for cp in 48..58 { rxCandAddCp(cp, rxND[nd]) }
+      for cp in 65..91 { rxCandAddCp(cp, rxND[nd]) }
+      rxCandAddCp(95, rxND[nd])
+      for cp in 97..123 { rxCandAddCp(cp, rxND[nd]) }
+    } else {
+      ws := alloc(i64, 32)
+      ws[0] = 9; ws[1] = 10; ws[2] = 11; ws[3] = 12
+      ws[4] = 13; ws[5] = 32; ws[6] = 160; ws[7] = 5760
+      for i in 0..11 { ws[8 + i] = 8192 + i }
+      ws[19] = 8232; ws[20] = 8233; ws[21] = 8239
+      ws[22] = 8287; ws[23] = 12288; ws[24] = 65279
+      for i in 0..25 { rxCandAddCp(ws[i], rxND[nd]) }
+    }
+    ret
+  }
+  if k == 3 {
+    cls := rxNA[nd]
+    for i in 0..rxClsCnt[cls] {
+      lo := rxClsLo[rxClsOff[cls] + i]
+      hi := rxClsHi[rxClsOff[cls] + i]
+      for cp in lo..hi + 1 { rxCandAddCp(cp, rxND[nd]) }
+    }
+  }
+}
+fn rxCandInSet(nd:i64, ci:i64) -> bool {
+  k := rxNK[nd]
+  len := rxCandLen[ci]
+  if k == 15 {
+    if rxNC[nd] == 0 {
+      ret rxCandInSet(rxNA[nd], ci) ||
+          rxCandInSet(rxNB[nd], ci)
+    }
+    if rxNC[nd] == 1 {
+      ret rxCandInSet(rxNA[nd], ci) &&
+          rxCandInSet(rxNB[nd], ci)
+    }
+    if rxNC[nd] == 2 {
+      ret rxCandInSet(rxNA[nd], ci) &&
+          !rxCandInSet(rxNB[nd], ci)
+    }
+    if len != 1 { ret false }
+    ret !rxCandInSet(rxNA[nd], ci)
+  }
+  if k == 20 {
+    stack := alloc(i64, 256); sp2 := 0
+    stack[sp2] = rxNA[nd]; sp2 += 1
+    for sp2 > 0 {
+      sp2 -= 1; cur := stack[sp2]
+      if rxNK[cur] == 10 {
+        if sp2 < 254 {
+          stack[sp2] = rxNA[cur]; stack[sp2 + 1] = rxNB[cur]
+          sp2 += 2
+        }
+      } else if rxQAltLen(cur) == len {
+        same := true; ch := rxNA[cur]
+        for j in 0..len {
+          if !rxCpEq(rxCandCps[rxCandOff[ci] + j],
+                     rxNA[ch], rxND[ch]) { same = false }
+          ch = rxNext[ch]
+        }
+        if same { ret true }
+      }
+    }
+    ret false
+  }
+  if len != 1 { ret false }
+  ret rxSetMatchNode(nd, rxCandCps[rxCandOff[ci]])
+}
+fn rxResidualNode(nd:i64) -> i64 !io {
+  if rxNK[nd] != 15 {
+    if rxLeafEnum(nd) { ret -1 }
+    ret nd
+  }
+  if rxNC[nd] == 0 {
+    ra := rxResidualNode(rxNA[nd])
+    rb := rxResidualNode(rxNB[nd])
+    if ra < 0 { ret rb }
+    if rb < 0 { ret ra }
+    ret rxNode(15, ra, rb, 0, 0)
+  }
+  if rxNC[nd] == 1 {
+    if rxFullyEnum(rxNA[nd]) || rxFullyEnum(rxNB[nd]) {
+      ret -1
+    }
+    ra := rxResidualNode(rxNA[nd])
+    rb := rxResidualNode(rxNB[nd])
+    if ra < 0 { ra = rxNA[nd] }
+    if rb < 0 { rb = rxNB[nd] }
+    ret rxNode(15, ra, rb, 1, 0)
+  }
+  if rxNC[nd] == 2 {
+    ra := rxResidualNode(rxNA[nd])
+    if ra < 0 { ret -1 }
+    ret rxNode(15, ra, rxNB[nd], 2, 0)
+  }
+  ret nd
+}
+fn rxCompileQClass(nd:i64) !io {
+  rxCandN = 0; rxCandCpN = 0
+  rxCollectCand(nd)
+  // filter + sort longest first (stable bubble)
+  keep := alloc(i64, 1024); kn := 0
+  for i in 0..rxCandN {
+    if rxCandInSet(nd, i) { keep[kn] = i; kn += 1 }
+  }
+  for i in 0..kn {
+    for j in 0..kn - 1 - i {
+      if rxCandLen[keep[j]] < rxCandLen[keep[j + 1]] {
+        tmp := keep[j]; keep[j] = keep[j + 1]
+        keep[j + 1] = tmp
+      }
+    }
+  }
+  residual := rxResidualNode(nd)
+  // branch order: candidates len>=1, residual, len-0 cands
+  branches := alloc(i64, 1026); bn := 0
+  for i in 0..kn {
+    if rxCandLen[keep[i]] >= 1 {
+      branches[bn] = keep[i]; bn += 1
+    }
+  }
+  if residual >= 0 { branches[bn] = -2; bn += 1 }
+  for i in 0..kn {
+    if rxCandLen[keep[i]] == 0 {
+      branches[bn] = keep[i]; bn += 1
+    }
+  }
+  if bn == 0 {
+    cls := rxClassNew()
+    empty := rxNode(3, cls, 0, 0, 0)
+    rxEmit(20, empty, rxND[nd], 0, 0)
+    ret
+  }
+  jmps := alloc(i64, 1026); jn := 0
+  for bi in 0..bn {
+    split := -1
+    if bi + 1 < bn {
+      split = rxEmit(9, rxProgN + 1, -1, 0, 0)
+    }
+    b := branches[bi]
+    if b == -2 {
+      rxEmit(20, residual, rxND[nd], 0, 0)
+    } else {
+      for j in 0..rxCandLen[b] {
+        cp := rxCandCps[rxCandOff[b] + j]
+        op := 1
+        if cp >= 128 { op = 22 }
+        rxEmit(op, cp, rxCandFlags[b], 0, 0)
+      }
+    }
+    if bi + 1 < bn {
+      jmps[jn] = rxEmit(10, -1, 0, 0, 0); jn += 1
+      rxB[split] = rxProgN
+    }
+  }
+  for i in 0..jn { rxA[jmps[i]] = rxProgN }
+}
 fn rxCompileNode(nd:i64) !io {
   if nd < 0 || rxErrReason != 0 { ret }
   k := rxNK[nd]
@@ -37725,7 +39235,11 @@ fn rxCompileNode(nd:i64) !io {
   if k == 2 { rxEmit(2, rxND[nd], 0, 0, 0); ret }
   if k == 3 { rxEmit(3, rxNA[nd], rxND[nd], 0, 0); ret }
   if k == 14 { rxEmit(19, rxNA[nd], rxNB[nd], rxND[nd], 0); ret }
-  if k == 15 { rxEmit(20, nd, rxND[nd], 0, 0); ret }
+  if k == 15 {
+    if rxHasQ(nd) { rxCompileQClass(nd); ret }
+    rxEmit(20, nd, rxND[nd], 0, 0); ret
+  }
+  if k == 20 { rxCompileQClass(nd); ret }
   if k == 4 { rxEmit(4, rxND[nd], 0, 0, 0); ret }
   if k == 5 { rxEmit(5, rxND[nd], 0, 0, 0); ret }
   if k == 6 { rxEmit(6, rxND[nd], 0, 0, 0); ret }
@@ -39978,10 +41492,12 @@ fn jsInit() !io {
   idbSetIsDisjoint = regB("isDisjointFrom", 0)
   idbPromiseWithResolvers = regB("withResolvers", 0)
   idbPromiseTry = regB("try", 0)
+  idbPromiseCapture = regB("__tokPromiseCapture", 0)
   idbObjectGroupBy = regB("groupBy", 0)
   idbMapGroupBy = regB("groupBy", 0)
   idbRegExpEscape = regB("escape", 0)
   idbRegExpCompile = regB("compile", 0)
+  idbNextTick = regB("__tokQueueNextTick", 0)
   idbRxLegGetFirst = regB("get input", 0)
   regB("get $_", 0)
   regB("get lastMatch", 0)
@@ -40159,8 +41675,14 @@ fn jsInit() !io {
   protoObj = newObj(0)
   protoArray = newObj(0); oProto[protoArray] = protoObj;
   protoFn = newObj(0); oProto[protoFn] = protoObj;
-  protoStr = newObj(0); oProto[protoStr] = protoObj;
-  protoNum = newObj(0); oProto[protoNum] = protoObj;
+  // String/Number/Boolean.prototype are themselves wrapper
+  // objects ("" / +0 / false) carrying the internal slot, so
+  // String.prototype.charAt(0) and Boolean.prototype.valueOf()
+  // work as in Node (round 138)
+  protoStr = newObj(13); oProto[protoStr] = protoObj;
+  oName[protoStr] = strVal(internLit(""))
+  protoNum = newObj(13); oProto[protoNum] = protoObj;
+  oName[protoNum] = valOfTriple(T_NUM, 0.0, 0)
   // prototype.constructor: writable, non-enumerable,
   // configurable (attr 6) for every builtin constructor
   // (Test262 built-ins/*/prototype/constructor).
@@ -40316,7 +41838,8 @@ fn jsInit() !io {
   defineOwn(protoRegExp, symKey(symSearch), 6, makeBuiltinVal(idbRxSymSearch))
   defineOwn(protoRegExp, symKey(symSplit), 6, makeBuiltinVal(idbRxSymSplit))
   defineOwn(protoRegExp, idConstructor, 6, makeBuiltinVal(idbRegExp))
-  protoBool = newObj(0); oProto[protoBool] = protoObj;
+  protoBool = newObj(13); oProto[protoBool] = protoObj;
+  oName[protoBool] = valOfTriple(T_BOOL, 0.0, 0)
   defineOwn(protoBool, idConstructor, 6, makeBuiltinVal(idbBoolean))
   protoSymbol = newObj(0); oProto[protoSymbol] = protoObj;
   defineOwn(protoSymbol, idConstructor, 6, makeBuiltinVal(idbSymbol))
@@ -40680,6 +42203,7 @@ fn jsInit() !io {
   objSetVal(globalObj, internLit("isFinite"), makeBuiltinVal(idbIsFinite))
   objSetVal(globalObj, internLit("print"), makeBuiltinVal(idbPrint))
   objSetVal(globalObj, internLit("queueMicrotask"), makeBuiltinVal(idbQueueMicrotask))
+  defineOwn(globalObj, internLit("__tokQueueNextTick"), 6, makeBuiltinVal(idbNextTick))
   objSetVal(globalObj, internLit("__tokKeys"), makeBuiltinVal(idbTokKeys))
   objSetVal(globalObj, internLit("__tokRest"), makeBuiltinVal(idbTokRest))
   objSetVal(globalObj, internLit("__tokDestrCheck"), makeBuiltinVal(idbTokDestrCheck))
@@ -41325,6 +42849,7 @@ fn jsResetScalars3() {
   idbIsSafeInteger = 0
   idbIsInteger = 0
   idbQueueMicrotask = 0
+  idbNextTick = 0
   idbAt = 0
   idbReduceRight = 0
   idbCharAt = 0
@@ -41450,6 +42975,7 @@ fn jsResetScalars4() {
   idbSetIsDisjoint = 0
   idbPromiseWithResolvers = 0
   idbPromiseTry = 0
+  idbPromiseCapture = 0
   idbObjectGroupBy = 0
   idbMapGroupBy = 0
   idbRegExpEscape = 0
@@ -41893,7 +43419,7 @@ fn snapR(ptr:i64, len:i64) !io {
   snapBytes += len
 }
 // BEGIN GENERATED jsSnapshot tables (scripts/gen_js_snapshot.py)
-snapScalarsI := alloc(i64, 934)
+snapScalarsI := alloc(i64, 936)
 snapScalarsF := alloc(f64, 12)
 fn jsSnapScalarsI1Save() {
   snapScalarsI[0] = bpN
@@ -42977,6 +44503,8 @@ fn jsSnapScalarsI4Save() {
   snapScalarsI[556] = idbSetIsDisjoint
   snapScalarsI[557] = idbPromiseWithResolvers
   snapScalarsI[558] = idbPromiseTry
+  snapScalarsI[934] = idbPromiseCapture
+  snapScalarsI[935] = idbNextTick
   snapScalarsI[559] = idbObjectGroupBy
   snapScalarsI[560] = idbMapGroupBy
   snapScalarsI[561] = idbRegExpEscape
@@ -43149,6 +44677,8 @@ fn jsSnapScalarsI4Restore() {
   idbSetIsDisjoint = snapScalarsI[556]
   idbPromiseWithResolvers = snapScalarsI[557]
   idbPromiseTry = snapScalarsI[558]
+  idbPromiseCapture = snapScalarsI[934]
+  idbNextTick = snapScalarsI[935]
   idbObjectGroupBy = snapScalarsI[559]
   idbMapGroupBy = snapScalarsI[560]
   idbRegExpEscape = snapScalarsI[561]
