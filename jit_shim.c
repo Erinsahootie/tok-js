@@ -521,7 +521,7 @@ static void *fetch_worker(void *ud) {
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, fetch_progress);
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, slot);
         if (!has_ua)
-            curl_easy_setopt(curl, CURLOPT_USERAGENT, "tok-js/0.6.0");
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, "tok-js/0.7.0");
         if (slot->redirect_mode == 0) {
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
             curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 20L);
@@ -2063,6 +2063,331 @@ static long serve_respond(long id, const char *b, long bn,
     return send_err ? -send_err : 0;
 }
 
+
+// -- raw TCP (rounds 143/145: WebSocket client + node:net) --
+// Ops 9091..9095. Slots are listeners or connections; poll is
+// non-blocking and its JSON is cached until copied out whole
+// (same idempotent-poll pattern as spawn/serve).
+//   9091 tcp_connect b=b64(meta {host:b64,port}) ->
+//        JSON {id,localPort,remote:b64,remotePort} or {error}
+//   9092 tcp_listen  b=b64(meta {host:b64,port}) ->
+//        JSON {id,port,hostname:b64} or {error}
+//   9093 tcp_poll a=id -> JSON {none:1} |
+//        {accepted:id,remote:b64,remotePort,localPort} |
+//        {data:b64} | {eof:1} | {error:errno}
+//   9094 tcp_write a=id b=b64(data) -> bytes sent or -errno
+//   9095 tcp_close a=id b="0" close / "1" shutdown-write -> 0
+#define TOK_TCP_SLOTS 128
+typedef struct {
+    int used;
+    int is_listener;
+    int fd;
+    long port;
+    char hostname[256];
+    char *pending;
+    long pending_n;
+} tcp_slot;
+static tcp_slot tcp_slots[TOK_TCP_SLOTS];
+
+static int tcp_alloc_slot(void) {
+    for (int i = 0; i < TOK_TCP_SLOTS; i++)
+        if (!tcp_slots[i].used) return i;
+    return -1;
+}
+static void tcp_sockaddr_info(struct sockaddr_storage *ss,
+                              char *ip, long ip_cap, long *port) {
+    ip[0] = 0;
+    *port = 0;
+    if (ss->ss_family == AF_INET) {
+        struct sockaddr_in *sin = (void *)ss;
+        inet_ntop(AF_INET, &sin->sin_addr, ip, (socklen_t)ip_cap);
+        *port = ntohs(sin->sin_port);
+    } else if (ss->ss_family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (void *)ss;
+        inet_ntop(AF_INET6, &sin6->sin6_addr, ip, (socklen_t)ip_cap);
+        *port = ntohs(sin6->sin6_port);
+    }
+}
+static int tcp_parse_meta(const char *b, long bn,
+                          char **host_out, long *port_out) {
+    long meta_n = 0;
+    unsigned char *meta_raw = b64_decode(b, bn, &meta_n);
+    if (!meta_raw) return 0;
+    jread j = { (const char *)meta_raw,
+                (const char *)meta_raw + meta_n };
+    char *host_name = NULL;
+    long port = 0;
+    if (jr_expect(&j, '{')) {
+        for (;;) {
+            char *key = NULL;
+            int r = jr_key(&j, &key);
+            if (r <= 0) break;
+            if (strcmp(key, "host") == 0)
+                host_name = jr_b64_string(&j);
+            else if (strcmp(key, "port") == 0)
+                port = jr_number(&j);
+            free(key);
+        }
+    }
+    free(meta_raw);
+    *host_out = host_name;
+    *port_out = port;
+    return 1;
+}
+static long tcp_connect(const char *b, long bn, char *out, long cap) {
+    char *host_name = NULL;
+    long port = 0;
+    if (!tcp_parse_meta(b, bn, &host_name, &port) || !host_name)
+        return json_error(EINVAL, out, cap);
+    int slot_id = tcp_alloc_slot();
+    if (slot_id < 0) {
+        free(host_name);
+        return json_error(EAGAIN, out, cap);
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_str[16];
+    snprintf(port_str, sizeof port_str, "%ld", port);
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host_name, port_str, &hints, &res);
+    if (gai != 0 || !res) {
+        free(host_name);
+        if (res) freeaddrinfo(res);
+        return json_error(EADDRNOTAVAIL, out, cap);
+    }
+    int fd = -1;
+    int conn_err = ECONNREFUSED;
+    signal(SIGPIPE, SIG_IGN);
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { conn_err = errno; continue; }
+        // bounded blocking connect (~5s) via nonblocking + poll
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int r = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (r != 0 && errno == EINPROGRESS) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            int pr = poll(&pfd, 1, 5000);
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t so_len = sizeof so_err;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR,
+                               &so_err, &so_len) == 0 && so_err == 0)
+                    r = 0;
+                else {
+                    conn_err = so_err ? so_err : ECONNREFUSED;
+                    r = -1;
+                }
+            } else {
+                conn_err = ETIMEDOUT;
+                r = -1;
+            }
+        } else if (r != 0) {
+            conn_err = errno;
+        }
+        if (r == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        free(host_name);
+        return json_error(conn_err, out, cap);
+    }
+    set_nonblock_cloexec(fd);
+    struct sockaddr_storage ss;
+    socklen_t ss_len = sizeof ss;
+    char remote[128] = "";
+    long remote_port = port, local_port = 0;
+    if (getpeername(fd, (struct sockaddr *)&ss, &ss_len) == 0)
+        tcp_sockaddr_info(&ss, remote, sizeof remote, &remote_port);
+    ss_len = sizeof ss;
+    char local_ip[128] = "";
+    if (getsockname(fd, (struct sockaddr *)&ss, &ss_len) == 0)
+        tcp_sockaddr_info(&ss, local_ip, sizeof local_ip, &local_port);
+    tcp_slot *s = &tcp_slots[slot_id];
+    memset(s, 0, sizeof *s);
+    s->used = 1;
+    s->is_listener = 0;
+    s->fd = fd;
+    s->port = local_port;
+    snprintf(s->hostname, sizeof s->hostname, "%s", local_ip);
+    free(host_name);
+    hbuf hb = {0};
+    char num[128];
+    snprintf(num, sizeof num,
+             "{\"id\":%d,\"localPort\":%ld,\"localAddress\":",
+             slot_id, local_port);
+    hbuf_lit(&hb, num);
+    hbuf_b64_json(&hb, local_ip, (long)strlen(local_ip));
+    hbuf_lit(&hb, ",\"remote\":");
+    hbuf_b64_json(&hb, remote, (long)strlen(remote));
+    snprintf(num, sizeof num, ",\"remotePort\":%ld}", remote_port);
+    hbuf_lit(&hb, num);
+    return json_out(&hb, out, cap);
+}
+static long tcp_listen(const char *b, long bn, char *out, long cap) {
+    char *host_name = NULL;
+    long port = 0;
+    if (!tcp_parse_meta(b, bn, &host_name, &port))
+        return json_error(EINVAL, out, cap);
+    if (!host_name) host_name = strdup("127.0.0.1");
+    int slot_id = tcp_alloc_slot();
+    if (slot_id < 0) {
+        free(host_name);
+        return json_error(EAGAIN, out, cap);
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    char port_str[16];
+    snprintf(port_str, sizeof port_str, "%ld", port);
+    const char *node = host_name;
+    if (strcmp(host_name, "0.0.0.0") == 0 ||
+        strcmp(host_name, "::") == 0 || host_name[0] == 0)
+        node = NULL;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(node, port_str, &hints, &res);
+    if (gai != 0 || !res) {
+        free(host_name);
+        if (res) freeaddrinfo(res);
+        return json_error(EADDRNOTAVAIL, out, cap);
+    }
+    int fd = -1;
+    int bind_err = EADDRNOTAVAIL;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { bind_err = errno; continue; }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        if (ai->ai_family == AF_INET6) {
+            int v6only = 0;
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                       &v6only, sizeof v6only);
+        }
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 &&
+            listen(fd, 128) == 0)
+            break;
+        bind_err = errno;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        free(host_name);
+        return json_error(bind_err, out, cap);
+    }
+    struct sockaddr_storage ss;
+    socklen_t ss_len = sizeof ss;
+    char bound_ip[128] = "";
+    long actual_port = port;
+    if (getsockname(fd, (struct sockaddr *)&ss, &ss_len) == 0)
+        tcp_sockaddr_info(&ss, bound_ip, sizeof bound_ip, &actual_port);
+    set_nonblock_cloexec(fd);
+    signal(SIGPIPE, SIG_IGN);
+    tcp_slot *s = &tcp_slots[slot_id];
+    memset(s, 0, sizeof *s);
+    s->used = 1;
+    s->is_listener = 1;
+    s->fd = fd;
+    s->port = actual_port;
+    snprintf(s->hostname, sizeof s->hostname, "%s",
+             node ? host_name : "0.0.0.0");
+    free(host_name);
+    hbuf hb = {0};
+    char num[96];
+    snprintf(num, sizeof num, "{\"id\":%d,\"port\":%ld,\"hostname\":",
+             slot_id, actual_port);
+    hbuf_lit(&hb, num);
+    hbuf_b64_json(&hb, s->hostname, (long)strlen(s->hostname));
+    hbuf_lit(&hb, "}");
+    return json_out(&hb, out, cap);
+}
+static long tcp_poll(long id, char *out, long cap) {
+    if (id < 0 || id >= TOK_TCP_SLOTS) return -1;
+    tcp_slot *s = &tcp_slots[id];
+    if (!s->used) return -1;
+    if (s->pending) {
+        long r = host_copy_n(s->pending, s->pending_n, out, cap);
+        if (cap >= s->pending_n) {
+            free(s->pending);
+            s->pending = NULL;
+            s->pending_n = 0;
+        }
+        return r;
+    }
+    hbuf hb = {0};
+    if (s->is_listener) {
+        struct sockaddr_storage ss;
+        socklen_t ss_len = sizeof ss;
+        int fd = accept(s->fd, (struct sockaddr *)&ss, &ss_len);
+        if (fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == EINTR)
+                return host_copy_n("{\"none\":1}", 10, out, cap);
+            char num[64];
+            snprintf(num, sizeof num, "{\"error\":%d}", errno);
+            return host_copy_n(num, (long)strlen(num), out, cap);
+        }
+        int slot_id = tcp_alloc_slot();
+        if (slot_id < 0) {
+            close(fd);
+            return host_copy_n("{\"none\":1}", 10, out, cap);
+        }
+        set_nonblock_cloexec(fd);
+        char remote[128] = "";
+        long remote_port = 0;
+        tcp_sockaddr_info(&ss, remote, sizeof remote, &remote_port);
+        tcp_slot *conn = &tcp_slots[slot_id];
+        memset(conn, 0, sizeof *conn);
+        conn->used = 1;
+        conn->is_listener = 0;
+        conn->fd = fd;
+        conn->port = s->port;
+        snprintf(conn->hostname, sizeof conn->hostname, "%s",
+                 s->hostname);
+        char num[160];
+        snprintf(num, sizeof num,
+                 "{\"accepted\":%d,\"remote\":", slot_id);
+        hbuf_lit(&hb, num);
+        hbuf_b64_json(&hb, remote, (long)strlen(remote));
+        snprintf(num, sizeof num,
+                 ",\"remotePort\":%ld,\"localPort\":%ld}",
+                 remote_port, s->port);
+        hbuf_lit(&hb, num);
+    } else {
+        char chunk[65536];
+        ssize_t r = recv(s->fd, chunk, sizeof chunk, 0);
+        if (r > 0) {
+            hbuf_lit(&hb, "{\"data\":");
+            hbuf_b64_json(&hb, chunk, r);
+            hbuf_lit(&hb, "}");
+        } else if (r == 0) {
+            hbuf_lit(&hb, "{\"eof\":1}");
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK ||
+                   errno == EINTR) {
+            return host_copy_n("{\"none\":1}", 10, out, cap);
+        } else {
+            char num[64];
+            snprintf(num, sizeof num, "{\"error\":%d}", errno);
+            hbuf_lit(&hb, num);
+        }
+    }
+    s->pending = hb.p;
+    s->pending_n = hb.n;
+    long r = host_copy_n(s->pending, s->pending_n, out, cap);
+    if (cap >= s->pending_n) {
+        free(s->pending);
+        s->pending = NULL;
+        s->pending_n = 0;
+    }
+    return r;
+}
+
 // -- password hashing via dlopen'd libargon2 / libcrypt --
 // Real interoperable hashes (Bun.password defaults: argon2id
 // m=65536,t=2,p=1; bcrypt $2b$). When the library is absent the
@@ -2214,6 +2539,71 @@ static long password_verify(const char *b, long bn, const char *c,
     free(hash_str);
     free(pw);
     return result;
+}
+
+// scrypt via dlopen'd libcrypto EVP_PBE_scrypt (round 155).
+// Pure-JS scrypt is correct but far too slow in tok-js; when
+// libcrypto is absent the op returns -1 and JS falls back.
+static long scrypt_host(const char *b, long bn, const char *c, long cn,
+                        char *out, long cap) {
+    static void *crypto_lib = NULL;
+    static int crypto_tried = 0;
+    if (!crypto_tried) {
+        crypto_tried = 1;
+        crypto_lib = dlopen("libcrypto.so.3", RTLD_NOW);
+        if (!crypto_lib) crypto_lib = dlopen("libcrypto.so", RTLD_NOW);
+    }
+    if (!crypto_lib) return -1;
+    typedef int (*scrypt_fn)(const char *, size_t,
+        const unsigned char *, size_t, uint64_t, uint64_t, uint64_t,
+        uint64_t, unsigned char *, size_t);
+    scrypt_fn fn = (scrypt_fn)dlsym(crypto_lib, "EVP_PBE_scrypt");
+    if (!fn) return -1;
+    long pw_n = 0;
+    unsigned char *pw = b64_decode(b, bn, &pw_n);
+    if (!pw) return -1;
+    // meta: {"salt":"<b64>","keylen":32,"N":16384,"r":8,"p":1}
+    char salt_b64[8192];
+    salt_b64[0] = 0;
+    const char *sp = strstr(c, "\"salt\":\"");
+    if (sp) {
+        sp += 8;
+        long i = 0;
+        while (sp[i] && sp[i] != '"' && i < 8190) {
+            salt_b64[i] = sp[i]; i++;
+        }
+        salt_b64[i] = 0;
+    }
+    long salt_n = 0;
+    unsigned char *salt = b64_decode(salt_b64,
+        (long)strlen(salt_b64), &salt_n);
+    if (!salt) { free(pw); return -1; }
+    long keylen = meta_int(c, cn, "keylen", 32);
+    long N = meta_int(c, cn, "N", 16384);
+    long r = meta_int(c, cn, "r", 8);
+    long par = meta_int(c, cn, "p", 1);
+    if (keylen <= 0 || keylen > 1048576) {
+        free(pw); free(salt); return -1;
+    }
+    unsigned char *derived = malloc((size_t)keylen);
+    if (!derived) { free(pw); free(salt); return -1; }
+    uint64_t maxmem = (uint64_t)128 * (uint64_t)r *
+        ((uint64_t)N + (uint64_t)par + 2) + (64u << 20);
+    int ok = fn((const char *)pw, (size_t)pw_n, salt, (size_t)salt_n,
+        (uint64_t)N, (uint64_t)r, (uint64_t)par, maxmem,
+        derived, (size_t)keylen);
+    free(pw); free(salt);
+    if (ok != 1) { free(derived); return -2; }
+    long enc_n = 0;
+    char *enc = b64_encode(derived, keylen, &enc_n);
+    free(derived);
+    if (!enc) return -1;
+    long need = enc_n + 16;
+    if (cap < need) { free(enc); return need; }
+    long written = snprintf(out, (size_t)cap,
+        "{\"data\":\"%s\"}", enc);
+    free(enc);
+    return written;
 }
 
 static long tok_node_host_call(long op, long a, const char *b, long bn,
@@ -2922,6 +3312,49 @@ static long tok_node_host_call(long op, long a, const char *b, long bn,
         memset(slot, 0, sizeof *slot);
         return 0;
     }
+    case 9091:
+        return tcp_connect(b, bn, out, cap);
+    case 9092:
+        return tcp_listen(b, bn, out, cap);
+    case 9093:
+        return tcp_poll(a, out, cap);
+    case 9094: {
+        if (a < 0 || a >= TOK_TCP_SLOTS || !tcp_slots[a].used ||
+            tcp_slots[a].is_listener)
+            return -EINVAL;
+        long dn = 0;
+        unsigned char *data = b64_decode(b, bn, &dn);
+        if (!data) return -ENOMEM;
+        long done = 0;
+        int send_err = 0;
+        while (done < dn) {
+            ssize_t w = send(tcp_slots[a].fd, data + done,
+                             (size_t)(dn - done), MSG_NOSIGNAL);
+            if (w > 0) { done += w; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                break;
+            send_err = errno ? errno : EIO;
+            break;
+        }
+        free(data);
+        if (send_err && done == 0) return -send_err;
+        return done;
+    }
+    case 9095: {
+        if (a < 0 || a >= TOK_TCP_SLOTS || !tcp_slots[a].used)
+            return -EINVAL;
+        tcp_slot *slot = &tcp_slots[a];
+        int shutdown_write = bn > 0 && b[0] == '1';
+        if (shutdown_write && !slot->is_listener) {
+            shutdown(slot->fd, SHUT_WR);
+            return 0;
+        }
+        close(slot->fd);
+        free(slot->pending);
+        memset(slot, 0, sizeof *slot);
+        return 0;
+    }
     case 9090: {  // readfile_text: raw bytes, null on error
         char *path = path_arg(b, bn);
         if (!path) return -1;
@@ -2947,6 +3380,8 @@ static long tok_node_host_call(long op, long a, const char *b, long bn,
         return password_hash(b, bn, c, cn, out, cap);
     case 9081:
         return password_verify(b, bn, c, cn);
+    case 9096:
+        return scrypt_host(b, bn, c, cn, out, cap);
     case 9084: {
         char tmp[64];
         long n = bn < 63 ? bn : 63;

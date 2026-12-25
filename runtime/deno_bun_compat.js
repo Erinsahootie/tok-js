@@ -106,6 +106,10 @@
     rt5ActiveServers.forEach(function (rec) {
       if (rec.refd && !rec.stopped) found = true;
     });
+    if (typeof rt5ActiveTcp !== "undefined")
+      rt5ActiveTcp.forEach(function (rec) {
+        if (rec.refd && !rec.closed) found = true;
+      });
     return found;
   }
   function rt5UpdateKeepAlive() {
@@ -499,6 +503,10 @@
     rt5ActiveServers.forEach(function (rec) {
       if (servePoll(rec)) progressed = true;
     });
+    if (typeof rt5ActiveTcp !== "undefined")
+      Array.from(rt5ActiveTcp.values()).forEach(function (rec) {
+        if (tcpPoll(rec)) progressed = true;
+      });
     if (progressed) return 1;
     return rt5InnerLoopStep();
   };
@@ -2817,6 +2825,1282 @@
     spawnAndWaitSync: rt5Stub("Deno.spawnAndWaitSync (legacy)"),
     internal: {}
   };
+
+
+  // ---- raw TCP core (rounds 143/145, host ops 9091..9095) ----
+  var rt5ActiveTcp = new Map();
+  function tcpMeta(hostname, port) {
+    return bytesToB64(utf8Encode(JSON.stringify({
+      host: b64OfString(String(hostname)), port: Number(port) | 0
+    })));
+  }
+  function tcpRegister(rec) {
+    rt5ActiveTcp.set(rec.id, rec);
+    rt5UpdateKeepAlive();
+    return rec;
+  }
+  function tcpConnectCore(hostname, port) {
+    var result = nodeHostJson(9091, 0, tcpMeta(hostname, port), "");
+    if (result.error) {
+      var err = nodeError(result.error, "connect",
+        hostname + ":" + port);
+      err.address = String(hostname);
+      err.port = Number(port);
+      throw err;
+    }
+    return tcpRegister({
+      id: result.id, isListener: false, refd: true, closed: false,
+      localPort: result.localPort,
+      localAddress: stringOfB64(result.localAddress) || "127.0.0.1",
+      remoteAddress: stringOfB64(result.remote) || String(hostname),
+      remotePort: result.remotePort || Number(port),
+      writeQueue: [], onData: null, onEof: null, onError: null,
+      onAccept: null
+    });
+  }
+  function tcpListenCore(hostname, port) {
+    var result = nodeHostJson(9092, 0, tcpMeta(hostname, port), "");
+    if (result.error) {
+      var err = nodeError(result.error, "listen",
+        hostname + ":" + port);
+      err.address = String(hostname);
+      err.port = Number(port);
+      throw err;
+    }
+    return tcpRegister({
+      id: result.id, isListener: true, refd: true, closed: false,
+      port: result.port,
+      hostname: stringOfB64(result.hostname) || String(hostname),
+      writeQueue: [], onData: null, onEof: null, onError: null,
+      onAccept: null
+    });
+  }
+  function tcpFlushWrites(rec) {
+    while (rec.writeQueue.length && !rec.closed) {
+      var bytes = rec.writeQueue[0];
+      var written = host(9094, rec.id, bytesToB64(bytes), "");
+      if (written < 0) {
+        var err = nodeError(-written, "write");
+        rec.writeQueue = [];
+        if (rec.onError) rec.onError(err);
+        return false;
+      }
+      if (written === 0) return false;
+      if (written < bytes.length) {
+        rec.writeQueue[0] = bytes.slice(written);
+        return false;
+      }
+      rec.writeQueue.shift();
+    }
+    return true;
+  }
+  function tcpWriteCore(rec, bytes) {
+    if (rec.closed) return false;
+    if (bytes.length) rec.writeQueue.push(bytes.slice());
+    return tcpFlushWrites(rec);
+  }
+  function tcpCloseCore(rec, shutdownWrite) {
+    if (rec.closed) return;
+    if (shutdownWrite) {
+      tcpFlushWrites(rec);
+      host(9095, rec.id, "1", "");
+      return;
+    }
+    rec.closed = true;
+    rt5ActiveTcp.delete(rec.id);
+    host(9095, rec.id, "0", "");
+    rt5UpdateKeepAlive();
+  }
+  function tcpPoll(rec) {
+    if (rec.closed) return false;
+    var progressed = false;
+    if (rec.writeQueue.length && tcpFlushWrites(rec)) progressed = true;
+    for (var guard = 0; guard < 64; guard++) {
+      var result = nodeHostJson(9093, rec.id, "", "");
+      if (!result || result.none) break;
+      if (result.eof && rec.eofSeen) break;
+      if (result.error && rec.errorSeen) break;
+      progressed = true;
+      if (result.accepted !== undefined) {
+        var conn = tcpRegister({
+          id: result.accepted, isListener: false, refd: rec.refd,
+          closed: false, localPort: result.localPort,
+          localAddress: rec.hostname,
+          remoteAddress: stringOfB64(result.remote) || "127.0.0.1",
+          remotePort: result.remotePort || 0,
+          writeQueue: [], onData: null, onEof: null,
+          onError: null, onAccept: null
+        });
+        if (rec.onAccept) rec.onAccept(conn);
+      } else if (result.data !== undefined) {
+        var bytes = b64ToBytes(result.data);
+        if (bytes.length && rec.onData) rec.onData(bytes);
+      } else if (result.eof) {
+        if (!rec.eofSeen) {
+          rec.eofSeen = true;
+          if (rec.onEof) rec.onEof();
+        }
+        break;
+      } else if (result.error) {
+        if (!rec.errorSeen) {
+          rec.errorSeen = true;
+          if (rec.onError) rec.onError(nodeError(result.error, "read"));
+        }
+        break;
+      } else break;
+    }
+    return progressed;
+  }
+
+  // ---- node:net (round 145) ----
+  function NetSocket(options) {
+    options = options || {};
+    var self = this;
+    Duplex.call(this, {
+      destroy: function (err, callback) {
+        if (self._tcp) tcpCloseCore(self._tcp, false);
+        callback(err || null);
+      }
+    });
+    this._tcp = null;
+    this.connecting = false;
+    this.pending = true;
+    this.remoteAddress = undefined;
+    this.remotePort = undefined;
+    this.remoteFamily = undefined;
+    this.localAddress = undefined;
+    this.localPort = undefined;
+    this.localFamily = undefined;
+    this.timeout = 0;
+    this._timeoutTimer = null;
+    this._closeEmitted = false;
+    this._allowHalfOpen = !!options.allowHalfOpen;
+    this._write = function (chunk, encoding, callback) {
+      var bytes = Buffer.isBuffer(chunk) ? bufferBytes(chunk)
+        : stringToBytes(String(chunk), normalizeEncoding(encoding));
+      if (!self._tcp) { callback(new Error("Socket is closed")); return; }
+      tcpWriteCore(self._tcp, bytes);
+      callback();
+    };
+    this._final = function (callback) {
+      if (self._tcp) tcpCloseCore(self._tcp, true);
+      callback();
+    };
+    if (options.fd !== undefined)
+      throw notImplemented("net.Socket fd option");
+  }
+  var netSocketProto = Object.create(duplexProto);
+  iface("Socket", NetSocket, netSocketProto);
+  Object.setPrototypeOf(NetSocket, Duplex);
+  function socketAttachTcp(socket, rec) {
+    if (!socket._emitWrapped) {
+      socket._emitWrapped = true;
+      var originalEmit = socket.emit.bind(socket);
+      socket.emit = function (type) {
+        if (type === "close") {
+          if (socket._closeEmitted) return false;
+          if (!socket._tcpEof && !socket.destroyed &&
+              !socket._connectFailed)
+            return false;
+          socket._closeEmitted = true;
+          if (socket._tcp) tcpCloseCore(socket._tcp, false);
+          var hadError = arguments[1];
+          if (hadError === undefined)
+            hadError = !!(socket._stream && socket._stream.errored);
+          return originalEmit("close", hadError);
+        }
+        return originalEmit.apply(null, arguments);
+      };
+    }
+    socket._tcp = rec;
+    socket.connecting = false;
+    socket.pending = false;
+    socket.remoteAddress = rec.remoteAddress;
+    socket.remotePort = rec.remotePort;
+    socket.remoteFamily = rec.remoteAddress &&
+      rec.remoteAddress.indexOf(":") >= 0 ? "IPv6" : "IPv4";
+    socket.localAddress = rec.localAddress;
+    socket.localPort = rec.localPort;
+    socket.localFamily = socket.remoteFamily;
+    rec.onData = function (bytes) {
+      socketResetTimeout(socket);
+      socket.push(makeBuffer(bytes));
+    };
+    rec.onEof = function () {
+      if (socket._tcpEof) return;
+      socket._tcpEof = true;
+      socket.push(null);
+      if (!socket._allowHalfOpen && !socket.writableEnded)
+        socket.end();
+      // readable end/close emission closes the tcp record
+      // through the emit wrapper above
+    };
+    rec.onError = function (err) {
+      if (!socket.destroyed) socket.destroy(err);
+    };
+  }
+  function socketResetTimeout(socket) {
+    if (socket._timeoutTimer) {
+      clearTimer(socket._timeoutTimer);
+      socket._timeoutTimer = null;
+    }
+    if (socket.timeout > 0) {
+      socket._timeoutTimer = setTimeoutFn(function () {
+        socket.emit("timeout");
+      }, socket.timeout);
+      timeoutBrand.get(socket._timeoutTimer).refd = false;
+    }
+  }
+  defMethod(netSocketProto, "connect", function () {
+    var args = [].slice.call(arguments);
+    var callback = typeof args[args.length - 1] === "function"
+      ? args.pop() : null;
+    var options = {};
+    if (args[0] !== null && typeof args[0] === "object") options = args[0];
+    else {
+      options.port = args[0];
+      if (typeof args[1] === "string") options.host = args[1];
+    }
+    var hostName = options.host || options.hostname || "localhost";
+    var port = Number(options.port);
+    this.connecting = true;
+    var self = this;
+    queueTask(function () {
+      var rec;
+      try {
+        rec = tcpConnectCore(hostName, port);
+      } catch (err) {
+        self.connecting = false;
+        self._connectFailed = true;
+        self.emit("error", err);
+        self.emit("close", true);
+        return;
+      }
+      socketAttachTcp(self, rec);
+      socketResetTimeout(self);
+      self.emit("connect");
+      if (callback) callback();
+      self.emit("ready");
+    });
+    return this;
+  });
+  defMethod(netSocketProto, "setTimeout", function (timeout, callback) {
+    this.timeout = Number(timeout) || 0;
+    if (callback) this.once("timeout", callback);
+    socketResetTimeout(this);
+    return this;
+  });
+  defMethod(netSocketProto, "setNoDelay", function () { return this; });
+  defMethod(netSocketProto, "setKeepAlive", function () { return this; });
+  defMethod(netSocketProto, "ref", function () {
+    if (this._tcp) { this._tcp.refd = true; rt5UpdateKeepAlive(); }
+    return this;
+  });
+  defMethod(netSocketProto, "unref", function () {
+    if (this._tcp) { this._tcp.refd = false; rt5UpdateKeepAlive(); }
+    return this;
+  });
+  defMethod(netSocketProto, "hasRef", function () {
+    return !!(this._tcp && this._tcp.refd);
+  });
+  defMethod(netSocketProto, "address", function () {
+    if (!this._tcp) return {};
+    return { port: this.localPort, family: this.localFamily,
+             address: this.localAddress };
+  });
+  defMethod(netSocketProto, "destroySoon", function () {
+    this.end();
+    return this;
+  });
+  function NetServer(options, connectionListener) {
+    if (typeof options === "function") {
+      connectionListener = options;
+      options = {};
+    }
+    EventEmitter.call(this);
+    this._options = options || {};
+    this._tcp = null;
+    this.listening = false;
+    this.maxConnections = 0;
+    this._connections = new Set();
+    if (connectionListener) this.on("connection", connectionListener);
+  }
+  var netServerProto = Object.create(eventEmitterProto);
+  iface("Server", NetServer, netServerProto);
+  Object.setPrototypeOf(NetServer, EventEmitter);
+  defMethod(netServerProto, "listen", function () {
+    var args = [].slice.call(arguments);
+    var callback = typeof args[args.length - 1] === "function"
+      ? args.pop() : null;
+    var options = {};
+    if (args[0] !== null && typeof args[0] === "object") options = args[0];
+    else {
+      options.port = args[0];
+      if (typeof args[1] === "string") options.host = args[1];
+    }
+    var hostName = options.host || options.hostname || "0.0.0.0";
+    var port = options.port === undefined ? 0 : Number(options.port);
+    var self = this;
+    var rec;
+    try {
+      rec = tcpListenCore(hostName, port);
+    } catch (err) {
+      queueTask(function () { self.emit("error", err); });
+      return this;
+    }
+    this._tcp = rec;
+    this.listening = true;
+    rec.onAccept = function (connRec) {
+      var socket = new NetSocket(self._options);
+      socketAttachTcp(socket, connRec);
+      self._connections.add(socket);
+      socket.once("close", function () {
+        self._connections.delete(socket);
+      });
+      self.emit("connection", socket);
+    };
+    rec.onError = function (err) { self.emit("error", err); };
+    if (callback) queueTask(callback);
+    queueTask(function () { self.emit("listening"); });
+    return this;
+  });
+  defMethod(netServerProto, "address", function () {
+    if (!this._tcp) return null;
+    return {
+      port: this._tcp.port,
+      family: this._tcp.hostname.indexOf(":") >= 0 ? "IPv6" : "IPv4",
+      address: this._tcp.hostname
+    };
+  });
+  defMethod(netServerProto, "close", function (callback) {
+    var self = this;
+    if (this._tcp) {
+      tcpCloseCore(this._tcp, false);
+      this._tcp = null;
+    }
+    this.listening = false;
+    queueTask(function () {
+      self.emit("close");
+      if (callback) callback();
+    });
+    return this;
+  });
+  defMethod(netServerProto, "ref", function () {
+    if (this._tcp) { this._tcp.refd = true; rt5UpdateKeepAlive(); }
+    return this;
+  });
+  defMethod(netServerProto, "unref", function () {
+    if (this._tcp) { this._tcp.refd = false; rt5UpdateKeepAlive(); }
+    return this;
+  });
+  defMethod(netServerProto, "hasRef", function () {
+    return !!(this._tcp && this._tcp.refd);
+  });
+  defMethod(netServerProto, "getConnections", function (callback) {
+    var count = this._connections.size;
+    queueTask(function () { callback(null, count); });
+    return this;
+  });
+  function BlockList() { this._rules = []; }
+  var blockListProto = {};
+  iface("BlockList", BlockList, blockListProto);
+  defMethod(blockListProto, "addAddress", function (address) {
+    this._rules.push({ type: "address", address: String(address) });
+  });
+  defMethod(blockListProto, "addRange", function (start, end) {
+    this._rules.push({ type: "range", start: String(start),
+                       end: String(end) });
+  });
+  defMethod(blockListProto, "addSubnet", function (address, prefix) {
+    this._rules.push({ type: "subnet", address: String(address),
+                       prefix: Number(prefix) });
+  });
+  defMethod(blockListProto, "check", function (address) {
+    address = String(address);
+    return this._rules.some(function (rule) {
+      if (rule.type === "address") return rule.address === address;
+      return false;
+    });
+  });
+  function SocketAddress(options) {
+    options = options || {};
+    this.address = options.address || "127.0.0.1";
+    this.port = options.port || 0;
+    this.family = options.family ||
+      (this.address.indexOf(":") >= 0 ? "ipv6" : "ipv4");
+    this.flowlabel = options.flowlabel || 0;
+  }
+  var socketAddressProto = {};
+  iface("SocketAddress", SocketAddress, socketAddressProto);
+  netModule.createServer = function (options, listener) {
+    return new NetServer(options, listener);
+  };
+  netModule.connect = netModule.createConnection = function () {
+    var socket = new NetSocket();
+    return socket.connect.apply(socket, arguments);
+  };
+  netModule.Server = NetServer;
+  netModule.Socket = NetSocket;
+  netModule.BlockList = BlockList;
+  netModule.SocketAddress = SocketAddress;
+
+  // ---- WebSocket client (round 143; ws:// only, wss honest) ----
+  var webSocketBrand = new WeakMap();
+  function WebSocket(url, protocols) {
+    requireNew(this, WebSocket, "WebSocket");
+    var parsed;
+    try { parsed = new URL(String(url)); }
+    catch (e) { throw new SyntaxError("TypeError: Invalid URL"); }
+    if (parsed.protocol === "http:") parsed.protocol = "ws:";
+    else if (parsed.protocol === "https:") parsed.protocol = "wss:";
+    if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+      var err = new SyntaxError("expected a ws: or wss: url");
+      err.code = "ERR_INVALID_URL_SCHEME";
+      throw err;
+    }
+    initEventTarget(this);
+    var protocolList = protocols === undefined ? []
+      : Array.isArray(protocols) ? protocols.map(String)
+      : [String(protocols)];
+    var b = {
+      url: parsed.href, parsed: parsed, protocols: protocolList,
+      protocol: "", extensions: "", readyState: 0,
+      binaryType: "blob", tcp: null, buffer: [], fragments: [],
+      fragmentOpcode: 0, closeSent: false, closeReceived: false,
+      handshakeDone: false, key: ""
+    };
+    webSocketBrand.set(this, b);
+    var self = this;
+    queueTask(function () { webSocketConnect(self, b); });
+  }
+  var webSocketProto = Object.create(eventTargetProto);
+  iface("WebSocket", WebSocket, webSocketProto);
+  Object.setPrototypeOf(WebSocket, EventTarget);
+  ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (name, i) {
+    Object.defineProperty(WebSocket, name, { value: i, enumerable: true });
+    Object.defineProperty(webSocketProto, name,
+      { value: i, enumerable: true });
+  });
+  ["url", "protocol", "extensions", "readyState",
+   "bufferedAmount"].forEach(function (prop) {
+    defGetter(webSocketProto, prop, function () {
+      var b = brand(webSocketBrand, this, "WebSocket.prototype." + prop);
+      if (prop === "bufferedAmount") {
+        if (!b.tcp) return 0;
+        return b.tcp.writeQueue.reduce(function (n, bytes) {
+          return n + bytes.length;
+        }, 0);
+      }
+      return b[prop];
+    });
+  });
+  Object.defineProperty(webSocketProto, "binaryType", {
+    get: function () {
+      return brand(webSocketBrand, this,
+        "WebSocket.prototype.binaryType").binaryType;
+    },
+    set: function (value) {
+      var b = brand(webSocketBrand, this,
+        "WebSocket.prototype.binaryType");
+      value = String(value);
+      if (value === "blob" || value === "arraybuffer")
+        b.binaryType = value;
+    },
+    enumerable: true, configurable: true
+  });
+  ["onopen", "onmessage", "onerror", "onclose"].forEach(function (prop) {
+    defHandlerProp(webSocketProto, prop, prop.slice(2));
+  });
+  function webSocketFail(ws, b, code, reason) {
+    if (b.readyState === 3) return;
+    b.readyState = 3;
+    if (b.tcp) tcpCloseCore(b.tcp, false);
+    ws.dispatchEvent(new Event("error"));
+    ws.dispatchEvent(new CloseEvent("close", {
+      wasClean: false, code: code || 1006, reason: reason || ""
+    }));
+  }
+  function webSocketConnect(ws, b) {
+    if (b.readyState !== 0) return;
+    if (b.parsed.protocol === "wss:") {
+      webSocketFail(ws, b, 1006,
+        "wss:// is not implemented in tok-js (ws:// only)");
+      return;
+    }
+    var hostName = b.parsed.hostname;
+    var port = b.parsed.port ? Number(b.parsed.port) : 80;
+    var rec;
+    try {
+      rec = tcpConnectCore(hostName, port);
+    } catch (e) {
+      webSocketFail(ws, b, 1006, "");
+      return;
+    }
+    b.tcp = rec;
+    b.key = bytesToB64(b64ToBytes(hostRandomB64(16) || ""));
+    var path = (b.parsed.pathname || "/") + b.parsed.search;
+    var lines = [
+      "GET " + path + " HTTP/1.1",
+      "Host: " + b.parsed.host,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      "Sec-WebSocket-Key: " + b.key,
+      "Sec-WebSocket-Version: 13"
+    ];
+    if (b.protocols.length)
+      lines.push("Sec-WebSocket-Protocol: " + b.protocols.join(", "));
+    tcpWriteCore(rec, utf8Encode(lines.join("\r\n") + "\r\n\r\n"));
+    rec.onData = function (bytes) {
+      b.buffer = b.buffer.concat(bytes);
+      if (!b.handshakeDone) webSocketHandshake(ws, b);
+      else webSocketFrames(ws, b);
+    };
+    rec.onEof = function () {
+      if (b.readyState !== 3) webSocketFail(ws, b, 1006, "");
+    };
+    rec.onError = function () {
+      if (b.readyState !== 3) webSocketFail(ws, b, 1006, "");
+    };
+  }
+  function webSocketHandshake(ws, b) {
+    var text = "";
+    for (var i = 0; i < b.buffer.length; i++)
+      text += String.fromCharCode(b.buffer[i]);
+    var end = text.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    var head = text.slice(0, end);
+    b.buffer = b.buffer.slice(end + 4);
+    var statusMatch = /^HTTP\/1\.[01] (\d+)/.exec(head);
+    if (!statusMatch || statusMatch[1] !== "101") {
+      webSocketFail(ws, b, 1006, "");
+      return;
+    }
+    var acceptMatch = /sec-websocket-accept:\s*([^\r\n]+)/i.exec(head);
+    var expected = bytesToB64(sha1(utf8Encode(
+      b.key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+    if (!acceptMatch || acceptMatch[1].trim() !== expected) {
+      webSocketFail(ws, b, 1006, "");
+      return;
+    }
+    var protocolMatch = /sec-websocket-protocol:\s*([^\r\n]+)/i.exec(head);
+    if (protocolMatch) b.protocol = protocolMatch[1].trim();
+    var extMatch = /sec-websocket-extensions:\s*([^\r\n]+)/i.exec(head);
+    if (extMatch) b.extensions = extMatch[1].trim();
+    b.handshakeDone = true;
+    b.readyState = 1;
+    ws.dispatchEvent(new Event("open"));
+    if (b.buffer.length) webSocketFrames(ws, b);
+  }
+  function webSocketSendFrame(b, opcode, payload) {
+    if (!b.tcp || b.tcp.closed) return;
+    var mask = b64ToBytes(hostRandomB64(4) || "");
+    while (mask.length < 4) mask.push(0);
+    var header = [0x80 | opcode];
+    var len = payload.length;
+    if (len < 126) header.push(0x80 | len);
+    else if (len <= 65535) {
+      header.push(0x80 | 126, (len >> 8) & 255, len & 255);
+    } else {
+      header.push(0x80 | 127, 0, 0, 0, 0,
+        (len >>> 24) & 255, (len >>> 16) & 255,
+        (len >>> 8) & 255, len & 255);
+    }
+    var masked = payload.map(function (byte, i) {
+      return byte ^ mask[i % 4];
+    });
+    tcpWriteCore(b.tcp, header.concat(mask, masked));
+  }
+  function webSocketFrames(ws, b) {
+    while (true) {
+      if (b.buffer.length < 2) return;
+      var fin = (b.buffer[0] & 0x80) !== 0;
+      var opcode = b.buffer[0] & 0x0f;
+      var masked = (b.buffer[1] & 0x80) !== 0;
+      var len = b.buffer[1] & 0x7f;
+      var offset = 2;
+      if (len === 126) {
+        if (b.buffer.length < offset + 2) return;
+        len = (b.buffer[offset] << 8) | b.buffer[offset + 1];
+        offset += 2;
+      } else if (len === 127) {
+        if (b.buffer.length < offset + 8) return;
+        len = 0;
+        for (var i = 0; i < 8; i++)
+          len = len * 256 + b.buffer[offset + i];
+        offset += 8;
+      }
+      var mask = null;
+      if (masked) {
+        if (b.buffer.length < offset + 4) return;
+        mask = b.buffer.slice(offset, offset + 4);
+        offset += 4;
+      }
+      if (b.buffer.length < offset + len) return;
+      var payload = b.buffer.slice(offset, offset + len);
+      b.buffer = b.buffer.slice(offset + len);
+      if (mask)
+        payload = payload.map(function (byte, i2) {
+          return byte ^ mask[i2 % 4];
+        });
+      if (opcode === 9) {
+        webSocketSendFrame(b, 10, payload);
+        continue;
+      }
+      if (opcode === 10) continue;
+      if (opcode === 8) {
+        var code = payload.length >= 2
+          ? (payload[0] << 8) | payload[1] : 1005;
+        var reason = payload.length > 2
+          ? utf8Decode(payload.slice(2), false, false, false).text : "";
+        b.closeReceived = true;
+        if (!b.closeSent) {
+          b.closeSent = true;
+          webSocketSendFrame(b, 8, payload);
+        }
+        b.readyState = 3;
+        if (b.tcp) tcpCloseCore(b.tcp, false);
+        ws.dispatchEvent(new CloseEvent("close", {
+          wasClean: true, code: code, reason: reason
+        }));
+        return;
+      }
+      if (opcode === 1 || opcode === 2) {
+        b.fragmentOpcode = opcode;
+        b.fragments = [payload];
+      } else if (opcode === 0) {
+        b.fragments.push(payload);
+      } else {
+        webSocketFail(ws, b, 1002, "");
+        return;
+      }
+      if (!fin) continue;
+      var all = [];
+      b.fragments.forEach(function (part) { all = all.concat(part); });
+      b.fragments = [];
+      var data;
+      if (b.fragmentOpcode === 1) {
+        data = utf8Decode(all, false, false, false).text;
+      } else if (b.binaryType === "arraybuffer") {
+        data = bufferFromBytes(all);
+      } else {
+        data = new Blob([bufferFromBytes(all)]);
+      }
+      ws.dispatchEvent(new MessageEvent("message", { data: data }));
+    }
+  }
+  defMethod(webSocketProto, "send", function (data) {
+    var b = brand(webSocketBrand, this, "WebSocket.prototype.send");
+    if (b.readyState === 0)
+      throw new DOMException(
+        "WebSocket is still in CONNECTING state", "InvalidStateError");
+    if (b.readyState !== 1) return;
+    if (typeof data === "string") {
+      webSocketSendFrame(b, 1, utf8Encode(data));
+    } else if (blobBrand.has(data)) {
+      webSocketSendFrame(b, 2, blobBrand.get(data).bytes.slice());
+    } else {
+      webSocketSendFrame(b, 2, toBytes(data, "WebSocket send data"));
+    }
+  });
+  defMethod(webSocketProto, "close", function (code, reason) {
+    var b = brand(webSocketBrand, this, "WebSocket.prototype.close");
+    if (code !== undefined) {
+      code = Number(code);
+      if (code !== 1000 && (code < 3000 || code > 4999))
+        throw new DOMException(
+          "The code must be either 1000, or between 3000 and 4999",
+          "InvalidAccessError");
+    }
+    if (b.readyState === 3 || b.readyState === 2) return;
+    if (b.readyState === 0) {
+      b.readyState = 3;
+      if (b.tcp) tcpCloseCore(b.tcp, false);
+      var self = this;
+      queueTask(function () {
+        self.dispatchEvent(new CloseEvent("close", {
+          wasClean: false, code: 1006, reason: ""
+        }));
+      });
+      return;
+    }
+    b.readyState = 2;
+    b.closeSent = true;
+    var payload = [];
+    if (code !== undefined) {
+      payload.push((code >> 8) & 255, code & 255);
+      if (reason !== undefined)
+        payload = payload.concat(utf8Encode(String(reason)));
+    }
+    webSocketSendFrame(b, 8, payload);
+  });
+  defGlobal("WebSocket", WebSocket, false);
+
+  // ---- node:http server (round 144, over serveCore) ----
+  function HttpServer(handler) {
+    EventEmitter.call(this);
+    this._handler = handler || null;
+    this._serveRec = null;
+    this.listening = false;
+    this.headersTimeout = 60000;
+    this.requestTimeout = 300000;
+    this.timeout = 0;
+    this.keepAliveTimeout = 5000;
+    this.maxHeadersCount = null;
+    if (handler) this.on("request", handler);
+  }
+  var httpServerProto = Object.create(eventEmitterProto);
+  iface("Server", HttpServer, httpServerProto);
+  Object.setPrototypeOf(HttpServer, EventEmitter);
+  function httpServerRequest(request, info) {
+    var req = new Readable();
+    var rb = requestBrand.get(request);
+    var url = new URL(request.url);
+    req.method = request.method;
+    req.url = url.pathname + url.search;
+    req.httpVersion = "1.1";
+    req.httpVersionMajor = 1;
+    req.httpVersionMinor = 1;
+    req.headers = {};
+    req.rawHeaders = [];
+    headersBrand.get(rb.headers).list.forEach(function (pair) {
+      var name = pair[0].toLowerCase();
+      if (req.headers[name] !== undefined)
+        req.headers[name] += ", " + pair[1];
+      else req.headers[name] = pair[1];
+      req.rawHeaders.push(pair[0], pair[1]);
+    });
+    req.socket = {
+      remoteAddress: info && info.remoteAddr
+        ? info.remoteAddr.hostname : "127.0.0.1",
+      remotePort: info && info.remoteAddr ? info.remoteAddr.port : 0,
+      encrypted: false
+    };
+    req.connection = req.socket;
+    req.complete = true;
+    if (rb.bodyBytes && rb.bodyBytes.length)
+      req.push(makeBuffer(rb.bodyBytes.slice()));
+    req.push(null);
+    return req;
+  }
+  function httpServerResponse(resolveResponse) {
+    var chunks = [];
+    var res = new Writable({
+      write: function (chunk, encoding, callback) {
+        chunks.push(Buffer.isBuffer(chunk) ? bufferBytes(chunk)
+          : stringToBytes(String(chunk), normalizeEncoding(encoding)));
+        callback();
+      },
+      final: function (callback) {
+        var all = [];
+        chunks.forEach(function (c) { all = all.concat(c); });
+        var headers = new Headers();
+        Object.keys(res._headers).forEach(function (name) {
+          var value = res._headers[name];
+          if (Array.isArray(value))
+            value.forEach(function (v) { headers.append(name, v); });
+          else headers.set(name, value);
+        });
+        resolveResponse(new Response(
+          all.length ? bufferFromBytes(all) : null, {
+            status: res.statusCode,
+            statusText: res.statusMessage || "",
+            headers: headers
+          }));
+        callback();
+      }
+    });
+    res.statusCode = 200;
+    res.statusMessage = undefined;
+    res._headers = {};
+    res.headersSent = false;
+    res.setHeader = function (name, value) {
+      res._headers[String(name).toLowerCase()] = value;
+      return res;
+    };
+    res.getHeader = function (name) {
+      return res._headers[String(name).toLowerCase()];
+    };
+    res.getHeaders = function () {
+      return Object.assign({}, res._headers);
+    };
+    res.getHeaderNames = function () {
+      return Object.keys(res._headers);
+    };
+    res.hasHeader = function (name) {
+      return String(name).toLowerCase() in res._headers;
+    };
+    res.removeHeader = function (name) {
+      delete res._headers[String(name).toLowerCase()];
+    };
+    res.writeHead = function (statusCode, statusMessage, headers) {
+      if (statusMessage !== null &&
+          typeof statusMessage === "object") {
+        headers = statusMessage;
+        statusMessage = undefined;
+      }
+      res.statusCode = statusCode;
+      if (statusMessage !== undefined)
+        res.statusMessage = String(statusMessage);
+      if (headers)
+        Object.keys(headers).forEach(function (name) {
+          res.setHeader(name, headers[name]);
+        });
+      res.headersSent = true;
+      return res;
+    };
+    res.flushHeaders = function () { res.headersSent = true; };
+    res.writeContinue = function () {};
+    return res;
+  }
+  defMethod(httpServerProto, "listen", function () {
+    var args = [].slice.call(arguments);
+    var callback = typeof args[args.length - 1] === "function"
+      ? args.pop() : null;
+    var options = {};
+    if (args[0] !== null && typeof args[0] === "object") options = args[0];
+    else {
+      options.port = args[0];
+      if (typeof args[1] === "string") options.host = args[1];
+    }
+    var self = this;
+    var rec;
+    try {
+      rec = serveCore({
+        hostname: options.host || options.hostname || "0.0.0.0",
+        port: options.port === undefined ? 0 : Number(options.port)
+      }, function (request, info) {
+        return new Promise(function (resolve) {
+          var req = httpServerRequest(request, info);
+          var res = httpServerResponse(resolve);
+          try {
+            self.emit("request", req, res);
+          } catch (e) {
+            if (!res.writableEnded) {
+              res.statusCode = 500;
+              res.end("Internal Server Error");
+            }
+          }
+        });
+      }, "node");
+    } catch (err) {
+      queueTask(function () { self.emit("error", err); });
+      return this;
+    }
+    this._serveRec = rec;
+    this.listening = true;
+    if (callback) queueTask(callback);
+    queueTask(function () { self.emit("listening"); });
+    return this;
+  });
+  defMethod(httpServerProto, "address", function () {
+    if (!this._serveRec) return null;
+    return {
+      port: this._serveRec.port,
+      family: this._serveRec.hostname.indexOf(":") >= 0
+        ? "IPv6" : "IPv4",
+      address: this._serveRec.hostname
+    };
+  });
+  defMethod(httpServerProto, "close", function (callback) {
+    var self = this;
+    if (this._serveRec) {
+      serveStop(this._serveRec);
+      this._serveRec = null;
+    }
+    this.listening = false;
+    queueTask(function () {
+      self.emit("close");
+      if (callback) callback();
+    });
+    return this;
+  });
+  defMethod(httpServerProto, "ref", function () {
+    if (this._serveRec) {
+      this._serveRec.refd = true;
+      rt5UpdateKeepAlive();
+    }
+    return this;
+  });
+  defMethod(httpServerProto, "unref", function () {
+    if (this._serveRec) {
+      this._serveRec.refd = false;
+      rt5UpdateKeepAlive();
+    }
+    return this;
+  });
+  defMethod(httpServerProto, "hasRef", function () {
+    return !!(this._serveRec && this._serveRec.refd);
+  });
+  defMethod(httpServerProto, "setTimeout", function (timeout, callback) {
+    this.timeout = Number(timeout) || 0;
+    if (callback) this.once("timeout", callback);
+    return this;
+  });
+  function HttpAgent(options) {
+    options = options || {};
+    this.maxSockets = options.maxSockets || Infinity;
+    this.maxFreeSockets = options.maxFreeSockets || 256;
+    this.sockets = {};
+    this.freeSockets = {};
+    this.requests = {};
+    this.keepAlive = !!options.keepAlive;
+  }
+  var httpAgentProto = {};
+  iface("Agent", HttpAgent, httpAgentProto);
+  defMethod(httpAgentProto, "destroy", function () {});
+  httpModule.createServer = function (options, handler) {
+    if (typeof options === "function") {
+      handler = options;
+      options = {};
+    }
+    return new HttpServer(handler);
+  };
+  httpModule.Server = HttpServer;
+  httpModule.Agent = HttpAgent;
+  httpModule.globalAgent = new HttpAgent();
+
+  // ---- node:child_process (round 146, over spawnCore) ----
+  function ChildProcess() {
+    EventEmitter.call(this);
+    this.pid = undefined;
+    this.exitCode = null;
+    this.signalCode = null;
+    this.killed = false;
+    this.spawnfile = undefined;
+    this.spawnargs = [];
+    this.connected = false;
+    this.stdin = null;
+    this.stdout = null;
+    this.stderr = null;
+    this.stdio = [null, null, null];
+    this._spawnRec = null;
+  }
+  var childProcessProto = Object.create(eventEmitterProto);
+  iface("ChildProcess", ChildProcess, childProcessProto);
+  Object.setPrototypeOf(ChildProcess, EventEmitter);
+  defMethod(childProcessProto, "kill", function (signal) {
+    if (!this._spawnRec || this._spawnRec.exited) return false;
+    this.killed = true;
+    return spawnKill(this._spawnRec,
+      signal === undefined ? 15 : signalNumber(signal));
+  });
+  defMethod(childProcessProto, "ref", function () {
+    if (this._spawnRec) {
+      this._spawnRec.refd = true;
+      rt5UpdateKeepAlive();
+    }
+    return this;
+  });
+  defMethod(childProcessProto, "unref", function () {
+    if (this._spawnRec) {
+      this._spawnRec.refd = false;
+      rt5UpdateKeepAlive();
+    }
+    return this;
+  });
+  defMethod(childProcessProto, "disconnect", function () {
+    throw notImplemented("child_process IPC disconnect");
+  });
+  defMethod(childProcessProto, "send", function () {
+    throw notImplemented("child_process IPC send");
+  });
+  function childStdioMode(value, fallback) {
+    if (value === undefined) return fallback;
+    if (value === "pipe") return "pipe";
+    if (value === "inherit") return "inherit";
+    if (value === "ignore") return "ignore";
+    return fallback;
+  }
+  function spawnChild(command, args, options) {
+    args = args || [];
+    options = options || {};
+    var child = new ChildProcess();
+    var cmd;
+    if (options.shell) {
+      var shell = typeof options.shell === "string"
+        ? options.shell : "/bin/sh";
+      var commandLine = [String(command)].concat(args.map(String))
+        .join(" ");
+      cmd = [shell, "-c", commandLine];
+    } else {
+      cmd = [String(command)].concat(args.map(String));
+    }
+    child.spawnfile = cmd[0];
+    child.spawnargs = cmd.slice();
+    var stdio = options.stdio || "pipe";
+    var modes;
+    if (Array.isArray(stdio)) {
+      modes = [childStdioMode(stdio[0], "pipe"),
+               childStdioMode(stdio[1], "pipe"),
+               childStdioMode(stdio[2], "pipe")];
+    } else {
+      var mode = childStdioMode(stdio, "pipe");
+      modes = [mode, mode, mode];
+    }
+    var rec;
+    try {
+      rec = spawnCore(cmd, {
+        cwd: options.cwd,
+        env: options.env,
+        stdin: modes[0], stdout: modes[1], stderr: modes[2],
+        timeout: options.timeout,
+        signal: options.signal
+      });
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        err.syscall = "spawn " + cmd;
+        err.path = cmd;
+        err.spawnargs = args;
+      }
+      child.stdout = modes[1] === "pipe" ? new Readable() : null;
+      child.stderr = modes[2] === "pipe" ? new Readable() : null;
+      child.stdin = modes[0] === "pipe"
+        ? new Writable({ write: function (c, e, cb) { cb(); } }) : null;
+      child.stdio = [child.stdin, child.stdout, child.stderr];
+      if (child.stdout) child.stdout.push(null);
+      if (child.stderr) child.stderr.push(null);
+      queueTask(function () {
+        child.emit("error", err);
+        child.emit("close", -2, null);
+      });
+      return child;
+    }
+    child._spawnRec = rec;
+    child.pid = rec.pid || undefined;
+    if (options.detached) rec.refd = false;
+    var outOffset = 0, errOffset = 0;
+    var stdout = modes[1] === "pipe" ? new Readable() : null;
+    var stderr = modes[2] === "pipe" ? new Readable() : null;
+    var stdin = modes[0] === "pipe" ? new Writable({
+      write: function (chunk, encoding, callback) {
+        try {
+          spawnWriteStdin(rec, Buffer.isBuffer(chunk)
+            ? bufferBytes(chunk)
+            : stringToBytes(String(chunk),
+                normalizeEncoding(encoding)));
+          callback();
+        } catch (e) { callback(e); }
+      },
+      final: function (callback) {
+        spawnCloseStdin(rec);
+        callback();
+      }
+    }) : null;
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = stderr;
+    child.stdio = [stdin, stdout, stderr];
+    var closeEmitted = false;
+    function drain() {
+      if (stdout && rec.stdoutBytes.length > outOffset) {
+        stdout.push(makeBuffer(
+          rec.stdoutBytes.slice(outOffset)));
+        outOffset = rec.stdoutBytes.length;
+      }
+      if (stderr && rec.stderrBytes.length > errOffset) {
+        stderr.push(makeBuffer(
+          rec.stderrBytes.slice(errOffset)));
+        errOffset = rec.stderrBytes.length;
+      }
+      if (rec.exited && !closeEmitted) {
+        closeEmitted = true;
+        child.exitCode = rec.signal ? null : rec.code;
+        child.signalCode = rec.signal || null;
+        if (stdout) stdout.push(null);
+        if (stderr) stderr.push(null);
+        queueTask(function () {
+          child.emit("exit", child.exitCode, child.signalCode);
+          child.emit("close", child.exitCode, child.signalCode);
+        });
+      } else if (!rec.exited) {
+        rec.listeners.push(drain);
+      }
+    }
+    rec.listeners.push(drain);
+    drain();
+    queueTask(function () {
+      child.pid = rec.pid || child.pid;
+      child.emit("spawn");
+    });
+    if (options.input !== undefined && stdin) {
+      stdin.end(options.input);
+    } else if (stdin && options.input === undefined &&
+               modes[0] === "pipe" && options._closeStdin) {
+      stdin.end();
+    }
+    rt5UpdateKeepAlive();
+    return child;
+  }
+  function collectChild(child, options, callback, commandForError) {
+    var encoding = options.encoding === undefined
+      ? "utf8" : options.encoding;
+    var maxBuffer = options.maxBuffer || 1024 * 1024;
+    var stdoutChunks = [], stderrChunks = [];
+    var stdoutLen = 0, stderrLen = 0;
+    var settled = false;
+    function finish(error, code, signal) {
+      if (settled) return;
+      settled = true;
+      var stdout = Buffer.concat(stdoutChunks);
+      var stderr = Buffer.concat(stderrChunks);
+      if (encoding) {
+        stdout = stdout.toString(encoding);
+        stderr = stderr.toString(encoding);
+      }
+      if (!error && code !== 0) {
+        error = new Error("Command failed: " + commandForError +
+          (stderr ? "\n" + stderr : ""));
+        error.code = code;
+        error.signal = signal;
+        error.cmd = commandForError;
+      } else if (error && error.code === undefined) {
+        error.cmd = commandForError;
+      }
+      callback(error || null, stdout, stderr);
+    }
+    if (child.stdout) child.stdout.on("data", function (chunk) {
+      stdoutChunks.push(chunk);
+      stdoutLen += chunk.length;
+      if (stdoutLen > maxBuffer) child.kill();
+    });
+    if (child.stderr) child.stderr.on("data", function (chunk) {
+      stderrChunks.push(chunk);
+      stderrLen += chunk.length;
+      if (stderrLen > maxBuffer) child.kill();
+    });
+    child.once("error", function (err) { finish(err, null, null); });
+    child.once("close", function (code, signal) {
+      finish(null, code, signal);
+    });
+    return child;
+  }
+  function execChild(command, options, callback) {
+    if (typeof options === "function") {
+      callback = options;
+      options = {};
+    }
+    options = options || {};
+    var shell = options.shell || "/bin/sh";
+    var child = spawnChild(shell, ["-c", String(command)],
+      Object.assign({}, options, { shell: false, _closeStdin: true }));
+    return collectChild(child, options, callback, String(command));
+  }
+  function execFileChild(file, args, options, callback) {
+    if (typeof args === "function") {
+      callback = args; args = []; options = {};
+    } else if (typeof options === "function") {
+      callback = options; options = {};
+    }
+    options = options || {};
+    var child = spawnChild(file, args || [],
+      Object.assign({}, options, { _closeStdin: true }));
+    return collectChild(child, options, callback,
+      [String(file)].concat(args || []).join(" "));
+  }
+  function spawnSyncChild(command, args, options) {
+    args = args || [];
+    options = options || {};
+    var cmd;
+    if (options.shell) {
+      var shell = typeof options.shell === "string"
+        ? options.shell : "/bin/sh";
+      cmd = [shell, "-c",
+        [String(command)].concat(args.map(String)).join(" ")];
+    } else {
+      cmd = [String(command)].concat(args.map(String));
+    }
+    var stdio = options.stdio || "pipe";
+    var modes;
+    if (Array.isArray(stdio)) {
+      modes = [childStdioMode(stdio[0], "pipe"),
+               childStdioMode(stdio[1], "pipe"),
+               childStdioMode(stdio[2], "pipe")];
+    } else {
+      var mode = childStdioMode(stdio, "pipe");
+      modes = [mode, mode, mode];
+    }
+    var rec;
+    try {
+      rec = spawnSyncCore(cmd, {
+        cwd: options.cwd, env: options.env,
+        stdin: options.input !== undefined ? options.input : modes[0],
+        stdout: modes[1], stderr: modes[2],
+        timeout: options.timeout
+      });
+    } catch (err) {
+      return {
+        pid: 0, output: [null, null, null], stdout: null,
+        stderr: null, status: null, signal: null, error: err
+      };
+    }
+    var stdout = modes[1] === "pipe"
+      ? makeBuffer(rec.stdoutBytes) : null;
+    var stderr = modes[2] === "pipe"
+      ? makeBuffer(rec.stderrBytes) : null;
+    if (options.encoding) {
+      if (stdout) stdout = stdout.toString(options.encoding);
+      if (stderr) stderr = stderr.toString(options.encoding);
+    }
+    return {
+      pid: rec.pid,
+      output: [null, stdout, stderr],
+      stdout: stdout, stderr: stderr,
+      status: rec.signal ? null : rec.code,
+      signal: rec.signal || null,
+      error: undefined
+    };
+  }
+  childProcessModule.spawn = spawnChild;
+  childProcessModule.exec = execChild;
+  childProcessModule.execFile = execFileChild;
+  childProcessModule.fork = function (modulePath, args, options) {
+    if (args && !Array.isArray(args)) {
+      options = args;
+      args = [];
+    }
+    return spawnChild(processObj.execPath,
+      [String(modulePath)].concat(args || []), options || {});
+  };
+  childProcessModule.spawnSync = spawnSyncChild;
+  childProcessModule.execSync = function (command, options) {
+    options = options || {};
+    var result = spawnSyncChild(options.shell || "/bin/sh",
+      ["-c", String(command)],
+      Object.assign({}, options, { shell: false }));
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      var err = new Error("Command failed: " + command);
+      err.status = result.status;
+      err.signal = result.signal;
+      err.stdout = result.stdout;
+      err.stderr = result.stderr;
+      err.pid = result.pid;
+      err.output = result.output;
+      throw err;
+    }
+    return result.stdout;
+  };
+  childProcessModule.execFileSync = function (file, args, options) {
+    if (args && !Array.isArray(args)) {
+      options = args;
+      args = [];
+    }
+    options = options || {};
+    var result = spawnSyncChild(file, args || [], options);
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      var err = new Error("Command failed: " + file);
+      err.status = result.status;
+      err.signal = result.signal;
+      err.stdout = result.stdout;
+      err.stderr = result.stderr;
+      err.pid = result.pid;
+      err.output = result.output;
+      throw err;
+    }
+    return result.stdout;
+  };
+  childProcessModule.ChildProcess = ChildProcess;
 
   // ---- install globals (CLI only) ----
   defGlobal("Bun", bunObj, true);

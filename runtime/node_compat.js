@@ -213,6 +213,11 @@
     var events = eeEvents(this);
     var list = events[type];
     var args = [].slice.call(arguments, 1);
+    if (type === "error" && events[Symbol.for("events.errorMonitor")]) {
+      var monitors = events[Symbol.for("events.errorMonitor")].slice();
+      for (var mi = 0; mi < monitors.length; mi++)
+        monitors[mi].apply(this, args);
+    }
     if (!list || !list.length) {
       if (type === "error") {
         var err = args[0];
@@ -226,8 +231,19 @@
       return false;
     }
     var copy = list.slice();
-    for (var i = 0; i < copy.length; i++)
-      copy[i].apply(this, args);
+    for (var i = 0; i < copy.length; i++) {
+      var result = copy[i].apply(this, args);
+      if (result && typeof result.then === "function" &&
+          (this.captureRejections || captureRejectionsValue)) {
+        var self = this;
+        result.then(undefined, function (err) {
+          var handler = self[Symbol.for("nodejs.rejection")];
+          if (typeof handler === "function")
+            handler.apply(self, [err, type].concat(args));
+          else self.emit("error", err);
+        });
+      }
+    }
     return true;
   });
   defMethod(eventEmitterProto, "listeners", function (type) {
@@ -291,6 +307,7 @@
     });
   }
   EventEmitter.once = eeOncePromise;
+  var captureRejectionsValue = false;
 
   // ---- Buffer ----
   // Buffer instances are Uint8Array views (prelude proxy) with
@@ -1704,6 +1721,11 @@
     }
   };
 
+  function Stream() { return Readable.apply(this, arguments); }
+  Object.assign(Stream, streamModule);
+  Stream.Stream = Stream;
+  streamModule = Stream;
+
   // ---- setImmediate / clearImmediate ----
   var immediates = [];
   var nextImmediateId = 1;
@@ -1921,10 +1943,12 @@
     if (typeof callback !== "function")
       throw invalidArgType("callback", "function", callback);
     var args = [].slice.call(arguments, 1);
-    // Microtask queue: runs before timers/immediates, but a
-    // promise reaction queued earlier in the same task can run
-    // first (Node drains nextTick first) -- documented partial.
-    queueMicrotask(function () { callback.apply(null, args); });
+    // Engine nextTick queue drains before promise microtasks,
+    // matching Node ordering within and across tasks.
+    if (typeof queueNextTickFn === "function")
+      queueNextTickFn.apply(null, [callback].concat(args));
+    else
+      queueMicrotask(function () { callback.apply(null, args); });
   };
   processObj.hrtime = function (previous) {
     var ns = host(9014, 0);
@@ -2034,6 +2058,109 @@
   processObj.disconnect = undefined;
   processObj.report = {
     getReport: function () { throw notImplemented("process.report"); }
+  };
+  processObj.sourceMapsEnabled = false;
+  processObj.setSourceMapsEnabled = function (value) {
+    processObj.sourceMapsEnabled = !!value;
+  };
+  processObj.allowedNodeEnvironmentFlags = new Set([
+    "--trace-warnings", "--trace-deprecation", "--no-deprecation",
+    "--throw-deprecation", "--pending-deprecation", "--trace-uncaught",
+    "--trace-sync-io", "--trace-event-categories", "--trace-events-enabled",
+    "--use-system-ca", "--experimental-vm-modules",
+    "--experimental-fetch", "--enable-source-maps", "--no-warnings",
+    "--max-old-space-size", "--max-semi-space-size", "--stack-trace-limit",
+    "--conditions", "--input-type", "--eval", "--print", "--check",
+    "--require", "--import", "--loader", "--experimental-loader",
+    "--inspect", "--inspect-brk", "--inspect-port", "--title",
+    "--unhandled-rejections", "--abort-on-uncaught-exception",
+    "--preserve-symlinks", "--preserve-symlinks-main",
+    "--experimental-specifier-resolution", "--experimental-json-modules",
+    "--experimental-wasm-modules", "--experimental-top-level-await",
+    "--experimental-repl-await", "--experimental-modules",
+    "--experimental-policy", "--experimental-permission",
+    "--experimental-test-coverage", "--test", "--watch", "--watch-path",
+    "--env-file", "--env-file-if-exists", "--experimental-strip-types",
+    "--experimental-transform-types", "--experimental-sqlite",
+    "--experimental-ffi", "--experimental-vfs", "--tls-min-v1.0",
+    "--tls-min-v1.1", "--tls-min-v1.2", "--tls-min-v1.3",
+    "--tls-max-v1.2", "--tls-max-v1.3", "--tls-cipher-list",
+    "--use-openssl-ca", "--use-bundled-ca", "--openssl-config",
+    "--secure-heap", "--secure-heap-min", "--zero-fill-buffers",
+    "--disable-proto", "--frozen-intrinsics", "--node-memory-debug",
+    "--perf-basic-prof", "--perf-basic-prof-only-functions",
+    "--perf-prof", "--perf-prof-unwinding-info", "--cpu-prof",
+    "--cpu-prof-dir", "--cpu-prof-name", "--cpu-prof-interval",
+    "--heap-prof", "--heap-prof-dir", "--heap-prof-name",
+    "--heap-prof-interval", "--diagnostic-dir", "--report-uncaught-exception",
+    "--report-on-fatalerror", "--report-on-signal", "--report-signal",
+    "--report-directory", "--report-filename", "--report-compact",
+    "--report-exclude-env", "--report-exclude-network",
+    "--redirect-warnings", "--trace-env", "--trace-env-js-stack",
+    "--trace-env-native-stack", "--trace-exit", "--trace-sigint",
+    "--trace-tls", "--trace-atomics-wait", "--trace-promises",
+    "--track-heap-objects", "--allow-fs-read", "--allow-fs-write",
+    "--allow-child-process", "--allow-worker", "--allow-wasi",
+    "--allow-addons", "--deny-fs-read", "--deny-fs-write",
+    "--deny-child-process", "--deny-worker", "--deny-wasi",
+    "--deny-addons", "--permission", "--permission-audit",
+    "--experimental-permission-audit", "--no-addons",
+    "--no-experimental-fetch", "--no-experimental-websocket",
+    "--experimental-websocket", "--experimental-eventsource",
+    "--experimental-broadcast-channel", "--experimental-worker",
+    "--experimental-shadow-realm", "--experimental-import-meta-resolve",
+    "--experimental-network-imports", "--experimental-wasm-stack-switching",
+    "--experimental-detect-module", "--experimental-require-module",
+    "--experimental-amaro", "--experimental-strip-types",
+    "--no-experimental-strip-types", "--experimental-transform-types",
+    "--no-experimental-transform-types", "--experimental-vm-modules",
+    "--no-experimental-vm-modules", "--experimental-test-module-mocks",
+    "--experimental-global-navigator", "--no-experimental-global-navigator",
+    "--experimental-global-webcrypto", "--no-experimental-global-webcrypto",
+    "--experimental-navigator", "--experimental-quic",
+    "--experimental-udp", "--experimental-tcp", "--experimental-dgram",
+    "--experimental-http2", "--experimental-http3", "--experimental-tls",
+    "--experimental-dtls", "--experimental-quic-datagram",
+    "--experimental-stream-iter", "--experimental-async-iterator",
+    "--experimental-iterator-helpers", "--experimental-disposable",
+    "--experimental-temporal", "--experimental-intl",
+    "--experimental-icu", "--with-intl", "--without-intl",
+    "--icu-data-dir", "--small-icu", "--full-icu", "--system-icu",
+    "--v8-pool-size", "--v8-options", "--help", "--version",
+    "--interactive", "--eval", "--print", "--check", "--require",
+    "--import", "--loader", "--experimental-loader", "--title",
+    "--input-type", "--conditions", "--trace-warnings"
+  ]);
+  processObj.loadEnvFile = function (path) {
+    var file = path === undefined ? ".env" : String(path);
+    var text = host(9090, 0, b64OfString(file), "", true);
+    if (typeof text !== "string") {
+      var err = new Error("ENOENT: no such file or directory, open '" +
+        file + "'");
+      err.code = "ENOENT"; err.syscall = "open"; err.path = file;
+      throw err;
+    }
+    var seenInFile = Object.create(null);
+    text.split(/\r?\n/).forEach(function (line) {
+      var trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) return;
+      if (trimmed.startsWith("export ")) trimmed = trimmed.slice(7).trim();
+      var eq = trimmed.indexOf("=");
+      if (eq < 0) return;
+      var key = trimmed.slice(0, eq).trim();
+      var value = trimmed.slice(eq + 1).trim();
+      if ((value.startsWith('"') && value.endsWith('"')) ||
+          (value.startsWith("'") && value.endsWith("'")))
+        value = value.slice(1, -1);
+      if (!(key in processObj.env) || seenInFile[key])
+        processObj.env[key] = value;
+      seenInFile[key] = true;
+    });
+  };
+  processObj.getBuiltinModule = function (id) {
+    var name = String(id);
+    if (name.startsWith("node:")) name = name.slice(5);
+    return nodeBuiltins[name];
   };
   // uncaughtException / unhandledRejection interception
   nodeUncaughtHook = function (error) {
@@ -2218,7 +2345,116 @@
     TextEncoder: TextEncoder,
     TextDecoder: TextDecoder,
     isDeepStrictEqual: function (a, b) { return deepStrictEqual(a, b); },
-    parseArgs: function () { throw notImplemented("util.parseArgs"); },
+    parseArgs: function (config) {
+      config = config || {};
+      var args = config.args || processObj.argv.slice(2);
+      var options = config.options || {};
+      var values = {}, positionals = [];
+      var shortMap = {};
+      Object.keys(options).forEach(function (name) {
+        var opt = options[name] || {};
+        if (opt.short) shortMap[opt.short] = name;
+      });
+      function setValue(name, value) {
+        var opt = options[name] || {};
+        if (opt.multiple) {
+          if (!Array.isArray(values[name])) values[name] = [];
+          values[name].push(value);
+        } else values[name] = value;
+      }
+      function unknown(name) {
+        if (config.strict === false) return;
+        var err = new TypeError("Unknown option '--" + name + "'");
+        err.code = "ERR_PARSE_ARGS_UNKNOWN_OPTION";
+        throw err;
+      }
+      for (var i = 0; i < args.length; i++) {
+        var arg = String(args[i]);
+        if (arg === "--") {
+          positionals = positionals.concat(args.slice(i + 1).map(String));
+          break;
+        }
+        if (arg.startsWith("--") && arg.length > 2) {
+          var body = arg.slice(2), eq = body.indexOf("=");
+          var name = eq >= 0 ? body.slice(0, eq) : body;
+          var inline = eq >= 0 ? body.slice(eq + 1) : undefined;
+          if (!options[name]) { unknown(name); continue; }
+          if (options[name].type === "boolean") {
+            setValue(name, inline === undefined ? true
+              : inline !== "false");
+          } else {
+            var value = inline;
+            if (value === undefined) {
+              if (i + 1 >= args.length) {
+                var merr = new TypeError("Option '--" + name +
+                  "' argument missing");
+                merr.code = "ERR_PARSE_ARGS_INVALID_OPTION_VALUE";
+                throw merr;
+              }
+              value = String(args[++i]);
+            }
+            setValue(name, value);
+          }
+        } else if (arg.startsWith("-") && arg.length > 1 &&
+                   arg !== "-") {
+          var chars = arg.slice(1);
+          for (var j = 0; j < chars.length; j++) {
+            var shortName = shortMap[chars[j]];
+            if (!shortName) { unknown(chars[j]); continue; }
+            if (options[shortName].type === "boolean") {
+              setValue(shortName, true);
+            } else {
+              var rest = chars.slice(j + 1);
+              if (rest.startsWith("=")) rest = rest.slice(1);
+              if (!rest) {
+                if (i + 1 >= args.length) {
+                  var serr = new TypeError("Option '-" + chars[j] +
+                    "' argument missing");
+                  serr.code = "ERR_PARSE_ARGS_INVALID_OPTION_VALUE";
+                  throw serr;
+                }
+                rest = String(args[++i]);
+              }
+              setValue(shortName, rest);
+              break;
+            }
+          }
+        } else positionals.push(arg);
+      }
+      if (positionals.length && config.allowPositionals === false) {
+        var perr = new TypeError("Unexpected positional argument '" +
+          positionals[0] + "'");
+        perr.code = "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL";
+        throw perr;
+      }
+      Object.keys(options).forEach(function (name) {
+        if (options[name].default !== undefined &&
+            !(name in values))
+          values[name] = options[name].default;
+      });
+      return { values: values, positionals: positionals };
+    },
+    getCallSites: function (frameCount) {
+      var count = frameCount === undefined ? 10 : Number(frameCount);
+      var stack = "";
+      try { throw new Error(); } catch (e) { stack = e.stack || ""; }
+      var lines = String(stack).split("\n").slice(1);
+      var sites = [];
+      for (var i = 0; i < lines.length && sites.length < count; i++) {
+        var line = lines[i].trim();
+        var match = line.match(/^(?:at\s+)?([^\s(]+)?\s*\(?([^:()]+):(\d+)(?::(\d+))?\)?$/);
+        sites.push({
+          functionName: match && match[1] ? match[1] : "",
+          scriptName: match && match[2] ? match[2] : "tok-js",
+          lineNumber: match ? Number(match[3]) : 1,
+          columnNumber: match && match[4] ? Number(match[4]) : 1
+        });
+      }
+      while (sites.length < count)
+        sites.push({ functionName: "", scriptName: "tok-js",
+                     lineNumber: 1, columnNumber: 1 });
+      return sites;
+    },
     styleText: function (format, text) { return String(text); },
     stripVTControlCharacters: function (str) {
       return String(str).replace(/\x1b\[[0-9;]*m/g, "");
@@ -3311,8 +3547,13 @@
       };
     },
     resolve: function (from, to) { return new URL(to, from).href; },
-    domainToASCII: function (domain) { return String(domain); },
-    domainToUnicode: function (domain) { return String(domain); },
+    domainToASCII: function (domain) {
+      var ascii = domainToASCII(String(domain));
+      return ascii === null ? "" : ascii;
+    },
+    domainToUnicode: function (domain) {
+      return domainToUnicodeInternal(String(domain));
+    },
     Url: URL
   };
 
@@ -4466,6 +4707,209 @@
     }
     return out.slice(0, keylen);
   }
+  function scryptBytes(password, salt, keylen, options) {
+    options = options || {};
+    var N = options.N || 16384, r = options.r || 8, p = options.p || 1;
+    if (N <= 1 || (N & (N - 1)) !== 0) {
+      var err = new RangeError("Invalid scrypt params");
+      err.code = "ERR_CRYPTO_INVALID_SCRYPT_PARAMS";
+      throw err;
+    }
+    var pw = cryptoDataBytes(password, undefined, "password");
+    var saltBytes = cryptoDataBytes(salt, undefined, "salt");
+    var hostResult = nodeHostJson(9096, 0, b64OfBytes(pw),
+      JSON.stringify({ salt: b64OfBytes(saltBytes), keylen: keylen,
+                       N: N, r: r, p: p }));
+    if (hostResult && hostResult.data)
+      return b64ToBytes(hostResult.data);
+    var B = pbkdf2Bytes(makeBuffer(pw), makeBuffer(saltBytes), 1, p * 128 * r, "sha256");
+    function salsa208(block) {
+      var x = new Array(16), orig = new Array(16);
+      for (var i = 0; i < 16; i++) {
+        x[i] = (block[i * 4] | (block[i * 4 + 1] << 8) |
+          (block[i * 4 + 2] << 16) | (block[i * 4 + 3] << 24)) >>> 0;
+        orig[i] = x[i];
+      }
+      function rot(v, n) { return ((v << n) | (v >>> (32 - n))) >>> 0; }
+      function qr(a, b, c, d) {
+        x[b] ^= rot((x[a] + x[d]) >>> 0, 7);
+        x[c] ^= rot((x[b] + x[a]) >>> 0, 9);
+        x[d] ^= rot((x[c] + x[b]) >>> 0, 13);
+        x[a] ^= rot((x[d] + x[c]) >>> 0, 18);
+      }
+      for (var round = 0; round < 8; round += 2) {
+        qr(0, 4, 8, 12); qr(5, 9, 13, 1); qr(10, 14, 2, 6);
+        qr(15, 3, 7, 11); qr(0, 1, 2, 3); qr(5, 6, 7, 4);
+        qr(10, 11, 8, 9); qr(15, 12, 13, 14);
+      }
+      var out = new Array(64);
+      for (var j = 0; j < 16; j++) {
+        var v = (x[j] + orig[j]) >>> 0;
+        out[j * 4] = v & 255; out[j * 4 + 1] = (v >>> 8) & 255;
+        out[j * 4 + 2] = (v >>> 16) & 255; out[j * 4 + 3] = v >>> 24;
+      }
+      return out;
+    }
+    function blockMix(block) {
+      var X = block.slice((2 * r - 1) * 64, 2 * r * 64);
+      var Y = new Array(2 * r);
+      for (var i = 0; i < 2 * r; i++) {
+        var chunk = block.slice(i * 64, (i + 1) * 64);
+        for (var j = 0; j < 64; j++) X[j] ^= chunk[j];
+        X = salsa208(X);
+        Y[i] = X.slice();
+      }
+      var out = new Array(128 * r);
+      var pos = 0;
+      for (var e = 0; e < 2 * r; e += 2)
+        for (var q = 0; q < 64; q++) out[pos++] = Y[e][q];
+      for (var o = 1; o < 2 * r; o += 2)
+        for (var q2 = 0; q2 < 64; q2++) out[pos++] = Y[o][q2];
+      return out;
+    }
+    function integerify(block) {
+      var offset = (2 * r - 1) * 64;
+      return (block[offset] | (block[offset + 1] << 8) |
+        (block[offset + 2] << 16) | (block[offset + 3] << 24)) >>> 0;
+    }
+    for (var chunkIndex = 0; chunkIndex < p; chunkIndex++) {
+      var block = B.slice(chunkIndex * 128 * r,
+        (chunkIndex + 1) * 128 * r);
+      var V = [];
+      for (var i2 = 0; i2 < N; i2++) {
+        V.push(block.slice());
+        block = blockMix(block);
+      }
+      for (var j2 = 0; j2 < N; j2++) {
+        var idx = integerify(block) % N;
+        for (var k = 0; k < block.length; k++) block[k] ^= V[idx][k];
+        block = blockMix(block);
+      }
+      for (var m = 0; m < block.length; m++)
+        B[chunkIndex * 128 * r + m] = block[m];
+    }
+    return pbkdf2Bytes(makeBuffer(pw), makeBuffer(B), 1, keylen, "sha256");
+  }
+  function makeKeyObject(bytes) {
+    var stored = bytes.slice();
+    return {
+      type: "secret",
+      symmetricKeySize: stored.length,
+      export: function () { return makeBuffer(stored.slice()); }
+    };
+  }
+  function cipherSpec(algorithm) {
+    var match = String(algorithm).toLowerCase()
+      .match(/^aes-(128|192|256)-(gcm|cbc|ctr)$/);
+    if (!match) {
+      var err = new Error("Unknown cipher");
+      err.code = "ERR_CRYPTO_UNKNOWN_CIPHER";
+      throw err;
+    }
+    return { bits: Number(match[1]), mode: match[2].toUpperCase(),
+             name: "AES-" + match[2].toUpperCase() };
+  }
+  function makeCipherObject(algorithm, key, iv, decrypt, options) {
+    var spec = cipherSpec(algorithm);
+    var keyBytes = key && key.type === "secret" && key.export
+      ? bufferBytes(key.export())
+      : cryptoDataBytes(key, undefined, "key");
+    if (keyBytes.length * 8 !== spec.bits) {
+      var kerr = new RangeError("Invalid key length");
+      kerr.code = "ERR_CRYPTO_INVALID_KEYLEN";
+      throw kerr;
+    }
+    var ivBytes = iv === null || iv === undefined ? []
+      : cryptoDataBytes(iv, undefined, "iv");
+    var chunks = [], finalized = false, aad = [], authTag = null;
+    var autoPadding = !options || options.autoPadding !== false;
+    function compute() {
+      var all = [];
+      chunks.forEach(function (c) { all = all.concat(c); });
+      if (spec.mode === "GCM") {
+        if (!decrypt) {
+          var sealed = aesEncryptDecrypt("AES-GCM",
+            { iv: makeBuffer(ivBytes),
+              additionalData: makeBuffer(aad), tagLength: 128 },
+            keyBytes, all, false);
+          authTag = sealed.slice(sealed.length - 16);
+          return sealed.slice(0, sealed.length - 16);
+        }
+        if (!authTag) {
+          var terr = new Error("Unsupported state or unable to " +
+            "authenticate data");
+          terr.code = "ERR_CRYPTO_INVALID_AUTH_TAG";
+          throw terr;
+        }
+        return aesEncryptDecrypt("AES-GCM",
+          { iv: makeBuffer(ivBytes),
+            additionalData: makeBuffer(aad), tagLength: 128 },
+          keyBytes, all.concat(authTag), true);
+      }
+      if (spec.mode === "CTR")
+        return aesEncryptDecrypt("AES-CTR",
+          { counter: makeBuffer(ivBytes), length: 128 },
+          keyBytes, all, false);
+      // CBC: aesCbcCrypt pads/unpads; honour autoPadding=false by
+      // pre-padding with a full block trick is overkill: when
+      // disabled and input is block aligned, encrypt with padding
+      // then drop the padding block (ECB-like chaining makes the
+      // first blocks identical).
+      var out = aesEncryptDecrypt("AES-CBC",
+        { iv: makeBuffer(ivBytes) }, keyBytes, all, decrypt);
+      if (!autoPadding && !decrypt && all.length % 16 === 0 &&
+          all.length > 0)
+        out = out.slice(0, all.length);
+      return out;
+    }
+    var obj = new Transform({
+      transform: function (chunk, encoding, callback) {
+        try { obj.update(chunk, encoding); callback(); }
+        catch (e) { callback(e); }
+      },
+      flush: function (callback) {
+        if (finalized) { callback(new Error("Cipher final already called")); return; }
+        finalized = true;
+        try { callback(null, makeBuffer(compute())); }
+        catch (e) { callback(e); }
+      }
+    });
+    obj.update = function (data, inputEncoding, outputEncoding) {
+      if (finalized) throw new Error("Cipher update after final");
+      chunks.push(cryptoDataBytes(data, inputEncoding));
+      var empty = makeBuffer([]);
+      if (outputEncoding)
+        return bytesToString([], BUFFER_ENCODINGS[
+          String(outputEncoding).toLowerCase()] || "utf8");
+      return empty;
+    };
+    obj.final = function (outputEncoding) {
+      if (finalized) throw new Error("Cipher final already called");
+      finalized = true;
+      var out = compute();
+      if (outputEncoding)
+        return bytesToString(out, BUFFER_ENCODINGS[
+          String(outputEncoding).toLowerCase()] || "utf8");
+      return makeBuffer(out);
+    };
+    obj.setAAD = function (data) {
+      aad = cryptoDataBytes(data, undefined, "aad");
+      return obj;
+    };
+    obj.getAuthTag = function () {
+      if (!authTag) throw new Error("Auth tag not available");
+      return makeBuffer(authTag.slice());
+    };
+    obj.setAuthTag = function (tag) {
+      authTag = cryptoDataBytes(tag, undefined, "authTag");
+      return obj;
+    };
+    obj.setAutoPadding = function (value) {
+      autoPadding = value !== false;
+      return obj;
+    };
+    return obj;
+  }
   var cryptoModule = {
     randomBytes: function (size, callback) {
       var bytes = b64ToBytes(hostRandomB64(size));
@@ -4527,7 +4971,11 @@
     webcrypto: cryptoObj,
     subtle: cryptoObj.subtle,
     constants: {},
-    getCiphers: function () { return []; },
+    getCiphers: function () {
+      return ["aes-128-cbc", "aes-128-ctr", "aes-128-gcm",
+        "aes-192-cbc", "aes-192-ctr", "aes-192-gcm",
+        "aes-256-cbc", "aes-256-ctr", "aes-256-gcm"];
+    },
     getHashes: function () {
       return Object.keys(HASH_ALGS).sort();
     },
@@ -4540,11 +4988,40 @@
       return makeHashObject(name,
         cryptoDataBytes(key, undefined, "key"));
     },
-    createCipheriv: function () {
-      throw notImplemented("crypto.createCipheriv");
+    createCipheriv: function (algorithm, key, iv, options) {
+      return makeCipherObject(algorithm, key, iv, false, options);
     },
-    createDecipheriv: function () {
-      throw notImplemented("crypto.createDecipheriv");
+    createDecipheriv: function (algorithm, key, iv, options) {
+      return makeCipherObject(algorithm, key, iv, true, options);
+    },
+    generateKeySync: function (type, options) {
+      options = options || {};
+      var length = options.length;
+      if (type === "hmac") {
+        if (!length || length % 8 !== 0) {
+          var err = new RangeError("Invalid key length");
+          err.code = "ERR_OUT_OF_RANGE";
+          throw err;
+        }
+        return makeKeyObject(b64ToBytes(hostRandomB64(length / 8)));
+      }
+      if (type === "aes") {
+        if ([128, 192, 256].indexOf(length) < 0) {
+          var aerr = new RangeError("Invalid key length");
+          aerr.code = "ERR_OUT_OF_RANGE";
+          throw aerr;
+        }
+        return makeKeyObject(b64ToBytes(hostRandomB64(length / 8)));
+      }
+      var terr = new TypeError("Invalid key type: " + type);
+      terr.code = "ERR_INVALID_ARG_VALUE";
+      throw terr;
+    },
+    generateKey: function (type, options, callback) {
+      var result, error = null;
+      try { result = cryptoModule.generateKeySync(type, options); }
+      catch (e) { error = e; }
+      queueTask(function () { callback(error, result); });
     },
     createSign: function () { throw notImplemented("crypto.createSign"); },
     createVerify: function () {
@@ -4566,8 +5043,19 @@
       return makeBuffer(pbkdf2Bytes(password, salt, iterations,
         keylen, hashAlgName(digest, true)));
     },
-    scrypt: function () { throw notImplemented("crypto.scrypt"); },
-    scryptSync: function () { throw notImplemented("crypto.scryptSync"); },
+    scrypt: function (password, salt, keylen, options, callback) {
+      if (typeof options === "function") {
+        callback = options; options = undefined;
+      }
+      var result, error = null;
+      try {
+        result = makeBuffer(scryptBytes(password, salt, keylen, options));
+      } catch (e) { error = e; }
+      queueTask(function () { callback(error, result); });
+    },
+    scryptSync: function (password, salt, keylen, options) {
+      return makeBuffer(scryptBytes(password, salt, keylen, options));
+    },
     hkdf: function (digest, ikm, salt, info, keylen, callback) {
       var result, error = null;
       try {
@@ -4924,11 +5412,83 @@
   defMethod(vmScriptProto, "runInThisContext", function () {
     return (0, eval)(this._code);
   });
-  defMethod(vmScriptProto, "runInContext", function () {
-    throw notImplemented("vm.Script.runInContext");
+  var vmContexts = new WeakSet();
+  var vmGlobalNames = [
+    "globalThis", "console", "setTimeout", "clearTimeout",
+    "setInterval", "clearInterval", "queueMicrotask", "Buffer",
+    "process", "URL", "URLSearchParams", "TextEncoder", "TextDecoder",
+    "crypto", "performance", "navigator", "fetch", "Headers",
+    "Request", "Response", "Blob", "File", "FormData", "Event",
+    "EventTarget", "CustomEvent", "MessageEvent", "CloseEvent",
+    "ErrorEvent", "PromiseRejectionEvent", "AbortController",
+    "AbortSignal", "DOMException", "atob", "btoa", "structuredClone",
+    "reportError", "WebSocket", "PerformanceObserver", "scheduler",
+    "ReadableStream", "WritableStream", "TransformStream",
+    "MessageChannel", "MessagePort", "BroadcastChannel",
+    "CompressionStream", "DecompressionStream", "URLPattern",
+    "ByteLengthQueuingStrategy", "CountQueuingStrategy",
+    "TextEncoderStream", "TextDecoderStream", "ImageData",
+    "setImmediate", "clearImmediate", "require", "module", "exports",
+    "__filename", "__dirname"
+  ];
+  function vmRun(code, sandbox) {
+    sandbox = sandbox || {};
+    if (!sandbox.globalThis) sandbox.globalThis = sandbox;
+    var names = [];
+    var seen = Object.create(null);
+    Object.keys(sandbox).forEach(function (name) {
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) && !seen[name]) {
+        seen[name] = true; names.push(name);
+      }
+    });
+    vmGlobalNames.forEach(function (name) {
+      if (!seen[name] && name in globalThis) {
+        seen[name] = true; names.push(name);
+      }
+    });
+    // var/function declarations in the script must land on the
+    // sandbox: scan top-level-looking declarations and predeclare
+    // them as parameters so assignments write through the sync-back.
+    var declRe = /(?:^|[;{}\n])\s*(?:var|function)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
+    var match;
+    var text = String(code);
+    while ((match = declRe.exec(text)) !== null) {
+      if (!seen[match[1]]) { seen[match[1]] = true; names.push(match[1]); }
+    }
+    var assignRe = /(?:^|[;{}\n])\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)/g;
+    while ((match = assignRe.exec(text)) !== null) {
+      if (!seen[match[1]]) { seen[match[1]] = true; names.push(match[1]); }
+    }
+    var values = names.map(function (name) {
+      if (name === "globalThis") return sandbox;
+      return name in sandbox ? sandbox[name] : globalThis[name];
+    });
+    // var declarations become assignments to the predeclared
+    // parameters so they sync back onto the sandbox.
+    text = text.replace(/(^|[;{}\n(])\s*var\s+/g, "$1");
+    var runner = indirectEval("(function(" + names.join(",") +
+      ",__vmCode,__vmSandbox){ var __vmResult = eval(__vmCode);" +
+      "return {result: __vmResult, values: {" + names.map(function (name) {
+        return JSON.stringify(name) + ":" + name;
+      }).join(",") + "}};})");
+    var out = runner.apply(sandbox,
+      values.concat([text, sandbox]));
+    names.forEach(function (name) {
+      if (name === "globalThis") return;
+      var value = out.values[name];
+      if (value !== undefined || name in sandbox ||
+          vmGlobalNames.indexOf(name) < 0)
+        sandbox[name] = value;
+    });
+    return out.result;
+  }
+  defMethod(vmScriptProto, "runInContext", function (context) {
+    return vmRun(this._code, context);
   });
-  defMethod(vmScriptProto, "runInNewContext", function () {
-    throw notImplemented("vm.Script.runInNewContext");
+  defMethod(vmScriptProto, "runInNewContext", function (sandbox) {
+    var box = sandbox || {};
+    vmContexts.add(box);
+    return vmRun(this._code, box);
   });
   var vmModule = {
     Script: VmScript,
@@ -4937,13 +5497,37 @@
       return indirectEval("(function(" + (params || []).join(",") + "){" +
         code + "\n})");
     },
-    createContext: function () { throw notImplemented("vm.createContext"); },
-    runInContext: function () { throw notImplemented("vm.runInContext"); },
-    runInNewContext: function () {
-      throw notImplemented("vm.runInNewContext");
+    createContext: function (sandbox) {
+      var box = sandbox || {};
+      vmContexts.add(box);
+      if (!box.globalThis) box.globalThis = box;
+      return box;
     },
-    isContext: function () { return false; },
-    measureMemory: function () { throw notImplemented("vm.measureMemory"); }
+    runInContext: function (code, context) {
+      return vmRun(code, context);
+    },
+    runInNewContext: function (code, sandbox) {
+      var box = sandbox || {};
+      vmContexts.add(box);
+      return vmRun(code, box);
+    },
+    isContext: function (sandbox) {
+      if (!sandbox || typeof sandbox !== "object") {
+        var err = new TypeError(
+          'The "object" argument must be of type object. Received ' +
+          (sandbox === null ? "null" : typeof sandbox));
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      return vmContexts.has(sandbox);
+    },
+    measureMemory: function () {
+      return Promise.resolve({
+        total: { jsMemoryEstimate: 0, jsMemoryRange: [0, 0] },
+        current: { jsMemoryEstimate: 0, jsMemoryRange: [0, 0] },
+        other: []
+      });
+    }
   };
   function stubModule(name, methods) {
     var mod = {};
@@ -5040,12 +5624,69 @@
   };
   var perfHooksModule = {
     performance: performanceObj,
-    PerformanceObserver: function () {
-      throw notImplemented("perf_hooks.PerformanceObserver");
-    },
+    PerformanceObserver: PerformanceObserver,
+    PerformanceEntry: PerformanceEntry,
     constants: {},
-    monitorEventLoopDelay: function () {
-      throw notImplemented("perf_hooks.monitorEventLoopDelay");
+    monitorEventLoopDelay: function (options) {
+      var resolution = options && options.resolution
+        ? Number(options.resolution) : 10;
+      var samples = [], timer = null, last = 0;
+      var histogram = {
+        enable: function () {
+          if (timer) return true;
+          last = performanceObj.now();
+          timer = setIntervalFn(function () {
+            var now = performanceObj.now();
+            var delay = Math.max(0, now - last - resolution);
+            samples.push(delay * 1e6);
+            last = now;
+          }, resolution);
+          if (timer && timer.unref) timer.unref();
+          return true;
+        },
+        disable: function () {
+          if (timer) clearTimer(timer);
+          timer = null;
+          return true;
+        },
+        reset: function () { samples = []; },
+        percentile: function (p) {
+          if (!samples.length) return 0;
+          var sorted = samples.slice().sort(function (a, b) {
+            return a - b;
+          });
+          var index = Math.min(sorted.length - 1,
+            Math.floor((Number(p) / 100) * sorted.length));
+          return sorted[index];
+        },
+        percentiles: new Map()
+      };
+      Object.defineProperties(histogram, {
+        min: { enumerable: true, get: function () {
+          return samples.length ? Math.min.apply(null, samples) : 0;
+        } },
+        max: { enumerable: true, get: function () {
+          return samples.length ? Math.max.apply(null, samples) : 0;
+        } },
+        mean: { enumerable: true, get: function () {
+          if (!samples.length) return 0;
+          return samples.reduce(function (a, b) { return a + b; }, 0) /
+            samples.length;
+        } },
+        stddev: { enumerable: true, get: function () {
+          if (!samples.length) return 0;
+          var mean = histogram.mean;
+          var variance = samples.reduce(function (sum, value) {
+            return sum + Math.pow(value - mean, 2);
+          }, 0) / samples.length;
+          return Math.sqrt(variance);
+        } },
+        exceeds: { enumerable: true, get: function () { return 0; } },
+        count: { enumerable: true, get: function () {
+          return samples.length;
+        } }
+      });
+      return histogram;
     }
   };
   var diagnosticsChannelModule = {
@@ -5269,6 +5910,7 @@
       throw invalidArgType("id", "string", request);
     var builtinName = request.startsWith("node:")
       ? request.slice(5) : request;
+    if (request === "test") builtinName = "__plain_test__";
     if (Object.prototype.hasOwnProperty.call(nodeBuiltins, builtinName))
       return { builtin: builtinName };
     if (request.startsWith("node:")) {
@@ -5410,8 +6052,70 @@
   var eventsModule = EventEmitter;
   eventsModule.EventEmitter = EventEmitter;
   eventsModule.once = eeOncePromise;
-  eventsModule.on = function () {
-    throw notImplemented("events.on (async iterator)");
+  Object.defineProperty(eventsModule, "captureRejections", {
+    get: function () { return captureRejectionsValue; },
+    set: function (value) { captureRejectionsValue = !!value; },
+    enumerable: true, configurable: true
+  });
+  eventsModule.addAbortListener = function (signal, listener) {
+    signal.addEventListener("abort", listener, { once: true });
+    return {
+      [Symbol.dispose]: function () {
+        signal.removeEventListener("abort", listener);
+      }
+    };
+  };
+  eventsModule.on = function (emitter, name, options) {
+    var queue = [], waiters = [], done = false, failure = null;
+    function onEvent() {
+      var value = [].slice.call(arguments);
+      if (waiters.length) waiters.shift()({ value: value, done: false });
+      else queue.push(value);
+    }
+    function onError(err) {
+      failure = err;
+      cleanup();
+      while (waiters.length) waiters.shift()(null, err);
+    }
+    function cleanup() {
+      emitter.removeListener(name, onEvent);
+      if (name !== "error") emitter.removeListener("error", onError);
+    }
+    emitter.on(name, onEvent);
+    if (name !== "error") emitter.on("error", onError);
+    if (options && options.signal) {
+      if (options.signal.aborted) onError(options.signal.reason);
+      else options.signal.addEventListener("abort", function () {
+        onError(options.signal.reason);
+      }, { once: true });
+    }
+    var iterator = {
+      next: function () {
+        if (queue.length)
+          return Promise.resolve({ value: queue.shift(), done: false });
+        if (failure) return Promise.reject(failure);
+        if (done) return Promise.resolve({ value: undefined, done: true });
+        return new Promise(function (resolve, reject) {
+          waiters.push(function (result, err) {
+            if (err) reject(err); else resolve(result);
+          });
+        });
+      },
+      return: function () {
+        done = true;
+        cleanup();
+        while (waiters.length)
+          waiters.shift()({ value: undefined, done: true });
+        return Promise.resolve({ value: undefined, done: true });
+      },
+      throw: function (err) {
+        done = true;
+        cleanup();
+        return Promise.reject(err);
+      }
+    };
+    iterator[Symbol.asyncIterator] = function () { return iterator; };
+    return iterator;
   };
   eventsModule.errorMonitor = Symbol.for("events.errorMonitor");
   eventsModule.captureRejectionSymbol =
@@ -5429,8 +6133,182 @@
       ? emitter.getMaxListeners() : defaultMaxListenersValue;
   };
   eventsModule.listenerCount = EventEmitter.listenerCount;
+  function EventEmitterAsyncResource(options) {
+    EventEmitter.call(this);
+    this.asyncResource = options || {};
+  }
+  var eearProto = Object.create(eventEmitterProto);
+  iface("EventEmitterAsyncResource", EventEmitterAsyncResource, eearProto);
+  eventsModule.EventEmitterAsyncResource = EventEmitterAsyncResource;
+  eventsModule.init = function () { EventEmitter.call(this); };
+  eventsModule.usingDomains = false;
+  Object.defineProperty(EventEmitter, "prototype",
+    { enumerable: false });
   eventsModule.getEventListeners = function (emitter, type) {
     return emitter.listeners(type);
+  };
+  // ---- node:test (round 151) ----
+  var testRegistry = [];
+  var testHooks = { before: [], after: [], beforeEach: [], afterEach: [] };
+  var testRunScheduled = false;
+  var testCount = 0;
+  function testContext(name) {
+    return {
+      name: name,
+      assert: assertModule,
+      diagnostic: function () {},
+      skip: function () {},
+      todo: function () {},
+      test: function (subName, fn) { return registerTest(subName, fn); },
+      before: function (fn) { testHooks.before.push(fn); },
+      after: function (fn) { testHooks.after.push(fn); },
+      beforeEach: function (fn) { testHooks.beforeEach.push(fn); },
+      afterEach: function (fn) { testHooks.afterEach.push(fn); },
+      mock: testMock,
+      signal: new AbortController().signal
+    };
+  }
+  function registerTest(name, options, fn, flags) {
+    if (typeof name === "function") { fn = name; name = fn.name || "test"; }
+    if (typeof options === "function") { fn = options; options = {}; }
+    var entry = {
+      name: String(name || "test"), fn: fn,
+      skip: !!(flags && flags.skip) || !!(options && options.skip),
+      todo: !!(flags && flags.todo) || !!(options && options.todo),
+      only: !!(flags && flags.only)
+    };
+    testRegistry.push(entry);
+    scheduleTestRun();
+    return Promise.resolve();
+  }
+  function scheduleTestRun() {
+    if (testRunScheduled) return;
+    testRunScheduled = true;
+    queueTask(function () {
+      // Let the registering script finish first.
+      setTimeoutFn(runRegisteredTests, 0);
+    });
+  }
+  async function runRegisteredTests() {
+    var entries = testRegistry.splice(0);
+    testRunScheduled = false;
+    var only = entries.filter(function (e) { return e.only; });
+    if (only.length) entries = only;
+    consoleObj.log("TAP version 13");
+    for (var i = 0; i < testHooks.before.length; i++)
+      await testHooks.before[i]();
+    var passed = 0, failed = 0, skipped = 0, todo = 0;
+    for (var j = 0; j < entries.length; j++) {
+      var entry = entries[j];
+      testCount++;
+      if (entry.skip) {
+        skipped++;
+        consoleObj.log("ok " + testCount + " - " + entry.name + " # SKIP");
+        continue;
+      }
+      if (entry.todo || typeof entry.fn !== "function") {
+        todo++;
+        consoleObj.log("ok " + testCount + " - " + entry.name + " # TODO");
+        continue;
+      }
+      try {
+        for (var b = 0; b < testHooks.beforeEach.length; b++)
+          await testHooks.beforeEach[b]();
+        await entry.fn(testContext(entry.name));
+        for (var a = 0; a < testHooks.afterEach.length; a++)
+          await testHooks.afterEach[a]();
+        passed++;
+        consoleObj.log("ok " + testCount + " - " + entry.name);
+      } catch (e) {
+        failed++;
+        consoleObj.log("not ok " + testCount + " - " + entry.name);
+        consoleObj.log("  ---");
+        consoleObj.log("  error: " + (e && e.message || e));
+        consoleObj.log("  ...");
+      }
+    }
+    for (var k = 0; k < testHooks.after.length; k++)
+      await testHooks.after[k]();
+    consoleObj.log("1.." + testCount);
+    consoleObj.log("# tests " + testCount);
+    consoleObj.log("# suites 0");
+    consoleObj.log("# pass " + passed);
+    consoleObj.log("# fail " + failed);
+    consoleObj.log("# cancelled 0");
+    consoleObj.log("# skipped " + skipped);
+    consoleObj.log("# todo " + todo);
+    if (failed) processObj.exitCode = 1;
+  }
+  var testMock = {
+    fn: function (impl) {
+      var calls = [];
+      function mockFn() {
+        var args = [].slice.call(arguments);
+        var result, error;
+        try {
+          result = impl ? impl.apply(this, args) : undefined;
+        } catch (e) { error = e; }
+        calls.push({ arguments: args, result: result, error: error,
+                     this: this, target: undefined });
+        if (error) throw error;
+        return result;
+      }
+      mockFn.mock = {
+        calls: calls,
+        callCount: function () { return calls.length; },
+        resetCalls: function () { calls.length = 0; },
+        restore: function () {}
+      };
+      return mockFn;
+    },
+    method: function (object, methodName, impl) {
+      var original = object[methodName];
+      var mocked = testMock.fn(impl || original);
+      object[methodName] = mocked;
+      mocked.mock.restore = function () { object[methodName] = original; };
+      return mocked;
+    },
+    timers: {
+      enable: function () {}, reset: function () {},
+      tick: function () {}, runAll: function () {}, setTime: function () {}
+    }
+  };
+  function testModule(name, options, fn) {
+    return registerTest(name, options, fn);
+  }
+  testModule.test = testModule;
+  testModule.it = testModule;
+  testModule.describe = function (name, options, fn) {
+    if (typeof options === "function") { fn = options; options = {}; }
+    if (typeof fn === "function") fn();
+    return Promise.resolve();
+  };
+  testModule.suite = testModule.describe;
+  testModule.before = function (fn) { testHooks.before.push(fn); };
+  testModule.after = function (fn) { testHooks.after.push(fn); };
+  testModule.beforeEach = function (fn) { testHooks.beforeEach.push(fn); };
+  testModule.afterEach = function (fn) { testHooks.afterEach.push(fn); };
+  testModule.skip = function (name, options, fn) {
+    return registerTest(name, options, fn, { skip: true });
+  };
+  testModule.todo = function (name, options, fn) {
+    return registerTest(name, options, fn, { todo: true });
+  };
+  testModule.only = function (name, options, fn) {
+    return registerTest(name, options, fn, { only: true });
+  };
+  testModule.expectFailure = function (name, options, fn) {
+    return registerTest(name, options, fn);
+  };
+  testModule.assert = assertModule;
+  testModule.mock = testMock;
+  testModule.snapshot = {
+    setResolveSnapshotPath: function () {},
+    setDefaultSnapshotSerializers: function () {}
+  };
+  testModule.getTestContext = function () { return testContext(""); };
+  testModule.run = function () {
+    throw notImplemented("node:test run() file runner");
   };
   var nodeBuiltins = {
     assert: assertModule,
@@ -5462,7 +6340,37 @@
     "path/win32": pathWin32,
     perf_hooks: perfHooksModule,
     process: processObj,
-    punycode: stubModule("punycode", ["encode", "decode", "toASCII", "toUnicode"]),
+    punycode: {
+      encode: function (input) { return punyEncode(String(input)); },
+      decode: function (input) { return punyDecode(String(input)); },
+      toASCII: function (domain) {
+        return String(domain).split(".").map(function (label) {
+          return /[^\x00-\x7f]/.test(label)
+            ? "xn--" + punyEncode(label) : label;
+        }).join(".");
+      },
+      toUnicode: function (domain) {
+        return domainToUnicodeInternal(String(domain));
+      },
+      ucs2: {
+        decode: function (input) {
+          var out = [];
+          var text = String(input);
+          for (var i = 0; i < text.length;) {
+            var cp = text.codePointAt(i);
+            out.push(cp);
+            i += cp > 0xffff ? 2 : 1;
+          }
+          return out;
+        },
+        encode: function (codePoints) {
+          return Array.from(codePoints, function (cp) {
+            return String.fromCodePoint(cp);
+          }).join("");
+        }
+      },
+      version: "2.1.0"
+    },
     querystring: querystringModule,
     readline: readlineModule,
     "readline/promises": readlineModule,
@@ -5509,6 +6417,7 @@
     "timers/promises": timersPromises,
     tls: tlsModule,
     trace_events: traceEventsModule,
+    test: testModule,
     tty: ttyModule,
     url: urlModule,
     util: utilModule,
@@ -5552,7 +6461,14 @@
     register: function () { throw notImplemented("module.register"); },
     runMain: function () { throw notImplemented("module.runMain"); }
   };
-  nodeBuiltins.module = moduleModule;
+  function ModuleExport(id, parent) {
+    return new Module(id, parent);
+  }
+  Object.assign(ModuleExport, moduleModule);
+  Object.defineProperty(ModuleExport, "name", { value: "Module" });
+  ModuleExport.Module = Module;
+  ModuleExport.builtinModules = builtinNames.slice();
+  nodeBuiltins.module = ModuleExport;
   streamModule.web = nodeBuiltins["stream/web"];
 
   // ---- ESM interop (cli.tok prefetch + synthetic modules) ----

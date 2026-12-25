@@ -57,18 +57,22 @@ a worker thread; `data:`/`blob:` too), Blob/File/FormData,
 AbortController/AbortSignal, Event/EventTarget/CustomEvent/
 MessageEvent/ErrorEvent/PromiseRejectionEvent, DOMException
 (`instanceof Error`), Crypto (`getRandomValues`, `randomUUID`,
-`subtle.digest` SHA-1/256/384/512), performance.now/timeOrigin
-+ mark/measure, `navigator.userAgent` (`tok-js/0.6.0`),
+`subtle.digest` SHA-1/256/384/512 plus symmetric
+SubtleCrypto: HMAC, AES-GCM/CBC/CTR/KW, PBKDF2, HKDF),
+WebSocket client (`ws://`; `wss://` has no TLS client yet),
+navigator.locks, scheduler.postTask/yield,
+PerformanceObserver (mark/measure), performance.now/timeOrigin
++ mark/measure, `navigator.userAgent` (`tok-js/0.7.0`),
 MessageChannel/MessagePort, BroadcastChannel (same-process),
 Readable/Writable/Transform streams, Compression/
 DecompressionStream (zlib), `self`, `reportError`, `onerror`/
 `onunhandledrejection`/`onrejectionhandled`.
 
 Honest partials: no WebAssembly (RT3 decision), BYOB readers
-throw TypeError, SubtleCrypto beyond digest is
+throw TypeError, asymmetric SubtleCrypto is
 NotSupportedError, fetch/compression bodies are buffered whole
 (not incremental), URLPattern grammar is the common subset,
-no IDNA/punycode, `console.trace` has no stack (engine keeps
+`console.trace` has no stack (engine keeps
 none). The CLI is a local runtime: fetch/network are host
 powers by design, no sandbox claim.
 
@@ -98,13 +102,17 @@ iteration), util (format/inspect/promisify/callbackify/types),
 url (fileURLToPath/pathToFileURL), timers + timers/promises,
 assert, querystring, string_decoder, zlib (sync/callback/
 streams over host zlib), crypto random family, dns.lookup,
-http/https client (via fetch; servers are stubs), tty,
-readline basics, vm runInThisContext/Script, module,
+http client (via fetch) and http server, net TCP
+server/client, child_process spawn/exec/sync variants,
+node:test basic runner, crypto hashes/HMAC/ciphers/scrypt,
+url domainToASCII/domainToUnicode + punycode, tty,
+readline basics, vm contexts/Script (shared intrinsics, no
+separate realm), callable stream/module exports,
 worker_threads/async_hooks/perf_hooks shapes.
 
-Honest stubs (`ERR_NOT_IMPLEMENTED`, never silent): 
-child_process, net/http/https servers, tls/http2/dgram/cluster,
-crypto hashes/ciphers, fs.watch, vm contexts, Worker. Async fs
+Honest stubs (`ERR_NOT_IMPLEMENTED`, never silent):
+https server, tls/http2/dgram/cluster, fs.watch, Worker,
+child_process fork IPC, node:test run() file runner. Async fs
 is callback-queued but the IO is synchronous on the main
 thread (no threadpool). `require()` of an ES module throws
 `ERR_REQUIRE_ESM`; non-literal dynamic `import()` of a

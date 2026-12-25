@@ -38,6 +38,8 @@
   delete globalThis.__tokHost;
   var legacyClearFn = globalThis.__tokLegacyClear;
   delete globalThis.__tokLegacyClear;
+  var queueNextTickFn = globalThis.__tokQueueNextTick;
+  delete globalThis.__tokQueueNextTick;
 
   // Engine gaps polyfilled (standard builtins the bare engine
   // lacks; user code gets them too).
@@ -74,7 +76,7 @@
     }, writable: true, configurable: true });
   } } catch (e) {}
 
-  var VERSION = "0.6.0";
+  var VERSION = "0.7.0";
   var engineConsole = globalThis.console;
 
   // ---- small utilities ----
@@ -697,10 +699,17 @@
             alignR.push(false);
             continue;
           }
-          parts.push(rec(val[ai], depth + 1, anc, indent + 2,
-                         indent + 2));
-          alignR.push(typeof val[ai] === "number" ||
-                      typeof val[ai] === "bigint");
+          var ed = Object.getOwnPropertyDescriptor(val, ai);
+          if (ed && !("value" in ed)) {
+            parts.push(ed.get && ed.set ? "[Getter/Setter]"
+              : ed.get ? "[Getter]" : "[Setter]");
+            alignR.push(false);
+          } else {
+            parts.push(rec(val[ai], depth + 1, anc, indent + 2,
+                           indent + 2));
+            alignR.push(typeof val[ai] === "number" ||
+                        typeof val[ai] === "bigint");
+          }
           ai++;
         }
         if (val.length > elemLim) {
@@ -2655,6 +2664,11 @@
         if (typeof prop === "string" && isIndexProp(prop)) {
           var idx = Number(prop);
           if (idx < viewLength(internal)) {
+            if ("get" in desc || "set" in desc ||
+                ("configurable" in desc && !desc.configurable) ||
+                ("enumerable" in desc && !desc.enumerable) ||
+                ("writable" in desc && !desc.writable))
+              throw new TypeError("Cannot redefine property: " + prop);
             if ("value" in desc)
               writeElement(internal, idx, desc.value);
             return true;
@@ -3477,7 +3491,7 @@
       if (v === null || typeof v !== "object") {
         if (typeof v === "function" || typeof v === "symbol")
           throw new DOMException(
-            "could not be cloned", "DataCloneError");
+            String(v) + " could not be cloned.", "DataCloneError");
         return v;
       }
       if (seen.has(v)) return seen.get(v);
@@ -3583,7 +3597,7 @@
       if (proto !== Object.prototype && proto !== null)
         throw new DOMException(
           (v.constructor && v.constructor.name || "Object") +
-          " could not be cloned", "DataCloneError");
+          " could not be cloned.", "DataCloneError");
       out = {};
       seen.set(v, out);
       Object.keys(v).forEach(function (k) { out[k] = clone(v[k]); });
@@ -3856,6 +3870,69 @@
       n++;
     }
     return out;
+  }
+
+  function punyDecode(label) {
+    var output = [];
+    var idx = label.lastIndexOf("-");
+    var rest = label;
+    if (idx >= 0) {
+      for (var i = 0; i < idx; i++) output.push(label.charCodeAt(i));
+      rest = label.slice(idx + 1);
+    }
+    var n = 128, i2 = 0, bias = 72, pos = 0;
+    function adapt(d, numPoints, first) {
+      d = first ? Math.floor(d / 700) : Math.floor(d / 2);
+      d += Math.floor(d / numPoints);
+      var k = 0;
+      while (d > 455) { d = Math.floor(d / 35); k += 36; }
+      return k + Math.floor(36 * d / (d + 38));
+    }
+    function digitValue(ch) {
+      var c = ch.charCodeAt(0);
+      if (c >= 97 && c <= 122) return c - 97;
+      if (c >= 65 && c <= 90) return c - 65;
+      if (c >= 48 && c <= 57) return c - 48 + 26;
+      return -1;
+    }
+    while (pos < rest.length) {
+      var oldi = i2, w = 1;
+      for (var k = 36;; k += 36) {
+        if (pos >= rest.length) throw new RangeError("Invalid input");
+        var digit = digitValue(rest[pos++]);
+        if (digit < 0) throw new RangeError("Invalid input");
+        i2 += digit * w;
+        var t = k <= bias ? 1 : (k >= bias + 26 ? 26 : k - bias);
+        if (digit < t) break;
+        w *= (36 - t);
+        if (w > 0x7fffffff) throw new RangeError("Overflow");
+      }
+      var outLen = output.length + 1;
+      bias = adapt(i2 - oldi, outLen, oldi === 0);
+      if (Math.floor(i2 / outLen) > 0x10ffff - n)
+        throw new RangeError("Overflow");
+      n += Math.floor(i2 / outLen);
+      i2 = i2 % outLen;
+      output.splice(i2, 0, n);
+      i2++;
+    }
+    return output.map(function (cp) {
+      return String.fromCodePoint(cp);
+    }).join("");
+  }
+  function domainToUnicodeInternal(host) {
+    return String(host).split(".").map(function (label) {
+      if (/^xn--/i.test(label)) {
+        try {
+          var suffix = label.slice(4).toLowerCase();
+          var decoded = punyDecode(suffix);
+          if (punyEncode(decoded).toLowerCase() !== suffix)
+            return label;
+          return decoded;
+        } catch (e) { return label; }
+      }
+      return label;
+    }).join(".");
   }
   function ipv4Number(part) {
     if (part === "") return null;
@@ -4381,6 +4458,11 @@
   var urlPatternBrand = new WeakMap();
   var PATTERN_COMPONENTS = ["protocol", "username", "password",
     "hostname", "port", "pathname", "search", "hash"];
+  function urlPatternError() {
+    var err = new TypeError("Failed to construct URLPattern");
+    err.code = "ERR_INVALID_URL_PATTERN";
+    return err;
+  }
   function patternToRegex(pattern, component) {
     // Simplified URLPattern grammar: literals, :name,
     // :name(regex), *, :name*, :name+, :name?, {group} with
@@ -4390,7 +4472,13 @@
     var regex = "^";
     var i = 0;
     var segmentChars = component === "pathname" ? "[^/]" :
-      component === "hostname" ? "[^.]" : "[^/]";
+      component === "hostname" ? "[^./?#]" :
+      component === "search" ? "[^&?#]" :
+      component === "hash" ? "[^#]" :
+      component === "protocol" ? "[^:/?#]" :
+      component === "username" || component === "password"
+        ? "[^@/?#]" :
+      component === "port" ? "[0-9]" : "[^/?#]";
     function readName() {
       var name = "";
       while (i < pattern.length && /[A-Za-z0-9_$]/.test(pattern[i]))
@@ -4409,6 +4497,8 @@
         }
         i++;
       }
+      if (depth !== 0)
+        throw urlPatternError();
       return pattern.slice(start + 1, i - 1);
     }
     function modifier() {
@@ -4422,13 +4512,18 @@
       else if (mod === "*") regex += "(?:" + capture + "(?:/.*)?)?";
       else if (mod === "+") regex += capture + "(?:/.*)?";
       else regex += capture;
-      groups.push(name || String(groups.length));
+      var gname = name || String(groups.length);
+      if (groups.indexOf(gname) >= 0)
+        throw urlPatternError();
+      groups.push(gname);
     }
     while (i < pattern.length) {
       var ch = pattern[i];
       if (ch === ":") {
         i++;
         var name = readName();
+        if (!name && pattern[i] !== "(")
+          throw urlPatternError();
         var inner = segmentChars + "+?";
         if (pattern[i] === "(") inner = readRegex();
         addGroup(name, inner, modifier());
@@ -4447,6 +4542,8 @@
           }
           groupText += pattern[i++];
         }
+        if (depth !== 0)
+          throw urlPatternError();
         var sub = patternToRegex(groupText, component);
         var mod = modifier();
         var subRegex = sub.regex.slice(1, -1);
@@ -4458,6 +4555,8 @@
       } else if (ch === "(") {
         var innerRe = readRegex();
         addGroup(null, innerRe, modifier());
+      } else if (ch === "}" || ch === ")") {
+        throw urlPatternError();
       } else if (ch === "\\") {
         i++;
         if (i < pattern.length)
@@ -4551,11 +4650,27 @@
         init.pathname = normalizePath(dir + init.pathname);
       }
     }
+    if (init.search !== undefined && init.search.startsWith("?"))
+      init.search = init.search.slice(1);
+    if (init.hash !== undefined && init.hash.startsWith("#"))
+      init.hash = init.hash.slice(1);
     var compiled = {};
     PATTERN_COMPONENTS.forEach(function (c) {
       var pattern = init[c] === undefined ? "*" : init[c];
-      if (c === "pathname" && pattern === "") pattern = "/";
-      var built = patternToRegex(pattern, c);
+      if (c === "protocol" && /[*+?]$/.test(pattern) &&
+          pattern !== "*")
+        throw urlPatternError();
+      var built;
+      try {
+        built = patternToRegex(pattern, c);
+        new RegExp(built.regex);
+      } catch (e) {
+        if (e && e.message === "Failed to construct URLPattern")
+          throw e;
+        var err = new TypeError("Failed to construct URLPattern");
+        err.code = "ERR_INVALID_URL_PATTERN";
+        throw err;
+      }
       compiled[c] = {
         pattern: pattern, groups: built.groups,
         regex: new RegExp(built.regex)
@@ -5262,7 +5377,7 @@
   defGetter(requestProto, "destination", function () { return ""; });
   defMethod(requestProto, "clone", function () {
     var b = brand(requestBrand, this, "Request.prototype.clone");
-    if (b.bodyUsed) throw new TypeError("Request body already used");
+    if (b.bodyUsed) throw new TypeError("unusable");
     return new Request(this);
   });
   addBodyMethods(requestProto, requestBrand, "Request");
@@ -5326,7 +5441,8 @@
   });
   defMethod(responseProto, "clone", function () {
     var b = brand(responseBrand, this, "Response.prototype.clone");
-    if (b.bodyUsed) throw new TypeError("Response body already used");
+    if (b.bodyUsed) throw new TypeError(
+        "Response.clone: Body has already been consumed.");
     var out = new Response(
       b.bodyStream ? b.bodyStream.tee()[0]
         : b.bodyBytes ? bufferFromBytes(b.bodyBytes) : null,
@@ -5366,6 +5482,12 @@
     return out;
   };
   function addBodyMethods(proto, brandMap, what) {
+    function fastBytes(self) {
+      var b = brand(brandMap, self, what + " body");
+      if (b.bodyUsed || b.bodyStream) return null;
+      b.bodyUsed = true;
+      return b.bodyBytes ? b.bodyBytes.slice() : [];
+    }
     function takeBytes(self) {
       var b = brand(brandMap, self, what + " body");
       if (b.bodyUsed)
@@ -5391,6 +5513,9 @@
       return Promise.resolve(b.bodyBytes ? b.bodyBytes.slice() : []);
     }
     defMethod(proto, "text", function () {
+      var fast = fastBytes(this);
+      if (fast) return Promise.resolve(
+        utf8Decode(fast, false, false, false).text);
       return takeBytes(this).then(function (bytes) {
         return utf8Decode(bytes, false, false, false).text;
       });
@@ -5401,11 +5526,15 @@
       });
     });
     defMethod(proto, "arrayBuffer", function () {
+      var fast = fastBytes(this);
+      if (fast) return Promise.resolve(bufferFromBytes(fast));
       return takeBytes(this).then(function (bytes) {
         return bufferFromBytes(bytes);
       });
     });
     defMethod(proto, "bytes", function () {
+      var fast = fastBytes(this);
+      if (fast) return Promise.resolve(new Uint8ArrayCtor(fast));
       return takeBytes(this).then(function (bytes) {
         return new Uint8ArrayCtor(bytes);
       });
@@ -5773,11 +5902,513 @@
   var cryptoKeyProto = {};
   ["type", "extractable", "algorithm", "usages"].forEach(function (p) {
     defGetter(cryptoKeyProto, p, function () {
-      throw new TypeError("CryptoKey.prototype." + p + ": illegal invocation");
+      var b = cryptoKeyBrand.get(this);
+      if (!b) throw new TypeError(
+        "CryptoKey.prototype." + p + ": illegal invocation");
+      if (p === "algorithm") return Object.assign({}, b.algorithm,
+        b.algorithm.hash ? { hash: Object.assign({}, b.algorithm.hash) } : {});
+      if (p === "usages") return b.usages.slice();
+      return b[p];
     });
   });
   iface("CryptoKey", CryptoKey, cryptoKeyProto);
 
+  // ---- SubtleCrypto symmetric operations (round 142) ----
+  // HMAC, AES-GCM/CBC/CTR/KW, PBKDF2, HKDF in JS over the
+  // SHA family above. Asymmetric algorithms (RSA/ECDSA/ECDH/
+  // Ed25519/X25519) remain honest NotSupportedError.
+  var cryptoKeyBrand = new WeakMap();
+  function makeCryptoKey(type, extractable, algorithm, usages, bytes) {
+    var key = Object.create(cryptoKeyProto);
+    cryptoKeyBrand.set(key, {
+      type: type, extractable: !!extractable,
+      algorithm: algorithm, usages: usages.slice(), bytes: bytes.slice()
+    });
+    return key;
+  }
+  function subtleError(message, name) {
+    return new DOMException(message, name || "NotSupportedError");
+  }
+  function hashBytes(name, bytes) {
+    name = String(name).toUpperCase();
+    if (name === "SHA-1") return sha1(bytes);
+    if (name === "SHA-256") return sha256(bytes);
+    if (name === "SHA-384") return sha512Family(bytes, SHA384_H, 6);
+    if (name === "SHA-512") return sha512Family(bytes, SHA512_H, 8);
+    throw subtleError("Unrecognized algorithm name");
+  }
+  function hashBlockSize(name) {
+    return String(name).toUpperCase() === "SHA-384" ||
+      String(name).toUpperCase() === "SHA-512" ? 128 : 64;
+  }
+  function hmacSubtle(hashName, keyBytes, dataBytes) {
+    var block = hashBlockSize(hashName);
+    var key = keyBytes.slice();
+    if (key.length > block) key = hashBytes(hashName, key);
+    var ipad = [], opad = [];
+    for (var i = 0; i < block; i++) {
+      var kb = i < key.length ? key[i] : 0;
+      ipad.push(kb ^ 0x36); opad.push(kb ^ 0x5c);
+    }
+    return hashBytes(hashName,
+      opad.concat(hashBytes(hashName, ipad.concat(dataBytes))));
+  }
+  function pbkdf2Subtle(password, salt, iterations, hashName, keyLen) {
+    var out = [], blockIndex = 1;
+    while (out.length < keyLen) {
+      var block = salt.concat([
+        (blockIndex >>> 24) & 255, (blockIndex >>> 16) & 255,
+        (blockIndex >>> 8) & 255, blockIndex & 255]);
+      var u = hmacSubtle(hashName, password, block);
+      var t = u.slice();
+      for (var i = 1; i < iterations; i++) {
+        u = hmacSubtle(hashName, password, u);
+        for (var j = 0; j < t.length; j++) t[j] ^= u[j];
+      }
+      out = out.concat(t);
+      blockIndex++;
+    }
+    return out.slice(0, keyLen);
+  }
+  function hkdfSubtle(hashName, ikm, salt, info, keyLen) {
+    var hashLen = hashBytes(hashName, []).length;
+    if (!salt.length) salt = new Array(hashLen).fill(0);
+    var prk = hmacSubtle(hashName, salt, ikm);
+    var out = [], t = [], counter = 1;
+    while (out.length < keyLen) {
+      t = hmacSubtle(hashName, prk, t.concat(info, [counter]));
+      out = out.concat(t);
+      counter++;
+    }
+    return out.slice(0, keyLen);
+  }
+  // AES (FIPS-197): S-box generated from GF(2^8) inverse.
+  var AES_SBOX = null, AES_INV_SBOX = null;
+  function aesInitTables() {
+    if (AES_SBOX) return;
+    AES_SBOX = new Array(256); AES_INV_SBOX = new Array(256);
+    function gfMul(a, b) {
+      var r = 0;
+      while (b) {
+        if (b & 1) r ^= a;
+        a = ((a << 1) ^ (a & 0x80 ? 0x11b : 0)) & 255;
+        b >>= 1;
+      }
+      return r;
+    }
+    for (var i = 0; i < 256; i++) {
+      var inv = 0;
+      if (i !== 0) {
+        inv = 1;
+        for (var e = 0; e < 254; e++) inv = gfMul(inv, i);
+      }
+      var s = inv ^ ((inv << 1) | (inv >>> 7)) ^
+        ((inv << 2) | (inv >>> 6)) ^ ((inv << 3) | (inv >>> 5)) ^
+        ((inv << 4) | (inv >>> 4)) ^ 0x63;
+      s &= 255;
+      AES_SBOX[i] = s;
+      AES_INV_SBOX[s] = i;
+    }
+    AES_SBOX.gfMul = gfMul;
+  }
+  function aesExpandKey(key) {
+    aesInitTables();
+    var Nk = key.length / 4, Nr = Nk + 6;
+    var w = key.slice();
+    var rcon = 1;
+    for (var i = Nk; i < 4 * (Nr + 1); i++) {
+      var temp = w.slice((i - 1) * 4, i * 4);
+      if (i % Nk === 0) {
+        temp = [AES_SBOX[temp[1]] ^ rcon, AES_SBOX[temp[2]],
+                AES_SBOX[temp[3]], AES_SBOX[temp[0]]];
+        rcon = AES_SBOX.gfMul(rcon, 2);
+      } else if (Nk > 6 && i % Nk === 4) {
+        temp = temp.map(function (b) { return AES_SBOX[b]; });
+      }
+      for (var j = 0; j < 4; j++)
+        w.push(w[(i - Nk) * 4 + j] ^ temp[j]);
+    }
+    return { w: w, Nr: Nr };
+  }
+  function aesCryptBlock(key, block, decrypt) {
+    var expanded = aesExpandKey(key);
+    var w = expanded.w, Nr = expanded.Nr;
+    var gfMul = AES_SBOX.gfMul;
+    var state = block.slice();
+    function addRound(round) {
+      for (var i = 0; i < 16; i++) state[i] ^= w[round * 16 + i];
+    }
+    function subBytes(inv) {
+      var table = inv ? AES_INV_SBOX : AES_SBOX;
+      for (var i = 0; i < 16; i++) state[i] = table[state[i]];
+    }
+    function shiftRows(inv) {
+      var out = new Array(16);
+      for (var r = 0; r < 4; r++)
+        for (var c = 0; c < 4; c++) {
+          var src = inv ? (c - r + 4) % 4 : (c + r) % 4;
+          out[c * 4 + r] = state[src * 4 + r];
+        }
+      state = out;
+    }
+    function mixColumns(inv) {
+      for (var c = 0; c < 4; c++) {
+        var a = state.slice(c * 4, c * 4 + 4);
+        if (!inv) {
+          state[c * 4] = gfMul(a[0], 2) ^ gfMul(a[1], 3) ^ a[2] ^ a[3];
+          state[c * 4 + 1] = a[0] ^ gfMul(a[1], 2) ^ gfMul(a[2], 3) ^ a[3];
+          state[c * 4 + 2] = a[0] ^ a[1] ^ gfMul(a[2], 2) ^ gfMul(a[3], 3);
+          state[c * 4 + 3] = gfMul(a[0], 3) ^ a[1] ^ a[2] ^ gfMul(a[3], 2);
+        } else {
+          state[c * 4] = gfMul(a[0], 14) ^ gfMul(a[1], 11) ^
+            gfMul(a[2], 13) ^ gfMul(a[3], 9);
+          state[c * 4 + 1] = gfMul(a[0], 9) ^ gfMul(a[1], 14) ^
+            gfMul(a[2], 11) ^ gfMul(a[3], 13);
+          state[c * 4 + 2] = gfMul(a[0], 13) ^ gfMul(a[1], 9) ^
+            gfMul(a[2], 14) ^ gfMul(a[3], 11);
+          state[c * 4 + 3] = gfMul(a[0], 11) ^ gfMul(a[1], 13) ^
+            gfMul(a[2], 9) ^ gfMul(a[3], 14);
+        }
+      }
+    }
+    if (!decrypt) {
+      addRound(0);
+      for (var round = 1; round < Nr; round++) {
+        subBytes(false); shiftRows(false); mixColumns(false);
+        addRound(round);
+      }
+      subBytes(false); shiftRows(false); addRound(Nr);
+    } else {
+      addRound(Nr);
+      for (var r2 = Nr - 1; r2 >= 1; r2--) {
+        shiftRows(true); subBytes(true); addRound(r2);
+        mixColumns(true);
+      }
+      shiftRows(true); subBytes(true); addRound(0);
+    }
+    return state;
+  }
+  function aesCtrCrypt(key, counter, lengthBits, data) {
+    var out = [];
+    var ctr = counter.slice();
+    while (ctr.length < 16) ctr.push(0);
+    ctr = ctr.slice(0, 16);
+    for (var offset = 0; offset < data.length; offset += 16) {
+      var keystream = aesCryptBlock(key, ctr, false);
+      for (var i = 0; i < 16 && offset + i < data.length; i++)
+        out.push(data[offset + i] ^ keystream[i]);
+      // increment the rightmost lengthBits as a big-endian counter
+      var carry = 1;
+      var bitsLeft = lengthBits;
+      for (var pos = 15; pos >= 0 && carry && bitsLeft > 0; pos--) {
+        var take = Math.min(8, bitsLeft);
+        var mask = (1 << take) - 1;
+        var value = (ctr[pos] & mask) + carry;
+        ctr[pos] = (ctr[pos] & ~mask) | (value & mask);
+        carry = value > mask ? 1 : 0;
+        bitsLeft -= take;
+      }
+    }
+    return out;
+  }
+  function aesCbcCrypt(key, iv, data, decrypt) {
+    var out = [], previous = iv.slice(0, 16);
+    if (!decrypt) {
+      var padded = data.slice();
+      var pad = 16 - (padded.length % 16);
+      for (var i = 0; i < pad; i++) padded.push(pad);
+      for (var offset = 0; offset < padded.length; offset += 16) {
+        var block = [];
+        for (var j = 0; j < 16; j++)
+          block.push(padded[offset + j] ^ previous[j]);
+        previous = aesCryptBlock(key, block, false);
+        out = out.concat(previous);
+      }
+      return out;
+    }
+    if (data.length % 16 !== 0 || data.length === 0)
+      throw subtleError("The operation failed for an operation-specific reason", "OperationError");
+    for (var o2 = 0; o2 < data.length; o2 += 16) {
+      var cipherBlock = data.slice(o2, o2 + 16);
+      var plain = aesCryptBlock(key, cipherBlock, true);
+      for (var k = 0; k < 16; k++) out.push(plain[k] ^ previous[k]);
+      previous = cipherBlock;
+    }
+    var padLen = out[out.length - 1];
+    if (padLen < 1 || padLen > 16)
+      throw subtleError("The operation failed for an operation-specific reason", "OperationError");
+    for (var p = 0; p < padLen; p++)
+      if (out[out.length - 1 - p] !== padLen)
+        throw subtleError("The operation failed for an operation-specific reason", "OperationError");
+    return out.slice(0, out.length - padLen);
+  }
+  function ghash(h, data) {
+    // GHASH over GF(2^128), BigInt polynomial arithmetic.
+    function toBig(bytes) {
+      var v = 0n;
+      for (var i = 0; i < 16; i++) v = (v << 8n) | BigInt(bytes[i] || 0);
+      return v;
+    }
+    function mul(x, y) {
+      var z = 0n, v = y;
+      for (var i = 0; i < 128; i++) {
+        if ((x >> BigInt(127 - i)) & 1n) z ^= v;
+        if (v & 1n) v = (v >> 1n) ^ 0xe1000000000000000000000000000000n;
+        else v >>= 1n;
+      }
+      return z;
+    }
+    var hBig = toBig(h), y = 0n;
+    for (var offset = 0; offset < data.length; offset += 16) {
+      var block = data.slice(offset, offset + 16);
+      while (block.length < 16) block.push(0);
+      y = mul(y ^ toBig(block), hBig);
+    }
+    var out = [];
+    for (var i2 = 15; i2 >= 0; i2--)
+      out.push(Number((y >> BigInt(i2 * 8)) & 255n));
+    return out;
+  }
+  function aesGcmCrypt(key, iv, additionalData, tagLengthBits, data, decrypt) {
+    var tagBytes = (tagLengthBits || 128) / 8;
+    var h = aesCryptBlock(key, new Array(16).fill(0), false);
+    var j0;
+    if (iv.length === 12) {
+      j0 = iv.concat([0, 0, 0, 1]);
+    } else {
+      var lenBlock = [];
+      var ivBits = iv.length * 8;
+      for (var i = 0; i < 8; i++) lenBlock.push(0);
+      for (var j = 7; j >= 0; j--)
+        lenBlock.push(Math.floor(ivBits / Math.pow(2, j * 8)) & 255);
+      var paddedIv = iv.slice();
+      while (paddedIv.length % 16) paddedIv.push(0);
+      j0 = ghash(h, paddedIv.concat(lenBlock));
+    }
+    function inc32(block) {
+      var out = block.slice();
+      var value = ((out[12] << 24) | (out[13] << 16) |
+        (out[14] << 8) | out[15]) >>> 0;
+      value = (value + 1) >>> 0;
+      out[12] = (value >>> 24) & 255; out[13] = (value >>> 16) & 255;
+      out[14] = (value >>> 8) & 255; out[15] = value & 255;
+      return out;
+    }
+    var cipherData = decrypt ? data.slice(0, data.length - tagBytes) : data;
+    if (decrypt && data.length < tagBytes)
+      throw subtleError("The operation failed for an operation-specific reason", "OperationError");
+    var out = [];
+    var counter = inc32(j0);
+    for (var offset = 0; offset < cipherData.length; offset += 16) {
+      var keystream = aesCryptBlock(key, counter, false);
+      for (var k = 0; k < 16 && offset + k < cipherData.length; k++)
+        out.push(cipherData[offset + k] ^ keystream[k]);
+      counter = inc32(counter);
+    }
+    var aad = additionalData || [];
+    var cipherForTag = decrypt ? cipherData : out;
+    var ghashData = [];
+    var paddedAad = aad.slice();
+    while (paddedAad.length % 16) paddedAad.push(0);
+    var paddedCipher = cipherForTag.slice();
+    while (paddedCipher.length % 16) paddedCipher.push(0);
+    ghashData = paddedAad.concat(paddedCipher);
+    var aadBits = aad.length * 8, cipherBits = cipherForTag.length * 8;
+    for (var b = 7; b >= 0; b--)
+      ghashData.push(Math.floor(aadBits / Math.pow(2, b * 8)) & 255);
+    for (var b2 = 7; b2 >= 0; b2--)
+      ghashData.push(Math.floor(cipherBits / Math.pow(2, b2 * 8)) & 255);
+    var s = ghash(h, ghashData);
+    var tagMask = aesCryptBlock(key, j0, false);
+    var tag = [];
+    for (var t = 0; t < tagBytes; t++) tag.push(s[t] ^ tagMask[t]);
+    if (decrypt) {
+      var given = data.slice(data.length - tagBytes);
+      var diff = 0;
+      for (var v = 0; v < tagBytes; v++) diff |= given[v] ^ tag[v];
+      if (diff !== 0)
+        throw subtleError("The operation failed for an operation-specific reason", "OperationError");
+      return out;
+    }
+    return out.concat(tag);
+  }
+  function aesKwWrap(key, data, unwrap) {
+    // RFC 3394 AES Key Wrap.
+    if (!unwrap) {
+      if (data.length < 16 || data.length % 8 !== 0)
+        throw subtleError("The operation failed for an operation-specific reason", "OperationError");
+      var n = data.length / 8;
+      var a = [0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6];
+      var r = [];
+      for (var i = 0; i < n; i++) r.push(data.slice(i * 8, i * 8 + 8));
+      for (var j = 0; j <= 5; j++) {
+        for (var i2 = 1; i2 <= n; i2++) {
+          var b = aesCryptBlock(key, a.concat(r[i2 - 1]), false);
+          var t = n * j + i2;
+          a = b.slice(0, 8);
+          for (var k = 7; k >= 0 && t > 0; k--) {
+            a[k] ^= t & 255;
+            t = Math.floor(t / 256);
+          }
+          r[i2 - 1] = b.slice(8, 16);
+        }
+      }
+      var out = a.slice();
+      r.forEach(function (part) { out = out.concat(part); });
+      return out;
+    }
+    if (data.length < 24 || data.length % 8 !== 0)
+      throw subtleError("The operation failed for an operation-specific reason", "OperationError");
+    var n2 = data.length / 8 - 1;
+    var a2 = data.slice(0, 8);
+    var r2 = [];
+    for (var i3 = 0; i3 < n2; i3++)
+      r2.push(data.slice(8 + i3 * 8, 16 + i3 * 8));
+    for (var j2 = 5; j2 >= 0; j2--) {
+      for (var i4 = n2; i4 >= 1; i4--) {
+        var t2 = n2 * j2 + i4;
+        var aIn = a2.slice();
+        for (var k2 = 7; k2 >= 0 && t2 > 0; k2--) {
+          aIn[k2] ^= t2 & 255;
+          t2 = Math.floor(t2 / 256);
+        }
+        var b2 = aesCryptBlock(key, aIn.concat(r2[i4 - 1]), true);
+        a2 = b2.slice(0, 8);
+        r2[i4 - 1] = b2.slice(8, 16);
+      }
+    }
+    for (var v = 0; v < 8; v++)
+      if (a2[v] !== 0xa6)
+        throw subtleError("The operation failed for an operation-specific reason", "OperationError");
+    var out2 = [];
+    r2.forEach(function (part) { out2 = out2.concat(part); });
+    return out2;
+  }
+  var SUBTLE_USAGES = {
+    "HMAC": ["sign", "verify"],
+    "AES-GCM": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+    "AES-CBC": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+    "AES-CTR": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+    "AES-KW": ["wrapKey", "unwrapKey"],
+    "PBKDF2": ["deriveKey", "deriveBits"],
+    "HKDF": ["deriveKey", "deriveBits"]
+  };
+  function subtleAlgName(algorithm) {
+    var name = normalizeAlgorithm(algorithm).name;
+    var upper = String(name).toUpperCase();
+    var known = ["HMAC", "AES-GCM", "AES-CBC", "AES-CTR", "AES-KW",
+      "PBKDF2", "HKDF", "SHA-1", "SHA-256", "SHA-384", "SHA-512"];
+    return known.indexOf(upper) >= 0 ? upper : name;
+  }
+  function checkUsages(algName, usages) {
+    var allowed = SUBTLE_USAGES[algName];
+    if (!allowed) throw subtleError("Unrecognized algorithm name");
+    if (!Array.isArray(usages) || usages.length === 0) {
+      var err = new SyntaxError("Usages cannot be empty when creating a key.");
+      throw err;
+    }
+    usages.forEach(function (usage) {
+      if (allowed.indexOf(usage) < 0) {
+        var e = new SyntaxError(
+          "Unsupported key usage for " + algName + " key");
+        throw e;
+      }
+    });
+    return usages.slice();
+  }
+  function keyAlgorithmFor(algName, algorithm, byteLength) {
+    if (algName === "HMAC") {
+      var hash = normalizeAlgorithm(
+        algorithm.hash || "SHA-256").name.toUpperCase();
+      return { name: "HMAC",
+               length: algorithm.length !== undefined
+                 ? Number(algorithm.length) : byteLength * 8,
+               hash: { name: hash } };
+    }
+    if (algName.indexOf("AES-") === 0)
+      return { name: algName, length: byteLength * 8 };
+    return { name: algName };
+  }
+  function randomBytesSubtle(n) {
+    return b64ToBytes(hostRandomB64(n) || "");
+  }
+  function subtlePromise(fn) {
+    return Promise.resolve().then(fn);
+  }
+  function requireKeyUsage(key, usage) {
+    var b = cryptoKeyBrand.get(key);
+    if (!b) throw new TypeError("key: not a CryptoKey");
+    if (b.usages.indexOf(usage) < 0)
+      throw subtleError("key does not support the '" + usage + "' operation",
+                        "InvalidAccessError");
+    return b;
+  }
+  function aesEncryptDecrypt(algName, algorithm, keyBytes, data, decrypt) {
+    if (algName === "AES-GCM") {
+      if (!algorithm.iv) throw new TypeError("iv: required");
+      return aesGcmCrypt(keyBytes, toBytes(algorithm.iv, "iv"),
+        algorithm.additionalData
+          ? toBytes(algorithm.additionalData, "additionalData") : [],
+        algorithm.tagLength || 128, data, decrypt);
+    }
+    if (algName === "AES-CBC") {
+      if (!algorithm.iv) throw new TypeError("iv: required");
+      return aesCbcCrypt(keyBytes, toBytes(algorithm.iv, "iv"),
+        data, decrypt);
+    }
+    if (algName === "AES-CTR") {
+      if (!algorithm.counter) throw new TypeError("counter: required");
+      return aesCtrCrypt(keyBytes,
+        toBytes(algorithm.counter, "counter"),
+        algorithm.length || 128, data);
+    }
+    throw subtleError("Unrecognized algorithm name");
+  }
+  function deriveBitsSubtle(algorithm, baseKey, lengthBits) {
+    var algName = subtleAlgName(algorithm);
+    var b = cryptoKeyBrand.get(baseKey);
+    if (!b) throw new TypeError("baseKey: not a CryptoKey");
+    if (lengthBits === null || lengthBits === undefined ||
+        Number(lengthBits) % 8 !== 0)
+      throw subtleError("length must be a multiple of 8", "OperationError");
+    var keyLen = Number(lengthBits) / 8;
+    if (algName === "PBKDF2") {
+      var hash = normalizeAlgorithm(algorithm.hash || "SHA-256")
+        .name.toUpperCase();
+      return pbkdf2Subtle(b.bytes,
+        algorithm.salt ? toBytes(algorithm.salt, "salt") : [],
+        Number(algorithm.iterations) || 1, hash, keyLen);
+    }
+    if (algName === "HKDF") {
+      var hash2 = normalizeAlgorithm(algorithm.hash || "SHA-256")
+        .name.toUpperCase();
+      return hkdfSubtle(hash2, b.bytes,
+        algorithm.salt ? toBytes(algorithm.salt, "salt") : [],
+        algorithm.info ? toBytes(algorithm.info, "info") : [], keyLen);
+    }
+    throw subtleError("Unrecognized algorithm name");
+  }
+  function b64UrlEncode(bytes) {
+    return bytesToB64(bytes).replace(/\+/g, "-").replace(/\//g, "_")
+      .replace(/=+$/, "");
+  }
+  function b64UrlDecode(text) {
+    var b64 = String(text).replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    return b64ToBytes(b64);
+  }
+  function jwkAlgName(algName, byteLength, hashName) {
+    if (algName === "HMAC") {
+      return { "SHA-1": "HS1", "SHA-256": "HS256",
+               "SHA-384": "HS384", "SHA-512": "HS512" }[hashName] || "HS256";
+    }
+    var bits = byteLength * 8;
+    if (algName === "AES-GCM") return "A" + bits + "GCM";
+    if (algName === "AES-CBC") return "A" + bits + "CBC";
+    if (algName === "AES-CTR") return "A" + bits + "CTR";
+    if (algName === "AES-KW") return "A" + bits + "KW";
+    return undefined;
+  }
   var subtleBrand = new WeakMap();
   function SubtleCrypto() {
     throw new TypeError("SubtleCrypto: illegal constructor");
@@ -5806,18 +6437,219 @@
     if (!out)
       return Promise.reject(new DOMException(
         "Unrecognized algorithm name", "NotSupportedError"));
-    return Promise.resolve(bufferFromBytes(out));
-  });
-  ["encrypt", "decrypt", "sign", "verify", "generateKey", "deriveKey",
-   "deriveBits", "importKey", "exportKey", "wrapKey", "unwrapKey"]
-    .forEach(function (name) {
-      defMethod(subtleProto, name, function () {
-        brand(subtleBrand, this, "SubtleCrypto.prototype." + name);
-        return Promise.reject(new DOMException(
-          "SubtleCrypto." + name + " is not implemented in tok-js RT1",
-          "NotSupportedError"));
-      });
+    var result = bufferFromBytes(out);
+    return new Promise(function (resolve) {
+      // Node digest completes on a later task, after
+      // microtasks and nextTick callbacks queued meanwhile
+      if (typeof immediates !== "undefined" && immediates) {
+        // Node digest (threadpool) completes before the check
+        // phase, so it jumps ahead of queued setImmediate
+        immediates.unshift({
+          id: 0, callback: function () { resolve(result); },
+          args: [], refd: true, cleared: false, obj: null
+        });
+      } else queueTask(function () { resolve(result); });
     });
+  });
+
+  defMethod(subtleProto, "generateKey", function (algorithm, extractable, usages) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.generateKey");
+    return subtlePromise(function () {
+      var algName = subtleAlgName(algorithm);
+      var checked = checkUsages(algName, usages);
+      var byteLength;
+      if (algName === "HMAC") {
+        var hash = normalizeAlgorithm(algorithm.hash || "SHA-256")
+          .name.toUpperCase();
+        hashBytes(hash, []);
+        byteLength = algorithm.length !== undefined
+          ? Math.ceil(Number(algorithm.length) / 8)
+          : hashBlockSize(hash);
+      } else if (algName.indexOf("AES-") === 0) {
+        var bits = Number(algorithm.length || 256);
+        if ([128, 192, 256].indexOf(bits) < 0)
+          throw subtleError("Invalid key length", "OperationError");
+        byteLength = bits / 8;
+      } else {
+        throw subtleError("Unrecognized algorithm name");
+      }
+      var bytes = randomBytesSubtle(byteLength);
+      return makeCryptoKey("secret", extractable,
+        keyAlgorithmFor(algName, algorithm, byteLength), checked, bytes);
+    });
+  });
+  defMethod(subtleProto, "importKey", function (format, keyData, algorithm, extractable, usages) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.importKey");
+    return subtlePromise(function () {
+      var algName = subtleAlgName(algorithm);
+      var checked = checkUsages(algName, usages);
+      var bytes;
+      if (format === "raw") {
+        bytes = toBytes(keyData, "keyData");
+      } else if (format === "jwk") {
+        if (!keyData || keyData.kty !== "oct" || typeof keyData.k !== "string")
+          throw new TypeError("keyData: invalid JWK");
+        bytes = b64UrlDecode(keyData.k);
+      } else {
+        throw subtleError("Unsupported key format: " + format);
+      }
+      if (algName.indexOf("AES-") === 0 &&
+          [16, 24, 32].indexOf(bytes.length) < 0)
+        throw subtleError("Invalid key length", "OperationError");
+      if (algName === "HMAC")
+        hashBytes(normalizeAlgorithm(algorithm.hash || "SHA-256")
+          .name.toUpperCase(), []);
+      return makeCryptoKey("secret", extractable,
+        keyAlgorithmFor(algName, algorithm, bytes.length), checked, bytes);
+    });
+  });
+  defMethod(subtleProto, "exportKey", function (format, key) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.exportKey");
+    return subtlePromise(function () {
+      var b = cryptoKeyBrand.get(key);
+      if (!b) throw new TypeError("key: not a CryptoKey");
+      if (!b.extractable)
+        throw subtleError("key is not extractable", "InvalidAccessError");
+      if (format === "raw") return bufferFromBytes(b.bytes);
+      if (format === "jwk") {
+        var jwk = {
+          key_ops: b.usages.slice(), ext: true,
+          kty: "oct", k: b64UrlEncode(b.bytes)
+        };
+        var alg = jwkAlgName(b.algorithm.name, b.bytes.length,
+          b.algorithm.hash && b.algorithm.hash.name);
+        if (alg) jwk.alg = alg;
+        // Node order: key_ops, ext, alg, kty, k
+        return { key_ops: jwk.key_ops, ext: true, alg: jwk.alg,
+                 kty: "oct", k: jwk.k };
+      }
+      throw subtleError("Unsupported key format: " + format);
+    });
+  });
+  defMethod(subtleProto, "sign", function (algorithm, key, data) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.sign");
+    return subtlePromise(function () {
+      var algName = subtleAlgName(algorithm);
+      if (algName !== "HMAC") throw subtleError("Unrecognized algorithm name");
+      var b = requireKeyUsage(key, "sign");
+      return bufferFromBytes(hmacSubtle(b.algorithm.hash.name, b.bytes,
+        toBytes(data, "data")));
+    });
+  });
+  defMethod(subtleProto, "verify", function (algorithm, key, signature, data) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.verify");
+    return subtlePromise(function () {
+      var algName = subtleAlgName(algorithm);
+      if (algName !== "HMAC") throw subtleError("Unrecognized algorithm name");
+      var b = requireKeyUsage(key, "verify");
+      var expected = hmacSubtle(b.algorithm.hash.name, b.bytes,
+        toBytes(data, "data"));
+      var given = toBytes(signature, "signature");
+      if (given.length !== expected.length) return false;
+      var diff = 0;
+      for (var i = 0; i < given.length; i++) diff |= given[i] ^ expected[i];
+      return diff === 0;
+    });
+  });
+  defMethod(subtleProto, "encrypt", function (algorithm, key, data) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.encrypt");
+    return subtlePromise(function () {
+      var algName = subtleAlgName(algorithm);
+      var b = requireKeyUsage(key, "encrypt");
+      return bufferFromBytes(aesEncryptDecrypt(algName, algorithm,
+        b.bytes, toBytes(data, "data"), false));
+    });
+  });
+  defMethod(subtleProto, "decrypt", function (algorithm, key, data) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.decrypt");
+    return subtlePromise(function () {
+      var algName = subtleAlgName(algorithm);
+      var b = requireKeyUsage(key, "decrypt");
+      return bufferFromBytes(aesEncryptDecrypt(algName, algorithm,
+        b.bytes, toBytes(data, "data"), true));
+    });
+  });
+  defMethod(subtleProto, "deriveBits", function (algorithm, baseKey, length) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.deriveBits");
+    return subtlePromise(function () {
+      requireKeyUsage(baseKey, "deriveBits");
+      return bufferFromBytes(deriveBitsSubtle(algorithm, baseKey, length));
+    });
+  });
+  defMethod(subtleProto, "deriveKey", function (algorithm, baseKey, derivedKeyAlgorithm, extractable, usages) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.deriveKey");
+    return subtlePromise(function () {
+      requireKeyUsage(baseKey, "deriveKey");
+      var derivedName = subtleAlgName(derivedKeyAlgorithm);
+      var checked = checkUsages(derivedName, usages);
+      var bits;
+      if (derivedName === "HMAC") {
+        var hash = normalizeAlgorithm(derivedKeyAlgorithm.hash || "SHA-256")
+          .name.toUpperCase();
+        bits = derivedKeyAlgorithm.length !== undefined
+          ? Number(derivedKeyAlgorithm.length)
+          : hashBlockSize(hash) * 8;
+      } else if (derivedName.indexOf("AES-") === 0) {
+        bits = Number(derivedKeyAlgorithm.length || 256);
+      } else {
+        throw subtleError("Unrecognized algorithm name");
+      }
+      var bytes = deriveBitsSubtle(algorithm, baseKey, bits);
+      return makeCryptoKey("secret", extractable,
+        keyAlgorithmFor(derivedName, derivedKeyAlgorithm, bytes.length),
+        checked, bytes);
+    });
+  });
+  defMethod(subtleProto, "wrapKey", function (format, key, wrappingKey, wrapAlgorithm) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.wrapKey");
+    var self = this;
+    return subtlePromise(function () {
+      var wb = requireKeyUsage(wrappingKey, "wrapKey");
+      var b = cryptoKeyBrand.get(key);
+      if (!b) throw new TypeError("key: not a CryptoKey");
+      if (!b.extractable)
+        throw subtleError("key is not extractable", "InvalidAccessError");
+      var exported;
+      if (format === "raw") exported = b.bytes.slice();
+      else if (format === "jwk") {
+        exported = utf8Encode(JSON.stringify({
+          key_ops: b.usages.slice(), ext: true,
+          alg: jwkAlgName(b.algorithm.name, b.bytes.length,
+            b.algorithm.hash && b.algorithm.hash.name),
+          kty: "oct", k: b64UrlEncode(b.bytes)
+        }));
+      } else throw subtleError("Unsupported key format: " + format);
+      var algName = subtleAlgName(wrapAlgorithm);
+      if (algName === "AES-KW")
+        return bufferFromBytes(aesKwWrap(wb.bytes, exported, false));
+      return bufferFromBytes(aesEncryptDecrypt(algName, wrapAlgorithm,
+        wb.bytes, exported, false));
+    });
+  });
+  defMethod(subtleProto, "unwrapKey", function (format, wrappedKey, unwrappingKey, unwrapAlgorithm, unwrappedKeyAlgorithm, extractable, usages) {
+    brand(subtleBrand, this, "SubtleCrypto.prototype.unwrapKey");
+    return subtlePromise(function () {
+      var wb = requireKeyUsage(unwrappingKey, "unwrapKey");
+      var algName = subtleAlgName(unwrapAlgorithm);
+      var wrapped = toBytes(wrappedKey, "wrappedKey");
+      var exported = algName === "AES-KW"
+        ? aesKwWrap(wb.bytes, wrapped, true)
+        : aesEncryptDecrypt(algName, unwrapAlgorithm, wb.bytes,
+            wrapped, true);
+      var derivedName = subtleAlgName(unwrappedKeyAlgorithm);
+      var checked = checkUsages(derivedName, usages);
+      var bytes;
+      if (format === "raw") bytes = exported;
+      else if (format === "jwk") {
+        var jwk = JSON.parse(utf8Decode(exported, false, false, false).text);
+        bytes = b64UrlDecode(jwk.k);
+      } else throw subtleError("Unsupported key format: " + format);
+      return makeCryptoKey("secret", extractable,
+        keyAlgorithmFor(derivedName, unwrappedKeyAlgorithm, bytes.length),
+        checked, bytes);
+    });
+  });
+
   iface("SubtleCrypto", SubtleCrypto, subtleProto);
   var subtleObj = Object.create(subtleProto);
   subtleBrand.set(subtleObj, true);
@@ -5965,6 +6797,7 @@
     brand(performanceBrand, this, "Performance.prototype.mark");
     var entry = new PerformanceMark(name, options);
     perfEntries.push(entry);
+    perfNotify(entry);
     return entry;
   });
   defMethod(performanceProto, "measure", function (name, startOrOptions, endMark) {
@@ -5994,6 +6827,7 @@
       startTime: start, duration: end - start, detail: detail
     });
     perfEntries.push(entry);
+    perfNotify(entry);
     return entry;
   });
   defMethod(performanceProto, "getEntries", function () {
@@ -6041,6 +6875,315 @@
   var performanceObj = Object.create(performanceProto);
   performanceBrand.set(performanceObj, true);
 
+
+  // ---- PerformanceObserver (round 148) ----
+  var perfObservers = [];
+  function PerformanceEntryList(entries) { this._entries = entries; }
+  var perfEntryListProto = {};
+  defMethod(perfEntryListProto, "getEntries", function () {
+    return this._entries.slice();
+  });
+  defMethod(perfEntryListProto, "getEntriesByType", function (type) {
+    return this._entries.filter(function (e) {
+      return perfEntryBrand.get(e).entryType === String(type);
+    });
+  });
+  defMethod(perfEntryListProto, "getEntriesByName", function (name, type) {
+    return this._entries.filter(function (e) {
+      var b = perfEntryBrand.get(e);
+      return b.name === String(name) &&
+        (type === undefined || b.entryType === String(type));
+    });
+  });
+  iface("PerformanceEntryList", PerformanceEntryList, perfEntryListProto);
+  var perfObserverBrand = new WeakMap();
+  function PerformanceObserver(callback) {
+    requireNew(this, PerformanceObserver, "PerformanceObserver");
+    if (typeof callback !== "function") {
+      var err = new TypeError(
+        'The "callback" argument must be of type function. Received ' +
+        nodeReceived(callback));
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    perfObserverBrand.set(this, {
+      callback: callback, types: null, queue: [], scheduled: false
+    });
+    perfObservers.push(this);
+  }
+  var perfObserverProto = {};
+  function perfObserverSchedule(observer) {
+    var b = perfObserverBrand.get(observer);
+    if (!b || b.scheduled || !b.queue.length) return;
+    b.scheduled = true;
+    queueTask(function () {
+      b.scheduled = false;
+      if (!b.queue.length) return;
+      var entries = b.queue;
+      b.queue = [];
+      try {
+        b.callback.call(observer,
+          new PerformanceEntryList(entries), observer);
+      } catch (e) { pendingUncaught.push(e); }
+    });
+  }
+  function perfNotify(entry) {
+    var type = perfEntryBrand.get(entry).entryType;
+    perfObservers.slice().forEach(function (observer) {
+      var b = perfObserverBrand.get(observer);
+      if (b && b.types && b.types.indexOf(type) >= 0) {
+        b.queue.push(entry);
+        perfObserverSchedule(observer);
+      }
+    });
+  }
+  defMethod(perfObserverProto, "observe", function (options) {
+    var b = brand(perfObserverBrand, this,
+      "PerformanceObserver.prototype.observe");
+    options = options || {};
+    var types = null;
+    if (options.entryTypes !== undefined) {
+      types = Array.from(options.entryTypes, String);
+    } else if (options.type !== undefined) {
+      types = [String(options.type)];
+    }
+    if (!types) {
+      var err = new TypeError(
+        'The "options.entryTypes" and "options.type" arguments ' +
+        "must be specified");
+      err.code = "ERR_INVALID_ARG_VALUE";
+      throw err;
+    }
+    b.types = types;
+    if (options.buffered && options.type !== undefined) {
+      perfEntries.forEach(function (entry) {
+        if (types.indexOf(perfEntryBrand.get(entry).entryType) >= 0 &&
+            b.queue.indexOf(entry) < 0)
+          b.queue.push(entry);
+      });
+      perfObserverSchedule(this);
+    }
+  });
+  defMethod(perfObserverProto, "disconnect", function () {
+    var b = brand(perfObserverBrand, this,
+      "PerformanceObserver.prototype.disconnect");
+    b.types = null;
+    b.queue = [];
+  });
+  defMethod(perfObserverProto, "takeRecords", function () {
+    var b = brand(perfObserverBrand, this,
+      "PerformanceObserver.prototype.takeRecords");
+    var entries = b.queue;
+    b.queue = [];
+    return entries;
+  });
+  iface("PerformanceObserver", PerformanceObserver, perfObserverProto);
+  Object.defineProperty(PerformanceObserver, "supportedEntryTypes", {
+    value: Object.freeze(["dns", "function", "gc", "http", "http2",
+      "mark", "measure", "net", "quic", "resource"]),
+    enumerable: true, configurable: true
+  });
+
+  // ---- Web Locks + Scheduler (round 147) ----
+  // Same-realm LockManager: exclusive/shared, ifAvailable,
+  // steal, AbortSignal, query. Scheduler: postTask priorities
+  // (user-blocking > user-visible > background) and yield().
+  var lockBrand = new WeakMap();
+  function Lock(name, mode) {
+    lockBrand.set(this, { name: name, mode: mode });
+  }
+  var lockProto = {};
+  ["name", "mode"].forEach(function (prop) {
+    defGetter(lockProto, prop, function () {
+      var b = lockBrand.get(this);
+      if (!b) throw new TypeError("Lock: illegal invocation");
+      return b[prop];
+    });
+  });
+  iface("Lock", Lock, lockProto);
+  var lockState = { held: [], pending: [] };
+  function lockCanGrant(req) {
+    return !lockState.held.some(function (held) {
+      return held.name === req.name &&
+        (held.mode === "exclusive" || req.mode === "exclusive");
+    });
+  }
+  function lockGrant(req) {
+    lockState.held.push(req);
+    var lock = new Lock(req.name, req.mode);
+    req.lock = lock;
+    var result;
+    try { result = req.callback(lock); }
+    catch (e) { result = Promise.reject(e); }
+    Promise.resolve(result).then(function (value) {
+      lockRelease(req);
+      req.resolve(value);
+    }, function (error) {
+      lockRelease(req);
+      req.reject(error);
+    });
+  }
+  function lockRelease(req) {
+    var idx = lockState.held.indexOf(req);
+    if (idx >= 0) lockState.held.splice(idx, 1);
+    // grant pending requests in FIFO order where possible
+    var progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (var i = 0; i < lockState.pending.length; i++) {
+        var pending = lockState.pending[i];
+        if (lockCanGrant(pending)) {
+          lockState.pending.splice(i, 1);
+          if (pending.onAbort && pending.signal)
+            pending.signal.removeEventListener("abort", pending.onAbort);
+          lockGrant(pending);
+          progressed = true;
+          break;
+        }
+      }
+    }
+  }
+  function LockManager() {}
+  var lockManagerProto = {};
+  defMethod(lockManagerProto, "request", function (name, options, callback) {
+    if (typeof options === "function") {
+      callback = options;
+      options = {};
+    }
+    options = options || {};
+    name = String(name);
+    if (typeof callback !== "function")
+      return Promise.reject(new TypeError(
+        "LockManager.request: callback is not a function"));
+    var mode = options.mode === undefined ? "exclusive" : String(options.mode);
+    if (mode !== "exclusive" && mode !== "shared")
+      return Promise.reject(new TypeError(
+        "LockManager.request: mode must be 'exclusive' or 'shared'"));
+    if (options.signal && options.signal.aborted)
+      return Promise.reject(options.signal.reason);
+    return new Promise(function (resolve, reject) {
+      var req = {
+        name: name, mode: mode, callback: callback,
+        resolve: resolve, reject: reject,
+        signal: options.signal || null, onAbort: null
+      };
+      if (options.steal) {
+        lockState.held = lockState.held.filter(function (held) {
+          if (held.name === name) {
+            held.reject(new DOMException(
+              "Lock was stolen", "AbortError"));
+            return false;
+          }
+          return true;
+        });
+        lockGrant(req);
+        return;
+      }
+      if (lockCanGrant(req) &&
+          !lockState.pending.some(function (p) { return p.name === name; })) {
+        lockGrant(req);
+        return;
+      }
+      if (options.ifAvailable) {
+        var result;
+        try { result = callback(null); }
+        catch (e) { reject(e); return; }
+        Promise.resolve(result).then(resolve, reject);
+        return;
+      }
+      if (req.signal) {
+        req.onAbort = function () {
+          var idx = lockState.pending.indexOf(req);
+          if (idx >= 0) {
+            lockState.pending.splice(idx, 1);
+            reject(req.signal.reason);
+          }
+        };
+        req.signal.addEventListener("abort", req.onAbort, { once: true });
+      }
+      lockState.pending.push(req);
+    });
+  });
+  defMethod(lockManagerProto, "query", function () {
+    function snapshot(list) {
+      return list.map(function (req) {
+        return { name: req.name, mode: req.mode, clientId: "tok-js" };
+      });
+    }
+    return Promise.resolve({
+      held: snapshot(lockState.held),
+      pending: snapshot(lockState.pending)
+    });
+  });
+  iface("LockManager", LockManager, lockManagerProto);
+  var lockManagerObj = Object.create(lockManagerProto);
+
+  var schedulerQueues = {
+    "user-blocking": [], "user-visible": [], "background": []
+  };
+  var schedulerScheduled = false;
+  function schedulerPump() {
+    schedulerScheduled = false;
+    var priorities = ["user-blocking", "user-visible", "background"];
+    for (var i = 0; i < priorities.length; i++) {
+      var queue = schedulerQueues[priorities[i]];
+      if (queue.length) {
+        var task = queue.shift();
+        if (schedulerQueues["user-blocking"].length ||
+            schedulerQueues["user-visible"].length ||
+            schedulerQueues["background"].length)
+          schedulerSchedule();
+        if (task.signal && task.signal.aborted) {
+          task.reject(task.signal.reason);
+          return;
+        }
+        try { task.resolve(task.callback()); }
+        catch (e) { task.reject(e); }
+        return;
+      }
+    }
+  }
+  function schedulerSchedule() {
+    if (schedulerScheduled) return;
+    schedulerScheduled = true;
+    queueTask(schedulerPump);
+  }
+  function Scheduler() {}
+  var schedulerProto = {};
+  defMethod(schedulerProto, "postTask", function (callback, options) {
+    options = options || {};
+    var priority = options.priority === undefined
+      ? "user-visible" : String(options.priority);
+    if (!schedulerQueues[priority])
+      return Promise.reject(new TypeError(
+        "Scheduler.postTask: invalid priority '" + priority + "'"));
+    if (typeof callback !== "function")
+      return Promise.reject(new TypeError(
+        "Scheduler.postTask: callback is not a function"));
+    if (options.signal && options.signal.aborted)
+      return Promise.reject(options.signal.reason);
+    return new Promise(function (resolve, reject) {
+      var task = { callback: callback, resolve: resolve,
+                   reject: reject, signal: options.signal || null };
+      var delay = Number(options.delay) || 0;
+      if (delay > 0) {
+        setTimeoutFn(function () {
+          schedulerQueues[priority].push(task);
+          schedulerSchedule();
+        }, delay);
+      } else {
+        schedulerQueues[priority].push(task);
+        schedulerSchedule();
+      }
+    });
+  });
+  defMethod(schedulerProto, "yield", function (options) {
+    options = options || {};
+    return this.postTask(function () {}, options);
+  });
+  iface("Scheduler", Scheduler, schedulerProto);
+  var schedulerObj = Object.create(schedulerProto);
+
   var navigatorObj = {};
   Object.defineProperties(navigatorObj, {
     userAgent: { value: "tok-js/" + VERSION, enumerable: true },
@@ -6050,7 +7193,8 @@
     hardwareConcurrency: {
       value: hostInfo.cpus || 1, enumerable: true
     },
-    platform: { value: hostInfo.platform || "linux", enumerable: true }
+    platform: { value: hostInfo.platform || "linux", enumerable: true },
+    locks: { value: lockManagerObj, enumerable: true }
   });
   Object.defineProperty(navigatorObj, Symbol.toStringTag,
     { value: "Navigator", configurable: true });
@@ -7175,6 +8319,7 @@
   defGlobal("crypto", cryptoObj, true);
   defGlobal("performance", performanceObj, true);
   defGlobal("navigator", navigatorObj, true);
+  defGlobal("scheduler", schedulerObj, true);
 
   [DOMException, Event, CustomEvent, MessageEvent, ErrorEvent,
    PromiseRejectionEvent, CloseEvent, EventTarget,
@@ -7183,6 +8328,7 @@
    TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream,
    ArrayBuffer, DataView, Crypto, SubtleCrypto, CryptoKey,
    Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure,
+   PerformanceObserver, PerformanceEntryList,
    MessageChannel, MessagePort, BroadcastChannel,
    ReadableStream, ReadableStreamDefaultReader,
    ReadableStreamDefaultController, ReadableByteStreamController,

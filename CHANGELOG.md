@@ -4,6 +4,94 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## 0.7.0 — 2026-12-25
+
+25 WPT/Test262 rounds (tests 133-157), most-used first,
+differential vs Node.
+
+- Array index descriptors: accessor/non-writable/
+  non-enumerable/non-configurable indices, define past end,
+  length shrink over named indices, freeze/seal, methods
+  seeing getters, TypedArray define validation (test 133).
+- Array species: subclass results for slice/concat/filter/
+  map/splice/flat/flatMap, Symbol.species overrides,
+  Array.of/from constructor `this`; toSorted/toReversed/
+  with/toSpliced stay plain Array (test 134).
+- Promise species/subclass: resolve/reject/then/catch/
+  finally/combinators/withResolvers/try return subclass
+  instances, species overrides and throwing getters
+  (test 135).
+- Map/Set/WeakMap/WeakSet constructor adder: subclass
+  set/add overrides called during construction, iterator
+  closing on adder throw (test 136).
+- Rest parameter patterns (array/object/nested, arrows,
+  methods, generators, async, classes) and accessor arity
+  early errors (test 137).
+- Function.prototype callable, call/apply/bind validation,
+  wrapper prototypes for Boolean/Number/String (test 138).
+- String.prototype.localeCompare options: numeric,
+  sensitivity, caseFirst, ignorePunctuation, enum
+  validation. No Intl object (test 139).
+- RegExp non-Unicode escapes: \u{...} is a quantifier
+  without u/v, identity/octal/control escapes (test 140).
+- RegExp v flag \q{...} string literals in unicodeSets
+  classes, set operations, negated-class SyntaxError
+  (test 141).
+- SubtleCrypto symmetric operations: HMAC and
+  AES-GCM/CBC/CTR/KW generate/import/export (raw/JWK),
+  sign/verify, encrypt/decrypt, PBKDF2/HKDF deriveBits/
+  deriveKey, wrapKey/unwrapKey. Asymmetric algorithms
+  remain NotSupportedError (test 142).
+- WebSocket client over ws:// (handshake, frames,
+  fragmentation, ping/pong, close). Honest limit: wss://
+  has no TLS client yet and fails async with close 1006
+  (test 143).
+- Node http server loopback via host serve ops, fetch and
+  http.get clients. https server remains a stub (test 144).
+- Node net TCP server/client over new host TCP ops
+  9091-9095, BlockList/SocketAddress basics (test 145).
+- Node child_process spawn/exec/execFile/fork and sync
+  variants over host spawn ops. Honest limit: fork has no
+  IPC channel (test 146).
+- navigator.locks (exclusive/shared/ifAvailable/steal/
+  abort/query) and scheduler.postTask/yield priorities.
+  Node 24 has no global scheduler; tok-js follows WPT
+  (test 147).
+- PerformanceObserver over mark/measure, buffered delivery
+  with type, takeRecords/disconnect, perf_hooks wiring and
+  monitorEventLoopDelay shape. Only mark/measure entries
+  are produced (test 148).
+- URLPattern search/hash group capture, component
+  normalization, invalid-pattern validation with
+  ERR_INVALID_URL_PATTERN (test 149).
+- Node vm createContext/runInContext/runInNewContext/
+  isContext and Script. Honest limit: no separate realm,
+  intrinsics are shared and only scanned sandbox names are
+  bound (test 150).
+- Node node:test basic runner: test/describe/it/hooks/
+  skip/todo/mock, TAP reporter. Honest limit: run() file
+  runner is not implemented (test 151).
+- url.domainToASCII/domainToUnicode and real punycode
+  module (encode/decode/toASCII/toUnicode/ucs2) (test 152).
+- process.loadEnvFile/getBuiltinModule/source-maps flags/
+  allowedNodeEnvironmentFlags, util.parseArgs/getCallSites
+  (test 153).
+- Callable stream/module exports, events.captureRejections,
+  events.on async iterator, errorMonitor (test 154).
+- Node crypto createCipheriv/createDecipheriv AES-GCM/
+  CBC/CTR sharing the SubtleCrypto AES core,
+  generateKeySync KeyObjects, scrypt/scryptSync via host
+  libcrypto with pure-JS fallback (test 155).
+- Error-message exactness: Object.fromEntries entry,
+  structuredClone, delete unqualified identifier,
+  destructuring null/undefined, call/apply non-function,
+  Response/Request clone (test 156).
+- Async ordering: process.nextTick before promise
+  microtasks (including nextTick queued inside a
+  microtask), queueMicrotask, Blob/Response body reads,
+  events.once, fetch data URL, subtle digest,
+  setImmediate, timers (test 157).
+
 ## 0.6.0 — 2026-12-24
 
 25 WPT/Test262 rounds (tests 108-132), most-used first.
