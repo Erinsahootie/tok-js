@@ -8065,6 +8065,21 @@ fn compileTopLevel(body:i64, isAsync:i64) -> i64 !io {
   ctxFnKind[ctxDepth - 1] = isAsync
   ctxHandlerDepth[ctxDepth - 1] = 0
   pushScope()
+  // GlobalDeclarationInstantiation: var bindings exist
+  // (undefined) on the global object before any statement
+  // runs, so `var BM = BM || {}` (Bing) reads undefined
+  // instead of throwing ReferenceError. Define-if-absent
+  // only; initializers still store in statement order.
+  saveNs2 := nsN
+  modCollectVars(body)
+  for i in saveNs2..nsN {
+    if nsName[i] != 0 {
+      emitLoadName(internLit("__tokEvalVar"))
+      emitConstStr(nsName[i])
+      emit(38, 1); emit(13, 0)
+    }
+  }
+  nsN = saveNs2
   compileBlockBody(body)
   emit(2, 0); emit(46, 0)
   fLoc[fid] = ctxNLocals[ctxDepth - 1]
@@ -20535,10 +20550,14 @@ fn iterNext(it:i64, outVal:i64) -> bool !io {
     vTag[outVal] = T_UNDEF; vNum[outVal] = 0.0; vObj[outVal] = 0;
     ret true
   }
-  if vTag[src] == T_ARR && isProxyObj(vObj[src]) {
+  if (vTag[src] == T_ARR && isProxyObj(vObj[src])) ||
+     (vTag[src] == T_OBJ && oKind[vObj[src]] != 5 &&
+      oKind[vObj[src]] != 6) {
+    // Array iterator over a Proxy or a plain array-like
+    // object: length + indexed Gets (NodeList shape).
     so := vObj[src]
     i := oFunc[it]
-    getPropTriple(T_ARR, 0.0, so, idLength)
+    getPropTriple(vTag[src], 0.0, so, idLength)
     if excFlag != 0 {
       oFunc[it] = -1
       vTag[outVal] = T_UNDEF; vObj[outVal] = 0;
@@ -20557,7 +20576,7 @@ fn iterNext(it:i64, outVal:i64) -> bool !io {
       ret false
     }
     name := internStr(numToStr(f64(i)))
-    getPropTriple(T_ARR, 0.0, so, name)
+    getPropTriple(vTag[src], 0.0, so, name)
     if excFlag != 0 {
       oFunc[it] = -1
       vTag[outVal] = T_UNDEF; vObj[outVal] = 0;
@@ -21555,8 +21574,11 @@ fn mapSetBuiltin(id:i64) -> bool !io {
     tmpPop(); tmpPop(); tmpPop(); tmpPop();
     finishObj(T_OBJ, o); ret true
   }
-  // array keys/values/entries
-  if bThisT == T_ARR &&
+  // array keys/values/entries (generic: real arrays and
+  // array-like objects, e.g. NodeList via Bing's polyfill)
+  if (bThisT == T_ARR ||
+      (bThisT == T_OBJ && oKind[bThisO] != 5 &&
+       oKind[bThisO] != 6)) &&
      (id == idbKeys || id == idbValues || id == idbEntries) {
     mode := 0
     if id == idbValues { mode = 1 }
@@ -24375,7 +24397,13 @@ fn builtinDispatch(id:i64, name:i64) -> bool !io {
   if (id == idbKeys || id == idbValues || id == idbEntries ||
       id == idbForEach) &&
      ((bThisT == T_OBJ && (oKind[bThisO] == 5 || oKind[bThisO] == 6)) ||
-      (bThisT == T_ARR && id != idbForEach)) {
+      (bThisT == T_ARR && id != idbForEach) ||
+      // Array.prototype.keys/values/entries are generic over
+      // array-likes (Bing assigns Array values onto
+      // NodeList.prototype): a no-arg call on an object
+      // receiver is the Array form, not Object.values(obj)
+      // (whose receiver is the Object constructor).
+      (id != idbForEach && bArgc == 0 && bThisT == T_OBJ)) {
     ret mapSetBuiltin(id)
   }
   if id == idbFromCharCode || id == idbFromCodePoint ||

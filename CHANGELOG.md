@@ -4,6 +4,15 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## 0.4.5 — 2026-12-24
+
+- Array.prototype.keys/values/entries generic over array-likes
+  (Bing assigns Array.prototype.values onto NodeList.prototype;
+  test 51).
+- Global `var` hoisting: bindings instantiated as undefined on
+  the global object before a script runs (Bing `var BM = BM || {}`;
+  test 52). Microsoft/Bing round in Pluto.
+
 ## 0.4.4 — 2026-12-23
 
 - Error.stack V8 frame shape `at name (<anonymous>:1:1)`
