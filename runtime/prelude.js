@@ -36,6 +36,8 @@
   var host = globalThis.__tokHost;
   if (typeof host !== "function") return;
   delete globalThis.__tokHost;
+  var legacyClearFn = globalThis.__tokLegacyClear;
+  delete globalThis.__tokLegacyClear;
 
   // Engine gaps polyfilled (standard builtins the bare engine
   // lacks; user code gets them too).
@@ -72,7 +74,7 @@
     }, writable: true, configurable: true });
   } } catch (e) {}
 
-  var VERSION = "0.4.0";
+  var VERSION = "0.5.0";
   var engineConsole = globalThis.console;
 
   // ---- small utilities ----
@@ -91,6 +93,15 @@
     Object.defineProperty(obj, name, {
       get: get, configurable: true, enumerable: false
     });
+  }
+  function defSpecies(ctor) {
+    var get = function () { return this; };
+    try {
+      Object.defineProperty(get, "name",
+        { value: "get [Symbol.species]", configurable: true });
+    } catch (e) {}
+    Object.defineProperty(ctor, Symbol.species,
+      { get: get, configurable: true, enumerable: false });
   }
   function brand(map, obj, what) {
     var v = map.get(obj);
@@ -1440,6 +1451,7 @@
       return arrayBufferProto.transfer.call(this, newLength);
     });
   iface("ArrayBuffer", ArrayBuffer, arrayBufferProto);
+  defSpecies(ArrayBuffer);
   ArrayBuffer.isView = function (v) {
     return isTypedArray(v) || dataViewBrand.has(v);
   };
@@ -1479,12 +1491,21 @@
     Uint8ClampedArray: { size: 1, convert: function (v) {
       v = Number(v);
       if (Number.isNaN(v)) return 0;
-      return Math.min(255, Math.max(0, Math.round(v)));
+      if (v <= 0) return 0;
+      if (v >= 255) return 255;
+      // ToUint8Clamp rounds half to even, not half up:
+      // 0.5->0, 1.5->2, 2.5->2, 254.5->254 (Test262
+      // TypedArray clamp conversion).
+      var f = Math.floor(v);
+      if (v - f > 0.5) return f + 1;
+      if (v - f < 0.5) return f;
+      return f % 2 === 0 ? f : f + 1;
     } },
     Int16Array: { size: 2, convert: function (v) { return (Number(v) << 16) >> 16; } },
     Uint16Array: { size: 2, convert: function (v) { return Number(v) & 65535; } },
     Int32Array: { size: 4, convert: function (v) { return Number(v) | 0; } },
     Uint32Array: { size: 4, convert: function (v) { return Number(v) >>> 0; } },
+    Float16Array: { size: 2, convert: function (v) { return Math.f16round(Number(v)); } },
     Float32Array: { size: 4, convert: function (v) { return fround32(v); } },
     Float64Array: { size: 8, convert: function (v) { return Number(v); } },
     BigInt64Array: { size: 8, bigint: true,
@@ -1510,7 +1531,8 @@
       return (bufGet(b, off) | (bufGet(b, off + 1) << 8) |
         (bufGet(b, off + 2) << 16) |
         (bufGet(b, off + 3) << 24)) >>> 0;
-    if (name === "Float32Array" || name === "Float64Array")
+    if (name === "Float16Array" || name === "Float32Array" ||
+        name === "Float64Array")
       return bufReadFloat(b, off, internal.size, true);
     // BigInt kinds
     var v = 0n;
@@ -1524,7 +1546,8 @@
     var name = internal.kind;
     var converted = TYPED_KINDS[name].convert(value);
     if (internal.size === 1) { bufSet(b, off, converted); return; }
-    if (name === "Float32Array" || name === "Float64Array") {
+    if (name === "Float16Array" || name === "Float32Array" ||
+        name === "Float64Array") {
       bufWriteFloat(b, off, converted, internal.size, true);
       return;
     }
@@ -1562,8 +1585,8 @@
       for (var j = 0; j < size; j++)
         bits = (bits << 8n) | BigInt(bytes[off + j]);
     }
-    var expBits = size === 4 ? 8 : 11;
-    var fracBits = size === 4 ? 23 : 52;
+    var expBits = size === 2 ? 5 : size === 4 ? 8 : 11;
+    var fracBits = size === 2 ? 10 : size === 4 ? 23 : 52;
     var sign = (bits >> BigInt(size * 8 - 1)) & 1n;
     var exp = Number((bits >> BigInt(fracBits)) &
       ((1n << BigInt(expBits)) - 1n));
@@ -1582,8 +1605,8 @@
     return sign ? -value : value;
   }
   function writeFloat(bytes, off, value, size, littleEndian) {
-    var expBits = size === 4 ? 8 : 11;
-    var fracBits = size === 4 ? 23 : 52;
+    var expBits = size === 2 ? 5 : size === 4 ? 8 : 11;
+    var fracBits = size === 2 ? 10 : size === 4 ? 23 : 52;
     var bias = (1 << (expBits - 1)) - 1;
     var sign = (value < 0 || sameValue(value, -0)) ? 1n : 0n;
     var abs = Math.abs(value);
@@ -1688,33 +1711,65 @@
     }
     var proto = Object.create(typedArrayBaseProto);
     iface(name, Ctor, proto);
+    // Node: no own Symbol.toStringTag on each TypedArray
+    // prototype; the %TypedArray%.prototype accessor answers
+    // the kind name for instances, undefined otherwise.
+    delete proto[Symbol.toStringTag];
     Object.setPrototypeOf(Ctor, TypedArrayBase);
-    Ctor.BYTES_PER_ELEMENT = kind.size;
-    proto.BYTES_PER_ELEMENT = kind.size;
-    Ctor.from = function (source, mapFn, thisArg) {
-      var items = isTypedArray(source) || Array.isArray(source) ||
-        (source && typeof source.length === "number")
-        ? Array.prototype.slice.call(source) : Array.from(source);
-      if (mapFn !== undefined) {
-        if (typeof mapFn !== "function")
-          throw new TypeError(name + ".from: mapFn is not a function");
-        items = items.map(function (v, i) { return mapFn.call(thisArg, v, i); });
-      }
-      return new Ctor(items);
-    };
-    Ctor.of = function () { return new Ctor([].slice.call(arguments)); };
+    // Test262 TypedArray BYTES_PER_ELEMENT/prototype: locked,
+    // non-enumerable on both ctor and prototype. from/of live
+    // on the shared %TypedArray% base (below), not own here.
+    Object.defineProperty(Ctor, "prototype",
+      { value: proto, writable: false, enumerable: false,
+        configurable: false });
+    Object.defineProperty(Ctor, "BYTES_PER_ELEMENT",
+      { value: kind.size, writable: false, enumerable: false,
+        configurable: false });
+    Object.defineProperty(proto, "BYTES_PER_ELEMENT",
+      { value: kind.size, writable: false, enumerable: false,
+        configurable: false });
     return Ctor;
   }
   function TypedArrayBase() {
     throw new TypeError("Abstract class TypedArray not directly constructable");
   }
-  TypedArrayBase.prototype = typedArrayBaseProto;
+  Object.defineProperty(TypedArrayBase, "prototype",
+    { value: typedArrayBaseProto, writable: false,
+      enumerable: false, configurable: false });
+  try {
+    Object.defineProperty(TypedArrayBase, "name",
+      { value: "TypedArray", configurable: true });
+  } catch (e) {}
+  defMethod(TypedArrayBase, "from", function from(source) {
+    var Ctor = this;
+    var mapFn = arguments[1], thisArg = arguments[2];
+    var items = isTypedArray(source) || Array.isArray(source) ||
+      (source && typeof source.length === "number")
+      ? Array.prototype.slice.call(source) : Array.from(source);
+    if (mapFn !== undefined) {
+      if (typeof mapFn !== "function")
+        throw new TypeError("TypedArray.from: mapFn is not a function");
+      items = items.map(function (v, i) {
+        return mapFn.call(thisArg, v, i);
+      });
+    }
+    return new Ctor(items);
+  });
+  defMethod(TypedArrayBase, "of", function of() {
+    return new this([].slice.call(arguments));
+  });
+  defSpecies(TypedArrayBase);
+  var taTagGet = function () {
+    var internal = viewBrand.get(this);
+    return internal ? internal.kind : undefined;
+  };
+  try {
+    Object.defineProperty(taTagGet, "name",
+      { value: "get [Symbol.toStringTag]", configurable: true });
+  } catch (e) {}
   Object.defineProperty(typedArrayBaseProto, Symbol.toStringTag, {
     configurable: true,
-    get: function () {
-      var internal = viewBrand.get(this);
-      return internal ? internal.kind : undefined;
-    }
+    get: taTagGet
   });
   function viewLength(internal) {
     if (bufferBrand.get(internal.buffer).detached) return 0;
@@ -1918,10 +1973,21 @@
     var items = [];
     for (var i = 0; i < viewLength(internal); i++) items.push(this[i]);
     if (compareFn !== undefined && typeof compareFn !== "function")
-      throw new TypeError("sort: compareFn is not a function");
+      throw new TypeError("The comparison function must be " +
+        "either a function or undefined: " + String(compareFn));
     items.sort(compareFn || function (a, b) {
+      // Default TypedArray sort is a total numeric order
+      // (CompareTypedArrayElements): NaN sorts last, -0
+      // before +0. A plain a<b comparator leaves NaN
+      // wherever it started and the array unsorted.
+      if (a !== a) return b !== b ? 0 : 1;
+      if (b !== b) return -1;
       if (a < b) return -1;
       if (a > b) return 1;
+      if (a === 0 && b === 0) {
+        var ai = 1 / a, bi = 1 / b;
+        if (ai !== bi) return ai < bi ? -1 : 1;
+      }
       return 0;
     });
     for (var j = 0; j < items.length; j++) writeElement(internal, j, items[j]);
@@ -2082,38 +2148,268 @@
     typedArrayCtors[name] = makeTypedArrayCtor(name);
   });
   var Uint8ArrayCtor = typedArrayCtors.Uint8Array;
-  // Uint8Array base64/hex (TC39; Bun has, Node 24 flag-gated)
-  defMethod(Uint8ArrayCtor.prototype, "toBase64", function (options) {
-    viewInternal(this, "Uint8Array.prototype.toBase64");
-    var b64 = bytesToB64(toBytes(this, "toBase64"));
-    if (options && options.alphabet === "base64url")
-      b64 = b64.replace(/\+/g, "-").replace(/\//g, "_");
-    if (options && options.omitPadding) b64 = b64.replace(/=+$/, "");
-    return b64;
-  });
-  defMethod(Uint8ArrayCtor.prototype, "toHex", function () {
-    viewInternal(this, "Uint8Array.prototype.toHex");
-    return toBytes(this, "toHex").map(function (b) {
-      return b.toString(16).padStart(2, "0");
-    }).join("");
-  });
-  Uint8ArrayCtor.fromBase64 = function (string, options) {
-    string = String(string);
-    var alphabet = options && options.alphabet;
-    if (alphabet === "base64url")
-      string = string.replace(/-/g, "+").replace(/_/g, "/");
-    return new Uint8ArrayCtor(b64ToBytes(atobFn(string).split("")
-      .map(function (ch) { return ch.charCodeAt(0); })));
-  };
-  Uint8ArrayCtor.fromHex = function (string) {
-    string = String(string);
-    if (string.length % 2 !== 0 || /[^0-9a-fA-F]/.test(string))
-      throw new SyntaxError("Uint8Array.fromHex: invalid hex string");
-    var bytes = [];
-    for (var i = 0; i < string.length; i += 2)
-      bytes.push(parseInt(string.slice(i, i + 2), 16));
-    return new Uint8ArrayCtor(bytes);
-  };
+  // Uint8Array base64/hex (TC39 stage 4; Node 24 lacks the
+  // whole family, so test 106 asserts internally and prints
+  // one line either way). Named function expressions give
+  // the spec name; the short parameter lists give the spec
+  // length (toBase64/toHex 0, the rest 1), options ride in
+  // arguments[1] / arguments[0].
+  function u8Internal(self, what) {
+    var internal = viewBrand.get(self);
+    if (!internal || internal.kind !== "Uint8Array")
+      throw new TypeError(what + ": illegal invocation");
+    return internal;
+  }
+  // Detached or shrunk-resizable (fixed-length view now out
+  // of bounds) is a TypeError, checked after option getters
+  // have run, per spec order.
+  function u8CheckBounds(internal, what) {
+    var b = bufferBrand.get(internal.buffer);
+    if (b.detached ||
+        internal.byteOffset + internal.length > b.len)
+      throw new TypeError(what +
+        ": Uint8Array is detached or out of bounds");
+    return b;
+  }
+  function u8Options(options) {
+    if (options === undefined) return {};
+    if (options !== null &&
+        (typeof options === "object" ||
+         typeof options === "function"))
+      return options;
+    throw new TypeError("options is not an object");
+  }
+  function u8Alphabet(opts) {
+    var alphabet = opts.alphabet;
+    if (alphabet === undefined) return "base64";
+    if (alphabet !== "base64" && alphabet !== "base64url")
+      throw new TypeError("invalid alphabet");
+    return alphabet;
+  }
+  function u8LastChunk(opts) {
+    var handling = opts.lastChunkHandling;
+    if (handling === undefined) return "loose";
+    if (handling !== "loose" && handling !== "strict" &&
+        handling !== "stop-before-partial")
+      throw new TypeError("invalid lastChunkHandling");
+    return handling;
+  }
+  function u8String(string, what) {
+    if (typeof string !== "string")
+      throw new TypeError(what + ": argument is not a string");
+    return string;
+  }
+  // DecodeBase64Chunk over 2-4 alphabet values. Returns the
+  // byte list, or null when strict extra bits are nonzero.
+  function b64Chunk(vals, throwOnExtraBits) {
+    var v0 = vals[0], v1 = vals[1];
+    var v2 = vals.length > 2 ? vals[2] : 0;
+    var v3 = vals.length > 3 ? vals[3] : 0;
+    if (vals.length === 2) {
+      if (throwOnExtraBits && (v1 & 15) !== 0) return null;
+      return [(v0 << 2) | (v1 >> 4)];
+    }
+    if (vals.length === 3) {
+      if (throwOnExtraBits && (v2 & 3) !== 0) return null;
+      return [(v0 << 2) | (v1 >> 4),
+              ((v1 & 15) << 4) | (v2 >> 2)];
+    }
+    return [(v0 << 2) | (v1 >> 4),
+            ((v1 & 15) << 4) | (v2 >> 2),
+            ((v2 & 3) << 6) | v3];
+  }
+  // FromBase64: {read, bytes, error}. ASCII whitespace is
+  // skipped; padding must complete the final chunk; decoding
+  // stops at a chunk boundary once maxLength bytes are in
+  // (setFromBase64 capacity), leaving read at the last full
+  // chunk. Bytes decoded before an error are still returned
+  // so setFromBase64 writes them before throwing.
+  function fromBase64Impl(string, alphabet, handling,
+                          maxLength) {
+    var slen = string.length;
+    var bytes = [], read = 0, index = 0, chunk = [];
+    function fail() {
+      return { read: read, bytes: bytes,
+               error: new SyntaxError(
+                 "invalid base64 string") };
+    }
+    function skipWs(i) {
+      while (i < slen) {
+        var c = string.charCodeAt(i);
+        if (c !== 9 && c !== 10 && c !== 12 && c !== 13 &&
+            c !== 32)
+          break;
+        i++;
+      }
+      return i;
+    }
+    if (maxLength === 0)
+      return { read: 0, bytes: bytes, error: null };
+    while (true) {
+      index = skipWs(index);
+      if (index === slen) {
+        if (chunk.length > 0) {
+          if (handling === "stop-before-partial")
+            return { read: read, bytes: bytes, error: null };
+          if (handling === "strict" || chunk.length === 1)
+            return fail();
+          var tail = b64Chunk(chunk, false);
+          for (var t = 0; t < tail.length; t++)
+            bytes.push(tail[t]);
+        }
+        return { read: slen, bytes: bytes, error: null };
+      }
+      var code = string.charCodeAt(index);
+      index++;
+      if (code === 61) { // "="
+        if (chunk.length < 2) return fail();
+        index = skipWs(index);
+        if (chunk.length === 2) {
+          if (index === slen) {
+            if (handling === "stop-before-partial")
+              return { read: read, bytes: bytes,
+                       error: null };
+            return fail();
+          }
+          if (string.charCodeAt(index) === 61)
+            index = skipWs(index + 1);
+        }
+        if (index < slen) return fail();
+        var decoded = b64Chunk(chunk,
+                               handling === "strict");
+        if (decoded === null) return fail();
+        for (var d = 0; d < decoded.length; d++)
+          bytes.push(decoded[d]);
+        return { read: slen, bytes: bytes, error: null };
+      }
+      var val;
+      if (code >= 65 && code <= 90) val = code - 65;
+      else if (code >= 97 && code <= 122) val = code - 71;
+      else if (code >= 48 && code <= 57) val = code + 4;
+      else if (alphabet === "base64" && code === 43) val = 62;
+      else if (alphabet === "base64" && code === 47) val = 63;
+      else if (alphabet === "base64url" && code === 45)
+        val = 62;
+      else if (alphabet === "base64url" && code === 95)
+        val = 63;
+      else return fail();
+      var remaining = maxLength - bytes.length;
+      if ((remaining === 1 && chunk.length === 2) ||
+          (remaining === 2 && chunk.length === 3))
+        return { read: read, bytes: bytes, error: null };
+      chunk.push(val);
+      if (chunk.length === 4) {
+        var full = b64Chunk(chunk, false);
+        bytes.push(full[0], full[1], full[2]);
+        chunk = [];
+        read = index;
+        if (bytes.length === maxLength)
+          return { read: read, bytes: bytes, error: null };
+      }
+    }
+  }
+  // FromHex: {read, bytes, error}. Odd length fails before
+  // any byte; pairs past maxLength are not even validated.
+  function hexVal(code) {
+    if (code >= 48 && code <= 57) return code - 48;
+    if (code >= 97 && code <= 102) return code - 87;
+    if (code >= 65 && code <= 70) return code - 55;
+    return -1;
+  }
+  function fromHexImpl(string, maxLength) {
+    var length = string.length, bytes = [], read = 0;
+    if (length % 2 !== 0)
+      return { read: 0, bytes: bytes,
+               error: new SyntaxError("invalid hex string") };
+    while (read < length && bytes.length < maxLength) {
+      var hi = hexVal(string.charCodeAt(read));
+      var lo = hexVal(string.charCodeAt(read + 1));
+      if (hi < 0 || lo < 0)
+        return { read: read, bytes: bytes,
+                 error: new SyntaxError(
+                   "invalid hex string") };
+      read += 2;
+      bytes.push(hi * 16 + lo);
+    }
+    return { read: read, bytes: bytes, error: null };
+  }
+  defMethod(Uint8ArrayCtor.prototype, "toBase64",
+    function toBase64() {
+      var internal = u8Internal(this,
+        "Uint8Array.prototype.toBase64");
+      var opts = u8Options(arguments[0]);
+      var alphabet = u8Alphabet(opts);
+      var omitPadding = !!opts.omitPadding;
+      var b = u8CheckBounds(internal,
+        "Uint8Array.prototype.toBase64");
+      var b64 = bytesToB64(bufSliceArray(b,
+        internal.byteOffset,
+        internal.byteOffset + internal.length));
+      if (alphabet === "base64url")
+        b64 = b64.replace(/\+/g, "-").replace(/\//g, "_");
+      if (omitPadding) b64 = b64.replace(/=+$/, "");
+      return b64;
+    });
+  defMethod(Uint8ArrayCtor.prototype, "toHex",
+    function toHex() {
+      var internal = u8Internal(this,
+        "Uint8Array.prototype.toHex");
+      var b = u8CheckBounds(internal,
+        "Uint8Array.prototype.toHex");
+      return bufSliceArray(b, internal.byteOffset,
+        internal.byteOffset + internal.length)
+        .map(function (byte) {
+          return byte.toString(16).padStart(2, "0");
+        }).join("");
+    });
+  defMethod(Uint8ArrayCtor, "fromBase64",
+    function fromBase64(string) {
+      u8String(string, "Uint8Array.fromBase64");
+      var opts = u8Options(arguments[1]);
+      var result = fromBase64Impl(string, u8Alphabet(opts),
+        u8LastChunk(opts), Infinity);
+      if (result.error) throw result.error;
+      return new Uint8ArrayCtor(result.bytes);
+    });
+  defMethod(Uint8ArrayCtor.prototype, "setFromBase64",
+    function setFromBase64(string) {
+      var internal = u8Internal(this,
+        "Uint8Array.prototype.setFromBase64");
+      u8String(string, "Uint8Array.prototype.setFromBase64");
+      var opts = u8Options(arguments[1]);
+      var alphabet = u8Alphabet(opts);
+      var handling = u8LastChunk(opts);
+      var b = u8CheckBounds(internal,
+        "Uint8Array.prototype.setFromBase64");
+      var result = fromBase64Impl(string, alphabet, handling,
+                                  internal.length);
+      bufWriteArray(b, internal.byteOffset, result.bytes, 0,
+                    result.bytes.length);
+      if (result.error) throw result.error;
+      return { read: result.read,
+               written: result.bytes.length };
+    });
+  defMethod(Uint8ArrayCtor, "fromHex",
+    function fromHex(string) {
+      u8String(string, "Uint8Array.fromHex");
+      var result = fromHexImpl(string, Infinity);
+      if (result.error) throw result.error;
+      return new Uint8ArrayCtor(result.bytes);
+    });
+  defMethod(Uint8ArrayCtor.prototype, "setFromHex",
+    function setFromHex(string) {
+      var internal = u8Internal(this,
+        "Uint8Array.prototype.setFromHex");
+      u8String(string, "Uint8Array.prototype.setFromHex");
+      var b = u8CheckBounds(internal,
+        "Uint8Array.prototype.setFromHex");
+      var result = fromHexImpl(string, internal.length);
+      bufWriteArray(b, internal.byteOffset, result.bytes, 0,
+                    result.bytes.length);
+      if (result.error) throw result.error;
+      return { read: result.read,
+               written: result.bytes.length };
+    });
 
   // ---- DataView ----
   var dataViewBrand = new WeakMap();
@@ -2160,7 +2456,7 @@
   }
   function dvInt(size, signed, bigint) {
     return {
-      get: function (offset, littleEndian) {
+      get: function (offset) { var littleEndian = arguments[1];
         var c = dvCheck(this, offset, size, "DataView get");
         var b = bufferBrand.get(c.internal.buffer);
         if (bigint) {
@@ -2180,7 +2476,7 @@
           uv -= Math.pow(2, size * 8);
         return uv;
       },
-      set: function (offset, value, littleEndian) {
+      set: function (offset, value) { var littleEndian = arguments[2];
         var c = dvCheck(this, offset, size, "DataView set");
         var b = bufferBrand.get(c.internal.buffer);
         if (bigint) {
@@ -2210,13 +2506,13 @@
       defMethod(dataViewProto, "get" + spec[0], pair.get);
       defMethod(dataViewProto, "set" + spec[0], pair.set);
     });
-  [["Float32", 4], ["Float64", 8]].forEach(function (spec) {
-    defMethod(dataViewProto, "get" + spec[0], function (offset, le) {
+  [["Float16", 2], ["Float32", 4], ["Float64", 8]].forEach(function (spec) {
+    defMethod(dataViewProto, "get" + spec[0], function (offset) { var le = arguments[1];
       var c = dvCheck(this, offset, spec[1], "DataView get" + spec[0]);
       return bufReadFloat(bufferBrand.get(c.internal.buffer),
                           c.at, spec[1], !!le);
     });
-    defMethod(dataViewProto, "set" + spec[0], function (offset, value, le) {
+    defMethod(dataViewProto, "set" + spec[0], function (offset, value) { var le = arguments[2];
       var c = dvCheck(this, offset, spec[1], "DataView set" + spec[0]);
       bufWriteFloat(bufferBrand.get(c.internal.buffer),
                     c.at, Number(value), spec[1], !!le);
@@ -5661,20 +5957,19 @@
   });
 
   // Host entry points, captured by handle in cli.tok / called
-  // by the engine's rejection tracker. Non-enumerable; user
-  // code overwriting them cannot hijack the loop (handle) but
-  // could break its own rejection events -- same trust shape
-  // as Pluto's __pluto* globals.
+  // by the engine's rejection tracker. Locked
+  // (non-writable, non-configurable, non-enumerable): user
+  // code can neither overwrite nor delete them.
   Object.defineProperty(globalThis, "__tokLoopStep", {
-    value: loopStep, writable: true, configurable: true,
+    value: loopStep, writable: false, configurable: false,
     enumerable: false
   });
   Object.defineProperty(globalThis, "__tokFireUnhandledRejection", {
-    value: fireUnhandledRejection, writable: true, configurable: true,
-    enumerable: false
+    value: fireUnhandledRejection, writable: false,
+    configurable: false, enumerable: false
   });
   Object.defineProperty(globalThis, "__tokFireRejectionHandled", {
-    value: fireRejectionHandled, writable: true, configurable: true,
-    enumerable: false
+    value: fireRejectionHandled, writable: false,
+    configurable: false, enumerable: false
   });
 })();

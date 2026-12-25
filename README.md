@@ -58,7 +58,7 @@ AbortController/AbortSignal, Event/EventTarget/CustomEvent/
 MessageEvent/ErrorEvent/PromiseRejectionEvent, DOMException
 (`instanceof Error`), Crypto (`getRandomValues`, `randomUUID`,
 `subtle.digest` SHA-1/256/384/512), performance.now/timeOrigin
-+ mark/measure, `navigator.userAgent` (`tok-js/0.4.5`),
++ mark/measure, `navigator.userAgent` (`tok-js/0.5.0`),
 MessageChannel/MessagePort, BroadcastChannel (same-process),
 Readable/Writable/Transform streams, Compression/
 DecompressionStream (zlib), `self`, `reportError`, `onerror`/
@@ -474,7 +474,7 @@ direct/indirect `eval` and the `Function` constructor, TDZ for
 
 Builtins: `console.log/error/warn`, `Math.*`, Array
 push/pop/shift/unshift/slice/splice/join/indexOf/includes/map/filter/reduce/
-reduceRight/forEach/find/findIndex/findLast/findLastIndex/some/every/sort/reverse/concat/fill/flat/flatMap/at/toSorted/toReversed/isArray/from,
+reduceRight/forEach/find/findIndex/findLast/findLastIndex/some/every/sort/reverse/concat/fill/flat/flatMap/at/toSorted/toReversed/with/toSpliced/isArray/from,
 String charAt/charCodeAt/codePointAt/fromCharCode/fromCodePoint/
 indexOf/lastIndexOf/includes/startsWith/endsWith/slice/
 substring/split/toUpperCase/toLowerCase/trim/trimStart/trimEnd/repeat/

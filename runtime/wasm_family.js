@@ -3675,7 +3675,7 @@
           fallbacks: wjStats.fallbacks
         };
       },
-      writable: true, enumerable: false, configurable: true
+      writable: false, enumerable: false, configurable: false
     });
   }
 })();

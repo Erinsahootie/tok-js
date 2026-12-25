@@ -366,7 +366,7 @@ Options, ranked:
   pluto-js lib feature-on 456/0/2, tok_production 1/1).
   CLI score now 43/43 WinterTC interfaces present (BYOB trio
   present-but-TypeError) + all 25 globals except the 6
-  WebAssembly ones; `navigator.userAgent` is `tok-js/0.4.0`.
+  WebAssembly ones; `navigator.userAgent` is `tok-js/0.5.0`.
   Differential: `tests/runtime/run.py` — 20 scripts identical
   stdout+exit under tok-js/Node v24.22.1/Bun 1.4.4 (fetch
   against a harness localhost server) + 7 tok-only scripts

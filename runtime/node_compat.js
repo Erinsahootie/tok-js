@@ -2039,7 +2039,8 @@
     }
   };
   ["Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
-   "Int32Array", "Uint32Array", "Float32Array", "Float64Array",
+   "Int32Array", "Uint32Array", "Float16Array", "Float32Array",
+   "Float64Array",
    "BigInt64Array", "BigUint64Array"].forEach(function (name) {
     utilTypesObj["is" + name] = function (v) {
       return isTypedArray(v) && v[Symbol.toStringTag] === name;
@@ -4599,6 +4600,7 @@
       }
       var wrapper = indirectEval(Module.wrap(code));
       var requireFn = makeRequire(pathModule.dirname(resolved), mod);
+      if (legacyClearFn) legacyClearFn();
       wrapper.call(mod.exports, mod.exports, requireFn, mod,
         resolved, pathModule.dirname(resolved));
       mod.loaded = true;
@@ -4616,6 +4618,7 @@
     try {
       var wrapper = indirectEval(Module.wrap(String(code)));
       var requireFn = makeRequire(processObj.cwd(), mod);
+      if (legacyClearFn) legacyClearFn();
       wrapper.call(mod.exports, mod.exports, requireFn, mod,
         "[eval]", processObj.cwd());
       mod.loaded = true;
@@ -4664,8 +4667,8 @@
   };
   Object.keys(nodeHostEntries).forEach(function (name) {
     Object.defineProperty(globalThis, name, {
-      value: nodeHostEntries[name], writable: true,
-      configurable: true, enumerable: false
+      value: nodeHostEntries[name], writable: false,
+      configurable: false, enumerable: false
     });
   });
 

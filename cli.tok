@@ -93,7 +93,9 @@ fn cliInstallRuntime() -> bool !io {
     arena_reset(mark)
     ret false
   }
+  jsLegacyHook = 1
   ok := jsEval(sub(buf, 0, n))
+  jsLegacyClear()
   arena_reset(mark)
   if !ok {
     eprint("tok-js: runtime prelude failed: ")
@@ -358,13 +360,13 @@ fn main() -> i64 !io {
     if one[0] == '1' { jsSetJitEnabled(0) }
   }
   if nargs() < 2 {
-    print("tok-js 0.4.0 — usage: tok-js FILE.js|FILE.mjs|FILE.cjs | tok-js -e CODE [args...]\n")
+    print("tok-js 0.5.0 — usage: tok-js FILE.js|FILE.mjs|FILE.cjs | tok-js -e CODE [args...]\n")
     ret 2
   }
   a1 := arg(1)
   if (len(a1) == 9 && a1[0] == '-') ||
      (len(a1) == 2 && a1[0] == '-' && a1[1] == 'v') {
-    print("tok-js 0.4.0\n")
+    print("tok-js 0.5.0\n")
     ret 0
   }
   if len(a1) == 2 && a1[0] == '-' && a1[1] == 'e' {
