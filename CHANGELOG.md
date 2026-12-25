@@ -4,6 +4,276 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## 0.6.0 — 2026-12-24
+
+25 WPT/Test262 rounds (tests 108-132), most-used first.
+
+- RegExp ignoreCase Canonicalize: Unicode simple case
+  folding under u/v (Kelvin sign, long s, Angstrom, final
+  sigma, micro sign, sharp s, Greek/Cyrillic fold
+  exceptions) and the non-Unicode uppercase rule without u
+  (Kelvin/long-s/sharp-s do not fold; e-acute/Greek/Cyrillic
+  do). Non-ASCII literals and classes are code-point atoms
+  now (classes store code-point ranges, negated classes and
+  \D/\W/\S complements span the full range), backreferences
+  compare code point by code point, \w/\b gain Kelvin/long-s
+  under iu, dot excludes U+2028/U+2029 and consumes a code
+  point under u/v, search steps by code point. Honest
+  limits: astral literal/class quantifiers in non-u mode
+  repeat the whole code point (Node repeats the low
+  surrogate), and V8's modifier-group quirk
+  (/(?i:\u212A)/u not matching "k") is not replicated --
+  spec folding applies (test 108).
+- Date toString/toTimeString long zone name:
+  "GMT-0700 (Mountain Standard Time)" from the host zone
+  name (TZ env, else /etc/localtime) via a common-zone
+  standard/daylight table keyed by tm_isdst; unknown/POSIX
+  zones fall back to Node's (GMT+HH:MM) form. Verified
+  byte-identical to Node in ~100 zones, winter and summer
+  (test 109).
+- StringToNumber strict grammar: unsigned 0b/0o/0x integers
+  (exact rounding, like parseInt), full StrWhiteSpace
+  trimming (NBSP/BOM/Zs/line terminators), decimal shape
+  validated (signed hex, "1e", ".e3", "1_000", trailing junk
+  and bare sign/dot are NaN; "Infinity" must be exact)
+  (test 110).
+- Date.parse fallback for common non-ISO formats: RFC 2822,
+  Date.toString round-trip (incl. parenthesised zone name),
+  MM/DD/YYYY and YYYY/MM/DD (two-digit-year pivot at 50),
+  month names in any order, AM/PM, GMT/UTC and US zone
+  abbreviations, +-HHMM/+-HH:MM offsets; ISO still wins
+  first, unknown words stay NaN (V8's substring month scan
+  not replicated) (test 111).
+
+- RegExp \s is the full Unicode White_Space-minus-NEL-plus-
+  BOM set (NBSP, Ogham space mark, U+2000-U+200A, LS/PS,
+  NNBSP, MMSP, ideographic space, U+FEFF; U+0085/U+180E are
+  not \s), and \p{White_Space} differs at exactly U+0085
+  (in) and U+FEFF (out). Class set-union merge no longer
+  loses the outer class tail ([\w,]/[\s,]/[\d\s] fixed),
+  multiline ^/$ recognise U+2028/U+2029, lastIndex is a
+  UTF-16 unit index (empty-match advance included), split/
+  replace step by code point, and dot consumes a BMP code
+  point with or without u/v. Honest limit: astral text in
+  non-u/v mode is whole-code-point, not surrogate halves
+  (test 112).
+- String.prototype.localeCompare beyond Latin-1: sign-only
+  ICU root/en-like multi-level collation -- primary base
+  letters via canonical decomposition (Latin Extended,
+  Vietnamese, Greek, Cyrillic incl. extra letters, Hebrew
+  finals, Arabic hamza forms, Armenian/Georgian/Cherokee
+  case, kana), secondary accents in ICU order plus stroke/
+  ligature variants, tertiary case/form (fullwidth/circled),
+  punctuation < digits < letters, script order for common
+  scripts. Canonically equivalent strings compare 0. No
+  Intl: locale/options ignored, no locale-specific rules
+  (Swedish, numeric collation), Han is code-point order,
+  Thai/Indic internal and unlisted scripts approximate
+  (test 113).
+- Date local-time DST transitions: spring-forward gap wall
+  times shift forward by the gap (02:30 -> 03:30 daylight,
+  was 01:30 standard in western zones) and fall-back
+  ambiguous wall times pick the earlier instant in both
+  hemispheres, via candidate-offset validation in
+  makeMsLocal (constructor, setters, local parse). Verified
+  byte-identical to Node in 12 zones incl. 30/45-minute DST
+  and the Apia date-line skip; ~40 more common zone long
+  names added (test 114).
+- ArrayBuffer detached wording + resizable views: V8
+  "Cannot perform ... on a detached ArrayBuffer" messages
+  and validation order across ArrayBuffer slice/resize/
+  transfer/transferToFixedLength (transfer preserves
+  resizability, resize incompatible-receiver wording),
+  %TypedArray% methods/iterators (subarray excepted),
+  DataView constructor/get/set/getters, and constructors;
+  length-tracking views follow resizable shrink/grow and
+  fixed views out of bounds after shrink report length/
+  byteLength/byteOffset 0 and throw the detached wording.
+  structuredClone detached/transfer-list DataCloneError
+  wording, Blob/File part messages, TextDecoder/body/
+  digest/Buffer.from(view) reading detached as empty while
+  Buffer.from(buffer) throws Construct (test 115).
+- Sloppy-mode `this` binding (OrdinaryCallBindThis):
+  null/undefined substitute globalThis, primitives box to a
+  fresh wrapper, in plain/call/apply/bind/Reflect calls,
+  getters/setters, callback thisArgs, generators and async
+  functions; strict functions and arrows keep/capture the
+  exact value. globalThis[Symbol.toStringTag] is "global"
+  (configurable, embedders may redefine) (test 116).
+- Generic Array.prototype receivers: Array/String same-named
+  methods are distinct function objects (slice/indexOf/
+  lastIndexOf/includes/concat/at/toString), generic methods
+  work on string/array-like/primitive receivers (boxed once,
+  callback third argument is the wrapper), mutating methods
+  on strings throw the String-exotic read-only wording,
+  concat honours Symbol.isConcatSpreadable, and
+  Array.prototype.toString delegates to the receiver's join
+  (TypedArray detached wording preserved). String wrapper
+  exotic own properties: indices enumerable, length not,
+  both read-only/non-configurable in keys/descriptors/
+  spread/assign (test 117).
+- Generic String receivers + brand checks: every
+  String.prototype method throws "called on null or
+  undefined" (trimLeft/trimRight alias names), the string
+  iterator ToStrings any receiver, String/Number/Boolean/
+  Function toString and String/Number/Boolean valueOf are
+  distinct functions with brand errors (Number wrapper
+  radix works), Object.prototype.valueOf ToObjects.
+  Map/Set/WeakMap/WeakSet/Array keys/values/entries/
+  forEach/has/delete/clear/get/set/add are distinct
+  functions with exact-brand incompatible-receiver wording
+  (receiver described V8-style, proxies as their target);
+  RegExp exec/test and Promise then/catch/finally wording
+  likewise (test 118).
+- node:crypto hashes: createHash/createHmac for md5, sha1,
+  sha224, sha256, sha384, sha512, sha512-224, sha512-256
+  (Transform streams, update/digest/copy for Hash, no copy
+  for Hmac, finalized errors), pbkdf2/pbkdf2Sync and
+  hkdf/hkdfSync, honest getHashes list. Honest limits:
+  ripemd160 and the rest of OpenSSL's list are not
+  implemented, ciphers/sign/verify/key generation/scrypt
+  stay stubs (test 119).
+- Console inspect Node defaults, in both the engine
+  inspect (console.log) and the prelude inspect
+  (console.dir, util.format/inspect): depth-2 truncation
+  with [Object]/[Array]/[Map]/[Set]/[Promise] labels,
+  circular <ref *N>/[Circular *N] via a print-order
+  pre-scan, constructor prefixes (Foo { x: 1 }, Map/Set
+  subclass forms), [class Foo]/[Function (anonymous)],
+  Node quote choice and $-key quoting, %s depth-0 with
+  custom-toString/BigInt/-0 handling, %o showHidden +
+  depth-null vs %O depth-2, dir/util.inspect depth
+  options. Honest limits: no breakLength wrapping, no
+  maxArrayLength/maxStringLength, Error inspect has no
+  stack (test 120).
+- TextDecoder/TextEncoder Node shape: WHATWG maximal-
+  subpart U+FFFD replacement in UTF-8 decoding (shared
+  by fetch/fs/Buffer paths), UTF-16 lone surrogates as
+  U+FFFD with streaming lead-surrogate/odd-byte holds,
+  label wording with the label as given (replacement
+  labels report "replacement"), options/decode-argument/
+  brand/no-new wording, enumerable prototype members in
+  Node order with Node function names, length 0. Honest
+  limit: encodings beyond utf-8/utf-16le/utf-16be/
+  windows-1252 (shift_jis, gbk, iso-8859-2, ...) throw
+  RangeError (test 121).
+- Proxy trap invariants: V8 wording for has/
+  deleteProperty on non-extensible targets, set on a
+  non-configurable accessor without a setter, get on a
+  non-configurable accessor without a getter,
+  getOwnPropertyDescriptor/defineProperty descriptor
+  compatibility against non-configurable target
+  properties (kind/enumerable/writable/value/get/set,
+  incl. V8's double-space defineProperty messages),
+  ownKeys extra-keys vs missing-key, construct
+  non-object result value and non-constructor target.
+  Source-name-dependent messages (non-callable apply
+  trap) are not replicated (test 122).
+- Timer callback receivers: setTimeout/setInterval
+  callbacks run with the Timeout handle as `this`,
+  setImmediate with the Immediate handle; Node callback-
+  argument wording (shared Received-tail formatting),
+  Timeout valueOf/Symbol.toPrimitive/prototype shape,
+  refresh reschedules after firing but not after clear.
+  Event-loop ordering between immediates/timers/nextTick
+  and Timeout internal-field inspect stay as they were
+  (test 123).
+- Function.prototype.toString returns the verbatim source
+  slice for user functions, arrows, methods/accessors
+  (object and class, async/generator, private/static;
+  static methods exclude the `static` keyword as Node
+  does) and whole class text for classes; eval-created
+  functions keep their eval source, new Function uses the
+  Node anonymous form, bound/builtin/prelude functions stay
+  [native code]. Honest limit: source spans are capped at
+  262144 token/node indices per parse to protect arena
+  headroom, past which functions keep the native form
+  (test 124).
+- URL percent-encoding preservation and WHATWG encode
+  sets: existing %XX triplets (and bare %/invalid %zz)
+  survive verbatim in path/query/hash/userinfo/opaque
+  paths instead of decoding (%2F no longer becomes a path
+  separator) or double-encoding; per-component encode sets
+  match WHATWG (path keeps |[]'+, hash keeps {}|^?#,
+  opaque paths keep space/<>, special-scheme query encodes
+  the apostrophe) (test 125).
+- URL host parsing: special schemes get domain-to-ASCII
+  (punycode IDNA labels, fullwidth and ideographic-dot
+  mapping, soft-hyphen removal, Unicode lowercase, NFC),
+  IPv4 in short/octal/hex forms with ends-in-a-number
+  failure, and canonical IPv6 with longest-zero-run
+  compression; forbidden host code points fail,
+  non-special hosts are opaque (%XX kept), host/hostname
+  setters validate and no-op on bad input keeping the old
+  port when the new one is absent/empty/invalid, and
+  special-scheme slash handling matches (https:///a,
+  http:path against a same-scheme base, file drive paths).
+  Honest limit: UTS46 is approximate, no bidi/joiner
+  context checks (test 126).
+- Error inspect: console.log and util.inspect print the
+  stack verbatim (subclass header rewritten to the
+  constructor name), own enumerable props plus
+  non-enumerable [cause]/[errors] in a trailing block,
+  and a multiline Error forces multiline parents
+  (object/array/Map/Set/Promise); a bare Error shows its
+  stack at any depth, one with printable props counts as
+  an object for the depth limit. InstallErrorCause now
+  installs cause even when undefined, in subclasses and
+  AggregateError too. Sparse-array inspect no longer walks
+  virtual holes (new Array(2^32-1) prints instantly).
+  Honest limits: no breakLength wrapping, stack text is
+  captured at construction so later name/message edits do
+  not rewrite its header (test 127).
+
+- assert failure messages: Node +/- diffs with sorted keys
+  for deepStrictEqual/strictEqual (nested, extra/missing,
+  Map/Set/TypedArray/Buffer, getters, symbol keys, circular),
+  same-structure and reference-equal headers, custom-message
+  diff append, match/throws/rejects validation wording
+  (constructor, RegExp, object Comparison, validation
+  function), ifError/fail, AssertionError generatedMessage,
+  loose deepEqual and a real assert/strict module;
+  deepStrictEqual now checks prototypes, symbol keys, Error
+  name/message, ArrayBuffer/DataView contents, unordered
+  Map/Set deep entries and circular pairs. Honest limit:
+  assert.ok() without a message shows the value, not the
+  caller's source expression (no stack locations) (test 128).
+- util.inspect options: maxArrayLength/maxStringLength
+  truncation (arrays, TypedArrays, Map/Set), sorted keys,
+  colors, getters, numericSeparator, breakLength wrapping
+  with array column grouping, compact true/false,
+  WeakMap/WeakSet/ArrayBuffer/DataView shapes,
+  inspect.colors/styles/defaultOptions, customInspect,
+  formatWithOptions honouring options, %d/%i BigInt, and
+  Array.prototype.sort(undefined) no longer throws (engine).
+  Honest limits: engine console.log inspect still prints
+  long values on one line; grouping column count is
+  approximated for exotic entry shapes (test 129).
+- console.table Node shape: Unicode box borders, (index)
+  and (iteration index)/Key columns, Values column for
+  primitive rows (mixed rows get key columns plus Values),
+  quoted strings, missing cells blank vs explicit
+  undefined, columns filter (test 130).
+- Buffer validation: alloc size type/range wording, from()
+  first-argument wording, concat list/list[i]/length types,
+  write integer value ranges (was silently wrapping),
+  byteLength argument range, compare buf1/buf2 and indexOf
+  value types, swap ERR_INVALID_BUFFER_SIZE, byteLength
+  unknown-encoding utf8 fallback, poolSize 65536,
+  buffer.transcode (test 131).
+- fs/module/URL error wording: strerror text in fs errors
+  (ENOENT: no such file or directory, open '...'),
+  readFile on a directory is EISDIR read, writeFile errors
+  report open, numeric fd paths for readFileSync, require
+  stack names the requiring file, unknown node: builtin
+  ERR_UNKNOWN_BUILTIN_MODULE, Invalid URL carries
+  ERR_INVALID_URL, querystring unescape keeps + literal
+  (parse converts it) with lenient percent-decoding,
+  URLSearchParams stringifies non-object initializers,
+  atob/btoa Node "Invalid character" message,
+  EventEmitter symbol eventNames and ERR_UNHANDLED_ERROR
+  (test 132).
+
 ## 0.5.0 — 2026-12-24
 
 55 WPT/Test262 rounds (tests 53-107), most-used first, Erin authorized push at 55.

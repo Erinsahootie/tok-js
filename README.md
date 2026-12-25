@@ -58,7 +58,7 @@ AbortController/AbortSignal, Event/EventTarget/CustomEvent/
 MessageEvent/ErrorEvent/PromiseRejectionEvent, DOMException
 (`instanceof Error`), Crypto (`getRandomValues`, `randomUUID`,
 `subtle.digest` SHA-1/256/384/512), performance.now/timeOrigin
-+ mark/measure, `navigator.userAgent` (`tok-js/0.5.0`),
++ mark/measure, `navigator.userAgent` (`tok-js/0.6.0`),
 MessageChannel/MessagePort, BroadcastChannel (same-process),
 Readable/Writable/Transform streams, Compression/
 DecompressionStream (zlib), `self`, `reportError`, `onerror`/
@@ -908,9 +908,13 @@ setters, `getTimezoneOffset`, `toISOString` (RangeError on invalid),
 `toString`/`toDateString`/`toTimeString`, `toJSON`, `valueOf`.
 Parsing is the ISO 8601 subset (`YYYY[-MM[-DD]]`, optional
 `THH:mm[:ss[.fff]]`, `Z`/`±HH:mm`/`±HHmm` zones, signed 6-digit
-years; date-only is UTC, zone-less date-time is local); month-name
-and RFC formats parse as NaN. `toString` omits Node's parenthesised
-long zone name (`... GMT-0700`, no `(Mountain Standard Time)`).
+years; date-only is UTC, zone-less date-time is local), plus a
+fallback for the common non-ISO formats (RFC 2822, the
+`Date.toString` form, `MM/DD/YYYY`, month names, AM/PM, GMT/US
+zone abbreviations, `±HHMM` offsets). `toString`/`toTimeString`
+append Node's parenthesised long zone name
+(`... GMT-0700 (Mountain Standard Time)`) for common host zones,
+`(GMT±HH:MM)` otherwise.
 Local times inside a DST spring-forward gap resolve to the
 pre-transition offset (Node shifts forward past the gap); fall-back
 overlap matches Node. Invalid dates behave as in Node
@@ -1060,7 +1064,8 @@ Honest remaining gaps, and why they remain:
   reassignment not generally enforced, import attributes
   rejected, `import.meta` url only, import-map scopes/prefix
   mappings unhonoured in the realm, RegExp over UTF-8 bytes
-  (no `\p{...}`, ASCII case folding), Promise species/statics
+  with code-point atoms/classes and spec ignoreCase
+  Canonicalize, Promise species/statics
   validation, Map/Set linear lookup, sort insertion sort,
   deadline not checked inside long builtin loops (regex/sort).
 - **Pluto side:** DOM binding families, production wiring,

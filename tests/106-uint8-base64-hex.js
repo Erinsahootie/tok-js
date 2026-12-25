@@ -229,7 +229,9 @@ if (typeof Uint8Array.fromBase64 !== "function") {
   throws(() => dview.setFromHex("aabb"), TypeError,
          "detached setFromHex");
   const rbuf = new ArrayBuffer(4, { maxByteLength: 8 });
-  const rview = new Uint8Array(rbuf);
+  // fixed-length view: shrunk out of bounds (a tracking
+  // view would just follow the buffer to length 2)
+  const rview = new Uint8Array(rbuf, 0, 4);
   rbuf.resize(2);
   throws(() => rview.toHex(), TypeError, "shrunk toHex");
   throws(() => rview.setFromHex("aabb"), TypeError,

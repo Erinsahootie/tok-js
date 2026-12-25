@@ -74,7 +74,7 @@
     }, writable: true, configurable: true });
   } } catch (e) {}
 
-  var VERSION = "0.5.0";
+  var VERSION = "0.6.0";
   var engineConsole = globalThis.console;
 
   // ---- small utilities ----
@@ -107,6 +107,31 @@
     var v = map.get(obj);
     if (v === undefined) throw new TypeError(what + ": illegal invocation");
     return v;
+  }
+  // Node ERR_INVALID_ARG_TYPE "Received ..." tail
+  function nodeReceived(v) {
+    if (v === undefined) return "undefined";
+    if (v === null) return "null";
+    var t = typeof v;
+    if (t === "string") return "type string ('" + v + "')";
+    if (t === "number" || t === "boolean")
+      return "type " + t + " (" + String(v) + ")";
+    if (t === "symbol") return "type symbol (" + String(v) + ")";
+    if (t === "bigint") return "type bigint (" + String(v) + "n)";
+    if (t === "function")
+      return "type function (" +
+        (v.name ? "[Function: " + v.name + "]"
+                : "[Function (anonymous)]") + ")";
+    var cn = v.constructor && v.constructor.name;
+    return "an instance of " + (cn || "Object");
+  }
+  function checkOptionsObject(options) {
+    if (options !== undefined && options !== null &&
+        typeof options !== "object" &&
+        typeof options !== "function")
+      throw new TypeError(
+        'The "options" argument must be of type object. ' +
+        "Received " + nodeReceived(options));
   }
   function illegalCtor(name) {
     return function () { throw new TypeError(name + ": illegal constructor"); };
@@ -204,7 +229,7 @@
       var c = data.charCodeAt(i);
       if (c > 255)
         throw new DOMException(
-          "The string to be encoded contains characters outside of the Latin1 range.",
+          "Invalid character",
           "InvalidCharacterError");
       bytes.push(c);
     }
@@ -213,7 +238,7 @@
   function atobFn(data) {
     data = String(data).replace(/[\t\n\f\r ]/g, "");
     if (data.length % 4 === 1)
-      throw new DOMException("The string to be decoded is not correctly encoded.",
+      throw new DOMException("Invalid character",
         "InvalidCharacterError");
     var pad = 0;
     if (data.endsWith("==")) pad = 2;
@@ -221,11 +246,11 @@
     var body = pad ? data.slice(0, -pad) : data;
     for (var i = 0; i < body.length; i++) {
       if (B64REV[body[i]] === undefined)
-        throw new DOMException("The string to be decoded is not correctly encoded.",
+        throw new DOMException("Invalid character",
           "InvalidCharacterError");
     }
     if (pad && data.length % 4 !== 0)
-      throw new DOMException("The string to be decoded is not correctly encoded.",
+      throw new DOMException("Invalid character",
         "InvalidCharacterError");
     var bytes = b64ToBytes(body);
     var parts = [];
@@ -236,76 +261,570 @@
   }
 
   // ---- inspect (console formatting) ----
-  // RT4 hook: node_compat registers Buffer/Timeout formatting.
+  // Node util.inspect defaults, mirroring the engine inspect
+  // in js.tok: depth 2, <ref *N>/[Circular *N], constructor
+  // prefixes, quote choice. inspect(v, maxDepth, showHidden);
+  // strings are quoted (callers pass top-level strings raw).
+  // breakLength wrapping + array column grouping included
+  // (test 129); Promise state not shown.
   var inspectHook = null;
-  function inspect(v, depth, seen) {
-    if (inspectHook && v !== null && typeof v === "object") {
-      var hooked = inspectHook(v, depth);
-      if (typeof hooked === "string") return hooked;
+  function inspQuoteStr(v) {
+    var hasS = v.indexOf("'") >= 0, hasD = v.indexOf('"') >= 0;
+    var q = "'";
+    if (hasS && !hasD) q = '"';
+    else if (hasS && hasD && v.indexOf("`") < 0 &&
+             v.indexOf("${") < 0) q = "`";
+    var out = q;
+    for (var i = 0; i < v.length; i++) {
+      var c = v.charCodeAt(i), ch = v[i];
+      if (ch === q || ch === "\\") out += "\\" + ch;
+      else if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else if (c < 32 || c === 127)
+        out += "\\x" + (c < 16 ? "0" : "") + c.toString(16).toUpperCase();
+      else if (c >= 0xd800 && c <= 0xdfff &&
+               !(c <= 0xdbff && i + 1 < v.length &&
+                 v.charCodeAt(i + 1) >= 0xdc00 &&
+                 v.charCodeAt(i + 1) <= 0xdfff) &&
+               !(c >= 0xdc00 && i > 0 &&
+                 v.charCodeAt(i - 1) >= 0xd800 &&
+                 v.charCodeAt(i - 1) <= 0xdbff))
+        out += "\\u" + c.toString(16);
+      else out += ch;
     }
-    if (v === null) return "null";
-    if (v === undefined) return "undefined";
-    var t = typeof v;
-    if (t === "string") return depth > 0 ? "'" + v.replace(/'/g, "\\'") + "'" : v;
-    if (t === "number") return sameValue(v, -0) ? "-0" : String(v);
-    if (t === "boolean" || t === "bigint") return String(v) + (t === "bigint" ? "n" : "");
-    if (t === "symbol") return String(v);
-    if (t === "function") return "[Function" + (v.name ? ": " + v.name : " (anonymous)") + "]";
-    if (isTypedArray(v)) {
-      var name = v[Symbol.toStringTag] || "TypedArray";
-      var items = [];
-      var lim = Math.min(v.length, 100);
-      for (var i = 0; i < lim; i++) items.push(inspect(v[i], depth + 1, seen));
-      if (v.length > lim) items.push("... " + (v.length - lim) + " more items");
-      return name + "(" + v.length + ") [ " + items.join(", ") + " ]";
-    }
-    if (isArrayBuffer(v)) return "ArrayBuffer { byteLength: " + v.byteLength + " }";
-    if (v instanceof Date) return isNaN(v.getTime()) ? "Invalid Date" : v.toISOString();
-    if (v instanceof RegExp) return String(v);
-    if (v instanceof Error) return v.name + ": " + v.message;
-    if (depth > 4) return Array.isArray(v) ? "[Array]" : "[Object]";
-    seen = seen || [];
-    if (seen.indexOf(v) >= 0) return "[Circular]";
-    seen.push(v);
-    var out;
-    if (Array.isArray(v)) {
-      var parts = [];
-      for (var ai = 0; ai < v.length; ai++)
-        parts.push(ai in v ? inspect(v[ai], depth + 1, seen) : "<empty>");
-      out = parts.length ? "[ " + parts.join(", ") + " ]" : "[]";
-    } else if (v instanceof Map) {
-      var mp = [];
-      v.forEach(function (val, key) {
-        mp.push(inspect(key, depth + 1, seen) + " => " + inspect(val, depth + 1, seen));
-      });
-      out = "Map(" + v.size + ") { " + mp.join(", ") + " }";
-    } else if (v instanceof Set) {
-      var sp = [];
-      v.forEach(function (val) { sp.push(inspect(val, depth + 1, seen)); });
-      out = "Set(" + v.size + ") { " + sp.join(", ") + " }";
-    } else {
-      var keys = Object.keys(v);
-      if (!keys.length) {
-        var tag = v[Symbol.toStringTag];
-        out = tag ? tag + " {}" : "{}";
-      } else {
-        var kp = keys.map(function (k) {
-          var key = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? k : "'" + k + "'";
-          return key + ": " + inspect(v[k], depth + 1, seen);
-        });
-        out = "{ " + kp.join(", ") + " }";
+    return out + q;
+  }
+  function inspCtorName(v) {
+    var cur = Object.getPrototypeOf(v), hops = 0;
+    while (cur !== null && hops++ < 64) {
+      var d = Object.getOwnPropertyDescriptor(cur, "constructor");
+      if (d && typeof d.value === "function" &&
+          d.value.prototype === cur) {
+        var name = d.value.name;
+        return name && name !== "Object" ? name : null;
       }
+      cur = Object.getPrototypeOf(cur);
     }
-    seen.pop();
-    return out;
+    return null;
+  }
+  function inspKeys(v, showHidden) {
+    var keys = showHidden ? Object.getOwnPropertyNames(v)
+                          : Object.keys(v);
+    Object.getOwnPropertySymbols(v).forEach(function (sym) {
+      var d = Object.getOwnPropertyDescriptor(v, sym);
+      if (d && (showHidden || d.enumerable)) keys.push(sym);
+    });
+    return keys;
+  }
+  function inspect(v, maxDepth, showHidden, opts) {
+    if (maxDepth === undefined) maxDepth = 2;
+    opts = opts || {};
+    var maxArrayLength = opts.maxArrayLength === null
+      ? Infinity
+      : typeof opts.maxArrayLength === "number"
+        ? Math.max(0, opts.maxArrayLength) : 100;
+    var maxStringLength = opts.maxStringLength === null
+      ? Infinity
+      : typeof opts.maxStringLength === "number"
+        ? opts.maxStringLength : 10000;
+    var breakLength = typeof opts.breakLength === "number"
+      ? opts.breakLength : 80;
+    var compact = opts.compact === undefined ? 3 : opts.compact;
+    var sortedOpt = opts.sorted || false;
+    var colors = !!opts.colors;
+    var getters = !!opts.getters;
+    var numericSeparator = !!opts.numericSeparator;
+    var customInspect = opts.customInspect !== false;
+    var CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+    function colorize(text, code, close) {
+      if (!colors) return text;
+      return "\x1b[" + code + "m" + text +
+        "\x1b[" + (close || 39) + "m";
+    }
+    function numericText(text) {
+      if (!numericSeparator) return text;
+      var m = /^(-?)(\d+)(\.\d+)?([eE][+-]?\d+)?$/.exec(text);
+      if (!m) return text;
+      var intPart = m[2].replace(/\B(?=(\d{3})+(?!\d))/g, "_");
+      var frac = m[3]
+        ? "." + m[3].slice(1).replace(/(\d{3})(?=\d)/g, "$1_")
+        : "";
+      return m[1] + intPart + frac + (m[4] || "");
+    }
+    function stringText(val) {
+      if (val.length > maxStringLength && maxStringLength >= 0)
+        return colorize(inspQuoteStr(
+          val.slice(0, maxStringLength)), 32) +
+          "... " + (val.length - maxStringLength) +
+          " more characters";
+      return colorize(inspQuoteStr(val), 32);
+    }
+    var refs = new Map();
+    // pre-scan for circular ancestors within the depth limit
+    (function scan(val, depth, anc) {
+      if (val === null || typeof val !== "object") return;
+      if (inspectHook && typeof inspectHook(val, depth) === "string")
+        return;
+      if (customInspect && typeof val[CUSTOM] === "function")
+        return;
+      if (isTypedArray(val) || isArrayBuffer(val) ||
+          val instanceof Date || val instanceof RegExp ||
+          val instanceof WeakMap || val instanceof WeakSet)
+        return;
+      if (anc.indexOf(val) >= 0) {
+        if (!refs.has(val)) refs.set(val, refs.size + 1);
+        return;
+      }
+      if (depth > maxDepth) return;
+      anc.push(val);
+      if (val instanceof Map)
+        val.forEach(function (mv, mk) {
+          scan(mk, depth + 1, anc); scan(mv, depth + 1, anc);
+        });
+      else if (val instanceof Set)
+        val.forEach(function (sv) { scan(sv, depth + 1, anc); });
+      else {
+        var scanKeys = inspKeys(val, showHidden);
+        if (val instanceof Error && !showHidden)
+          ["cause", "errors"].forEach(function (k) {
+            var d = Object.getOwnPropertyDescriptor(val, k);
+            if (d && !d.enumerable) scanKeys.push(k);
+          });
+        scanKeys.forEach(function (k) {
+          var d = Object.getOwnPropertyDescriptor(val, k);
+          if (d && "value" in d) scan(d.value, depth + 1, anc);
+        });
+      }
+      anc.pop();
+    })(v, 0, []);
+    function indentLines(str, pad) {
+      return str.split("\n").map(function (l, i) {
+        return i === 0 ? l : pad + l;
+      }).join("\n");
+    }
+    function visibleLen(s) {
+      return s.replace(/\x1b\[[0-9;]*m/g, "").length;
+    }
+    // Join child parts: single-line "{ a, b }" when it fits
+    // breakLength (counting the prefix already on the line),
+    // otherwise Node's multiline form; arrays with >6 entries
+    // group into padded columns under compact=3 (column count
+    // approximated from entry count/lengths). A multiline
+    // part (Error stack) forces multiline parents.
+    function joinParts(parts, open, close, indent, prefixLen,
+                       group, alignRight) {
+      if (!parts.length) return open + close;
+      var single = open + " " + parts.join(", ") + " " + close;
+      var multi = parts.some(function (x) {
+        return x.indexOf("\n") >= 0;
+      });
+      if (compact === true && !multi) return single;
+      var grouping = group && compact !== false && !multi &&
+        parts.length > 6;
+      if (compact !== false && !multi && !grouping &&
+          prefixLen + visibleLen(single) <= breakLength - 9)
+        return single;
+      if (grouping) {
+        var entries = parts.slice();
+        var tail = null;
+        if (entries[entries.length - 1].startsWith("... ")) {
+          tail = entries.pop();
+        }
+        var minLen = Infinity, maxLen = 0;
+        entries.forEach(function (e) {
+          var l = visibleLen(e);
+          if (l < minLen) minLen = l;
+          if (l > maxLen) maxLen = l;
+        });
+        var columns = Math.min(12,
+          Math.round(Math.sqrt(2.5 * entries.length)));
+        if (minLen >= 3)
+          columns = Math.min(columns,
+            Math.max(2, Math.floor(16 / maxLen)));
+        columns = Math.max(1, Math.min(columns, entries.length));
+        var widths = [];
+        entries.forEach(function (e, i) {
+          var col = i % columns;
+          widths[col] = Math.max(widths[col] || 0, visibleLen(e));
+        });
+        var rows = [];
+        for (var r = 0; r < entries.length; r += columns) {
+          var cells = [];
+          for (var c = 0; c < columns &&
+               r + c < entries.length; c++) {
+            var idx = r + c;
+            var cell = entries[idx];
+            var padLen = widths[c] - visibleLen(cell);
+            var lastOverall = idx === entries.length - 1 && !tail;
+            if (alignRight && alignRight[idx])
+              cell = " ".repeat(padLen) + cell;
+            if (!lastOverall) cell += ",";
+            if (!(alignRight && alignRight[idx]) &&
+                c < columns - 1 && idx + 1 < entries.length)
+              cell += " ".repeat(padLen);
+            cells.push(cell);
+          }
+          rows.push("  " + cells.join(" "));
+        }
+        if (tail) rows.push("  " + tail);
+        return open + "\n" + rows.join("\n") + "\n" + close;
+      }
+      return open + "\n" + parts.map(function (x) {
+        return "  " + indentLines(x, "  ");
+      }).join(",\n") + "\n" + close;
+    }
+    function sortedKeys(keys) {
+      if (!sortedOpt) return keys;
+      var strs = keys.filter(function (k) {
+        return typeof k === "string";
+      });
+      var syms = keys.filter(function (k) {
+        return typeof k !== "string";
+      });
+      if (typeof sortedOpt === "function") strs.sort(sortedOpt);
+      else strs.sort();
+      return strs.concat(syms);
+    }
+    function recError(val, depth, anc, indent, prefixLen) {
+      if (anc.indexOf(val) >= 0) {
+        if (!refs.has(val)) refs.set(val, refs.size + 1);
+        return "[Circular *" + refs.get(val) + "]";
+      }
+      var ctorName = inspCtorName(val);
+      var name = val.name;
+      var message = val.message === undefined || val.message === null
+        ? "" : String(val.message);
+      var header;
+      if (typeof name === "string") {
+        var disp = name === "Error" && ctorName ? ctorName : name;
+        header = disp && message ? disp + ": " + message
+                 : disp || message;
+      } else {
+        header = String(name) + " [Error]" +
+                 (message ? ": " + message : "");
+      }
+      var stack = val.stack;
+      var keys = inspKeys(val, showHidden).filter(function (k) {
+        if (showHidden) return true;
+        if (k === "message") return false;
+        if (k === "name") {
+          return typeof name === "string" && name !== "" &&
+            typeof stack === "string" &&
+            stack.indexOf("\n") >= 0 &&
+            !stack.startsWith(name + ":") &&
+            !stack.startsWith(name + "\n");
+        }
+        return true;
+      });
+      if (!showHidden)
+        ["cause", "errors"].forEach(function (k) {
+          var d = Object.getOwnPropertyDescriptor(val, k);
+          if (d && !d.enumerable) keys.push(k);
+        });
+      if (depth > maxDepth && keys.length) return "[Error]";
+      var base;
+      if (typeof stack === "string" && stack.indexOf("\n") >= 0 &&
+          stack.split("\n").slice(1).join("").trim() !== "") {
+        base = stack;
+        if (name === "Error" && ctorName && ctorName !== "Error" &&
+            (base.startsWith("Error:") || base.startsWith("Error\n")))
+          base = ctorName + base.slice(5);
+        else if (typeof name !== "string" &&
+                 base.startsWith(String(name) + ":"))
+          base = String(name) + " [Error]" +
+                 base.slice(String(name).length);
+      } else if (typeof stack === "string" && stack !== "") {
+        base = "[" + stack + "]";
+      } else if (stack) {
+        base = "[" + header + "\n    " +
+               rec(stack, depth + 1, anc, indent + 4,
+                   indent + 4) + "]";
+      } else {
+        base = "[" + header + "]";
+      }
+      var prefix = refs.has(val)
+        ? "<ref *" + refs.get(val) + "> " : "";
+      if (!keys.length) return prefix + base;
+      anc.push(val);
+      var parts = keys.map(function (k) {
+        if (showHidden && k === "stack") {
+          var d = Object.getOwnPropertyDescriptor(val, k);
+          if (d && "value" in d)
+            return "[stack]: [Getter/Setter]";
+        }
+        return inspProp(val, k, depth, anc, showHidden, indent);
+      });
+      anc.pop();
+      var multi = base.indexOf("\n") >= 0 || parts.some(function (x) {
+        return x.indexOf("\n") >= 0;
+      });
+      if (!multi && compact !== false &&
+          indent + visibleLen(base) + 4 +
+            parts.join(", ").length <= breakLength - 9)
+        return prefix + base + " { " + parts.join(", ") + " }";
+      return prefix + base + " {\n" + parts.map(function (x) {
+        return "  " + indentLines(x, "  ");
+      }).join(",\n") + "\n}";
+    }
+    function arrayBufferText(val) {
+      var bytes = new Uint8ArrayCtor(val);
+      var lim = Math.min(bytes.length, 50);
+      var hex = [];
+      for (var i = 0; i < lim; i++)
+        hex.push(bytes[i].toString(16).padStart(2, "0"));
+      var contents = "<" + hex.join(" ") +
+        (bytes.length > lim
+          ? (hex.length ? " " : "") + "... " +
+            (bytes.length - lim) + " more bytes" : "") + ">";
+      return "ArrayBuffer { [Uint8Contents]: " + contents +
+        ", [byteLength]: " + val.byteLength + " }";
+    }
+    function rec(val, depth, anc, indent, prefixLen) {
+      if (inspectHook && val !== null && typeof val === "object") {
+        var hooked = inspectHook(val, depth);
+        if (typeof hooked === "string") return hooked;
+      }
+      if (val === null) return colorize("null", 1, 22);
+      if (val === undefined) return colorize("undefined", 90);
+      var t = typeof val;
+      if (t === "string") return stringText(val);
+      if (t === "number")
+        return colorize(numericText(
+          sameValue(val, -0) ? "-0" : String(val)), 33);
+      if (t === "boolean" || t === "bigint")
+        return colorize(
+          (t === "bigint" ? numericText(String(val)) : String(val)) +
+          (t === "bigint" ? "n" : ""), 33);
+      if (t === "symbol") return colorize(String(val), 32);
+      if (customInspect &&
+          (t === "object" || t === "function") &&
+          typeof val[CUSTOM] === "function") {
+        var customOpts = {};
+        Object.keys(opts).forEach(function (k) {
+          customOpts[k] = opts[k];
+        });
+        customOpts.depth = maxDepth - depth;
+        var customResult = val[CUSTOM].call(
+          val, maxDepth - depth, customOpts,
+          function (inner, innerOpts) {
+            var merged = {};
+            Object.keys(opts).forEach(function (k) {
+              merged[k] = opts[k];
+            });
+            if (innerOpts)
+              Object.keys(innerOpts).forEach(function (k) {
+                merged[k] = innerOpts[k];
+              });
+            return inspect(inner,
+              merged.depth === null ? Infinity
+                : typeof merged.depth === "number"
+                  ? merged.depth : maxDepth,
+              !!merged.showHidden, merged);
+          });
+        return typeof customResult === "string" ? customResult
+          : rec(customResult, depth, anc, indent, prefixLen);
+      }
+      if (t === "function") {
+        var pd = Object.getOwnPropertyDescriptor(val, "prototype");
+        if (pd && pd.writable === false)
+          return colorize("[class" + (val.name ? " " + val.name
+                                      : " (anonymous)") + "]", 36);
+        var cn = val.constructor && val.constructor.name;
+        var kind = cn === "AsyncFunction" ? "AsyncFunction"
+          : cn === "GeneratorFunction" ? "GeneratorFunction"
+          : cn === "AsyncGeneratorFunction" ? "AsyncGeneratorFunction"
+          : "Function";
+        return colorize("[" + kind + (val.name ? ": " + val.name
+                                      : " (anonymous)") + "]", 36);
+      }
+      if (isTypedArray(val)) {
+        var name = val[Symbol.toStringTag] || "TypedArray";
+        var items = [], align = [];
+        var lim = Math.min(val.length, maxArrayLength);
+        for (var i = 0; i < lim; i++) {
+          items.push(rec(val[i], depth + 1, anc, indent + 2,
+                         indent + 2));
+          align.push(typeof val[i] === "number" ||
+                     typeof val[i] === "bigint");
+        }
+        if (val.length > lim) {
+          items.push("... " + (val.length - lim) + " more items");
+          align.push(false);
+        }
+        var header = name + "(" + val.length + ") ";
+        return header + joinParts(items, "[", "]", indent,
+          indent, true, align);
+      }
+      if (isArrayBuffer(val)) return arrayBufferText(val);
+      if (dataViewBrand.has(val))
+        return "DataView {\n" +
+          "  [byteLength]: " + val.byteLength + ",\n" +
+          "  [byteOffset]: " + val.byteOffset + ",\n" +
+          "  [buffer]: " + arrayBufferText(val.buffer) + "\n}";
+      if (val instanceof WeakMap)
+        return "WeakMap { <items unknown> }";
+      if (val instanceof WeakSet)
+        return "WeakSet { <items unknown> }";
+      if (val instanceof Date)
+        return colorize(isNaN(val.getTime()) ? "Invalid Date"
+                                             : val.toISOString(),
+                        35);
+      if (val instanceof RegExp) return colorize(String(val), 31);
+      if (val instanceof Error)
+        return recError(val, depth, anc, indent, prefixLen);
+      if (anc.indexOf(val) >= 0) {
+        if (!refs.has(val)) refs.set(val, refs.size + 1);
+        return "[Circular *" + refs.get(val) + "]";
+      }
+      var isArr = Array.isArray(val);
+      if (depth > maxDepth)
+        return isArr ? "[Array]"
+          : val instanceof Map ? "[Map]"
+          : val instanceof Set ? "[Set]" : "[Object]";
+      var prefix = refs.has(val) ? "<ref *" + refs.get(val) + "> " : "";
+      anc.push(val);
+      var out;
+      if (isArr) {
+        var parts = [], alignR = [], ai = 0;
+        var elemLim = Math.min(val.length, maxArrayLength);
+        while (ai < elemLim) {
+          if (!(ai in val)) {
+            var run = 0;
+            while (ai < elemLim && !(ai in val)) { run++; ai++; }
+            parts.push("<" + run + (run === 1 ? " empty item>"
+                                              : " empty items>"));
+            alignR.push(false);
+            continue;
+          }
+          parts.push(rec(val[ai], depth + 1, anc, indent + 2,
+                         indent + 2));
+          alignR.push(typeof val[ai] === "number" ||
+                      typeof val[ai] === "bigint");
+          ai++;
+        }
+        if (val.length > elemLim) {
+          var remaining = val.length - elemLim;
+          parts.push("... " + remaining +
+            (remaining === 1 ? " more item" : " more items"));
+          alignR.push(false);
+        }
+        sortedKeys(inspKeys(val, showHidden)).forEach(function (k) {
+          if (typeof k === "string" && /^(0|[1-9][0-9]*)$/.test(k) &&
+              Number(k) < val.length) return;
+          parts.push(inspProp(val, k, depth, anc, showHidden,
+                              indent));
+          alignR.push(false);
+        });
+        var acn = inspCtorName(val);
+        var aHeader = acn && acn !== "Array"
+          ? acn + "(" + val.length + ") " : "";
+        out = prefix + aHeader +
+          joinParts(parts, "[", "]", indent, indent,
+            true, alignR);
+      } else if (val instanceof Map || val instanceof Set) {
+        var isMap = val instanceof Map, mp = [], count = 0;
+        val.forEach(function (mv, mk) {
+          if (count >= maxArrayLength) return;
+          count++;
+          if (isMap) {
+            var keyText = rec(mk, depth + 1, anc, indent + 2,
+                              indent + 2);
+            mp.push(keyText + " => " +
+              rec(mv, depth + 1, anc, indent + 2,
+                  indent + 2 + visibleLen(keyText) + 4));
+          } else {
+            mp.push(rec(mv, depth + 1, anc, indent + 2,
+                        indent + 2));
+          }
+        });
+        if (val.size > count) {
+          var rem = val.size - count;
+          mp.push("... " + rem +
+            (rem === 1 ? " more item" : " more items"));
+        }
+        var mcn = inspCtorName(val);
+        var label = isMap ? "Map" : "Set";
+        var mHeader = (mcn && mcn !== label
+          ? mcn + "(" + val.size + ") [" + label + "]"
+          : label + "(" + val.size + ")");
+        out = prefix + mHeader +
+          (mp.length
+            ? " " + joinParts(mp, "{", "}", indent, indent,
+                false, null)
+            : " {}");
+      } else {
+        var keys = sortedKeys(inspKeys(val, showHidden));
+        var kp = keys.map(function (k) {
+          return inspProp(val, k, depth, anc, showHidden, indent);
+        });
+        var ocn = null;
+        if (Object.getPrototypeOf(val) !== null) {
+          ocn = inspCtorName(val);
+          if (!ocn && !kp.length) {
+            var tag = val[Symbol.toStringTag];
+            if (typeof tag === "string") ocn = tag;
+          }
+        }
+        var oHeader = Object.getPrototypeOf(val) === null
+          ? "[Object: null prototype] "
+          : ocn ? ocn + " " : "";
+        var body = joinParts(kp, "{", "}", indent, indent,
+          false, null);
+        out = prefix + oHeader + body;
+      }
+      anc.pop();
+      return out;
+    }
+    function inspProp(val, k, depth, anc, hidden, indent) {
+      var d = Object.getOwnPropertyDescriptor(val, k);
+      var key;
+      if (typeof k === "symbol") key = String(k);
+      else if (d && !d.enumerable &&
+               (hidden || k === "cause" || k === "errors"))
+        key = "[" + k + "]";
+      else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) key = k;
+      else key = inspQuoteStr(k);
+      var childPrefix = indent + 2 + key.length + 2;
+      if (!d)
+        return key + ": " + rec(val[k], depth + 1, anc,
+                                indent + 2, childPrefix);
+      if (!("value" in d)) {
+        var label = d.get && d.set ? "[Getter/Setter]"
+          : d.get ? "[Getter]" : "[Setter]";
+        if (getters && d.get) {
+          var got;
+          try { got = val[k]; }
+          catch (e) {
+            return key + ": " + label.slice(0, -1) +
+              ": <Inspection threw (" + String(e) + ")>]";
+          }
+          return key + ": " + label.slice(0, -1) + ": " +
+            rec(got, depth + 1, anc, indent + 2,
+                childPrefix + label.length + 2) + "]";
+        }
+        return key + ": " + label;
+      }
+      return key + ": " + rec(d.value, depth + 1, anc,
+                              indent + 2, childPrefix);
+    }
+    return rec(v, 0, [], 0, 0);
   }
   // util.format-shaped: %s %d %i %f %j %o %O %c %%
-  function formatArgs(args) {
+  function formatArgs(args, fmtOpts) {
+    function fmtDepth(dflt) {
+      if (fmtOpts && fmtOpts.depth === null) return Infinity;
+      if (fmtOpts && typeof fmtOpts.depth === "number")
+        return fmtOpts.depth;
+      return dflt;
+    }
     if (!args.length) return "";
     var first = args[0];
-    if (typeof first !== "string" || args.length === 1 || first.indexOf("%") < 0) {
+    if (typeof first !== "string" || args.length === 1 ||
+        first.indexOf("%") < 0) {
       return args.map(function (a) {
-        return typeof a === "string" ? a : inspect(a, 0);
+        return typeof a === "string" ? a
+          : inspect(a, fmtDepth(2), false, fmtOpts);
       }).join(" ");
     }
     var out = "", ai = 1;
@@ -318,21 +837,39 @@
       i++;
       if (ai >= args.length) { out += "%" + spec; continue; }
       var arg = args[ai++];
-      if (spec === "s") out += (arg !== null && typeof arg === "object") ? inspect(arg, 0) : String(arg);
-      else if (spec === "d") out += String(Number(arg));
-      else if (spec === "i") out += String(parseInt(arg, 10));
+      if (spec === "s") {
+        if (typeof arg === "bigint") out += String(arg) + "n";
+        else if (typeof arg === "number" && sameValue(arg, -0))
+          out += "-0";
+        else if (arg !== null && typeof arg === "object" &&
+                 !isTypedArray(arg) &&
+                 (typeof arg.toString !== "function" ||
+                  arg.toString === Object.prototype.toString ||
+                  arg.toString === Array.prototype.toString ||
+                  arg instanceof Date || arg instanceof RegExp ||
+                  arg instanceof Error))
+          out += inspect(arg, 0, false, fmtOpts);
+        else out += String(arg);
+      }
+      else if (spec === "d") out += typeof arg === "bigint"
+        ? String(arg) + "n" : String(Number(arg));
+      else if (spec === "i") out += typeof arg === "bigint"
+        ? String(arg) + "n" : String(parseInt(arg, 10));
       else if (spec === "f") out += String(parseFloat(arg));
       else if (spec === "j") {
         try { out += JSON.stringify(arg); }
         catch (e) { out += "[Circular]"; }
-        if (out.endsWith("undefined")) { /* JSON.stringify(undefined) */ }
       }
       else if (spec === "c") { /* CSS: consumed, not rendered */ }
-      else out += inspect(arg, 0);
+      else if (spec === "o") out += inspect(arg,
+        fmtOpts && typeof fmtOpts.depth === "number"
+          ? fmtOpts.depth : Infinity, true, fmtOpts);
+      else out += inspect(arg, fmtDepth(2), false, fmtOpts);
     }
     while (ai < args.length) {
       var rest = args[ai++];
-      out += " " + (typeof rest === "string" ? rest : inspect(rest, 0));
+      out += " " + (typeof rest === "string" ? rest
+        : inspect(rest, fmtDepth(2), false, fmtOpts));
     }
     return out;
   }
@@ -381,8 +918,10 @@
     c.warn = function () { emit(writeErr, [].slice.call(arguments), engineConsole.warn); };
     c.error = function () { emit(writeErr, [].slice.call(arguments), engineConsole.error); };
     c.dir = function (obj, options) {
-      var depth = options && typeof options.depth === "number" ? options.depth : 2;
-      writeOut(inspect(obj, depth > 4 ? 0 : 5 - depth));
+      var depth = !options || options.depth === undefined ? 2
+        : options.depth === null ? Infinity : options.depth;
+      writeOut(inspect(obj, depth,
+        !!(options && options.showHidden), options));
     };
     c.dirxml = function () { c.log.apply(null, arguments); };
     c.assert = function (cond) {
@@ -452,40 +991,115 @@
       writeErr("Trace" + (msg ? ": " + msg : ""));
     };
     c.table = function (data, columns) {
-      if (!Array.isArray(data) || !data.length ||
-          data.some(function (r) { return r === null || typeof r !== "object"; })) {
+      if (data === null || typeof data !== "object") {
         c.log(data);
         return;
       }
-      var cols = columns && columns.length ? columns.slice() : [];
-      if (!cols.length) {
-        data.forEach(function (row) {
-          Object.keys(row).forEach(function (k) {
-            if (cols.indexOf(k) < 0) cols.push(k);
-          });
+      // Normalise to [indexLabel, value] rows. Map/Set get
+      // (iteration index) (+ Key for Map) and a Values column;
+      // arrays/plain objects get (index), one column per key
+      // of object rows, plus Values for primitive rows.
+      var indexHeader = "(index)";
+      var rows = [];
+      var isMap = data instanceof Map;
+      var isSet = data instanceof Set;
+      if (isMap || isSet) {
+        indexHeader = "(iteration index)";
+        var iter = 0;
+        data.forEach(function (value, key) {
+          rows.push(isMap ? [String(iter++), key, value]
+                          : [String(iter++), value]);
+        });
+      } else if (Array.isArray(data)) {
+        data.forEach(function (value, i) {
+          rows.push([String(i), value]);
+        });
+      } else {
+        Object.keys(data).forEach(function (key) {
+          rows.push([key, data[key]]);
         });
       }
-      var header = ["(index)"].concat(cols);
-      var rows = data.map(function (row, i) {
-        return [String(i)].concat(cols.map(function (k) {
-          if (row[k] === undefined) return "";
-          return typeof row[k] === "string" ? row[k] : inspect(row[k], 1);
-        }));
-      });
+      function cellText(value) {
+        return inspect(value, 1, false,
+                       { breakLength: Infinity });
+      }
+      var header, body;
+      if (isMap || isSet) {
+        header = isMap ? [indexHeader, "Key", "Values"]
+                       : [indexHeader, "Values"];
+        body = rows.map(function (row) {
+          return isMap
+            ? [row[0], cellText(row[1]), cellText(row[2])]
+            : [row[0], cellText(row[1])];
+        });
+      } else {
+        var cols = [];
+        var hasPrimitive = false;
+        rows.forEach(function (row) {
+          var value = row[1];
+          if (value !== null && typeof value === "object") {
+            Object.keys(value).forEach(function (k) {
+              if (cols.indexOf(k) < 0) cols.push(k);
+            });
+          } else hasPrimitive = true;
+        });
+        if (columns && columns.length) {
+          cols = columns.map(String);
+          hasPrimitive = false;
+          // Node still shows Values (blank) for primitive
+          // data when columns are given.
+          if (!rows.some(function (row) {
+                return row[1] !== null &&
+                  typeof row[1] === "object";
+              }) && rows.length)
+            cols = ["Values"];
+        }
+        var showValues = hasPrimitive || !cols.length && rows.length;
+        header = [indexHeader].concat(cols);
+        if (showValues) header.push("Values");
+        body = rows.map(function (row) {
+          var value = row[1];
+          var isObj = value !== null && typeof value === "object";
+          var cells = [row[0]].concat(cols.map(function (k) {
+            if (!isObj || !(k in value)) return "";
+            return cellText(value[k]);
+          }));
+          if (showValues)
+            cells.push(isObj || (columns && columns.length)
+              ? "" : cellText(value));
+          return cells;
+        });
+      }
       var widths = header.map(function (h, ci) {
         var w = h.length;
-        rows.forEach(function (r) { w = Math.max(w, r[ci].length); });
+        body.forEach(function (r) {
+          w = Math.max(w, r[ci].length);
+        });
         return w;
       });
-      function line(cells) {
-        return "| " + cells.map(function (cell, ci) {
-          return cell + " ".repeat(widths[ci] - cell.length);
-        }).join(" | ") + " |";
+      function border(left, mid, right) {
+        return left + widths.map(function (w) {
+          return "─".repeat(w + 2);
+        }).join(mid) + right;
       }
-      var sep = "|" + widths.map(function (w) {
-        return "-".repeat(w + 2);
-      }).join("|") + "|";
-      writeOut([line(header), sep].concat(rows.map(line)).join("\n"));
+      function line(cells) {
+        return "│ " + cells.map(function (cell, ci) {
+          return cell + " ".repeat(widths[ci] - cell.length);
+        }).join(" │ ") + " │";
+      }
+      var out = [border("┌", "┬", "┐"), line(header),
+                 border("├", "┼", "┤")];
+      body.forEach(function (r) { out.push(line(r)); });
+      out.push(border("└", "┴", "┘"));
+      var text = out.join("\n");
+      if (indent > 0) {
+        var pad = "";
+        for (var i = 0; i < indent; i++) pad += "  ";
+        text = text.split("\n").map(function (l) {
+          return pad + l;
+        }).join("\n");
+      }
+      writeOut(text);
     };
     c.profile = function () {};
     c.profileEnd = function () {};
@@ -869,6 +1483,10 @@
   }
   var timeoutProto = {};
   iface("Timeout", Timeout, timeoutProto);
+  // Node Timeout has no Symbol.toStringTag and no own
+  // valueOf: valueOf() returns the handle, while
+  // Symbol.toPrimitive returns the numeric id.
+  delete timeoutProto[Symbol.toStringTag];
   function timeoutRecord(self, what) {
     var rec = timeoutBrand.get(self);
     if (rec === undefined) throw new TypeError(what + ": illegal invocation");
@@ -877,29 +1495,33 @@
   function timeoutId(self, what) {
     return timeoutRecord(self, what).id;
   }
-  defMethod(timeoutProto, "ref", function () {
-    timeoutRecord(this, "Timeout.prototype.ref").refd = true;
+  // Node prototype order: refresh, unref, ref, hasRef, close
+  defMethod(timeoutProto, "refresh", function () {
+    var rec = timeoutRecord(this, "Timeout.prototype.refresh");
+    if (!rec.cleared) {
+      rec.due = nowUs() / 1000 + rec.delay;
+      // refresh after firing reschedules; after clear it
+      // does not (Node)
+      timers.set(rec.id, rec);
+    }
     return this;
   });
   defMethod(timeoutProto, "unref", function () {
     timeoutRecord(this, "Timeout.prototype.unref").refd = false;
     return this;
   });
+  defMethod(timeoutProto, "ref", function () {
+    timeoutRecord(this, "Timeout.prototype.ref").refd = true;
+    return this;
+  });
   defMethod(timeoutProto, "hasRef", function () {
     return timeoutRecord(this, "Timeout.prototype.hasRef").refd;
   });
-  defMethod(timeoutProto, "refresh", function () {
-    var id = timeoutId(this, "Timeout.prototype.refresh");
-    var t = timers.get(id);
-    if (t) t.due = nowUs() / 1000 + t.delay;
-    return this;
-  });
   defMethod(timeoutProto, "close", function () {
-    timers.delete(timeoutId(this, "Timeout.prototype.close"));
+    var rec = timeoutRecord(this, "Timeout.prototype.close");
+    rec.cleared = true;
+    timers.delete(rec.id);
     return this;
-  });
-  defMethod(timeoutProto, "valueOf", function () {
-    return timeoutId(this, "Timeout.prototype.valueOf");
   });
   Object.defineProperty(timeoutProto, Symbol.toPrimitive, {
     value: function () { return timeoutId(this, "Timeout[Symbol.toPrimitive]"); },
@@ -911,10 +1533,13 @@
     return obj;
   }
   function setTimer(repeat, callback, delay, args) {
-    if (typeof callback !== "function")
-      throw new TypeError(
-        (repeat ? "setInterval" : "setTimeout") +
-        ": callback is not a function");
+    if (typeof callback !== "function") {
+      var err = new TypeError(
+        'The "callback" argument must be of type function. ' +
+        "Received " + nodeReceived(callback));
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
     delay = Number(delay);
     if (!isFinite(delay) || delay < 0) delay = 0;
     if (delay > 2147483647) delay = 1; // Node TimeoutOverflow shape
@@ -924,7 +1549,10 @@
       delay: delay, due: nowUs() / 1000 + delay, refd: true
     };
     timers.set(id, record);
-    return makeTimeout(record);
+    // Node invokes the callback with the Timeout handle as
+    // `this` (strict callbacks included)
+    record.obj = makeTimeout(record);
+    return record.obj;
   }
   function setTimeoutFn(callback, delay) {
     return setTimer(false, callback, delay, [].slice.call(arguments, 2));
@@ -935,8 +1563,14 @@
   function clearTimer(id) {
     if (id !== null && typeof id === "object") {
       var rec = timeoutBrand.get(id);
-      if (rec !== undefined) { timers.delete(rec.id); return; }
+      if (rec !== undefined) {
+        rec.cleared = true;
+        timers.delete(rec.id);
+        return;
+      }
     }
+    var byId = timers.get(Number(id));
+    if (byId) byId.cleared = true;
     timers.delete(Number(id));
   }
   // Internal unref'd timer (AbortSignal.timeout): does not by
@@ -1018,7 +1652,7 @@
       } else {
         timers.delete(due.id);
       }
-      try { due.callback.apply(globalThis, due.args); }
+      try { due.callback.apply(due.obj, due.args); }
       catch (e) { pendingUncaught.push(e); }
       return 1;
     }
@@ -1032,7 +1666,7 @@
     if (error instanceof Error)
       engineConsole.error("Uncaught " + error.name + ": " + error.message);
     else
-      engineConsole.error("Uncaught " + inspect(error, 0));
+      engineConsole.error("Uncaught " + inspect(error, 2));
   }
   // Engine hooks (js.tok reportUnhandled / promiseThen): fire
   // the WinterTC events; truthy return = preventDefault()ed.
@@ -1073,64 +1707,78 @@
     return bytes;
   }
   // Returns {text, consumed}; incomplete trailing sequence is
-  // left unconsumed when `stream` is true.
+  // left unconsumed when `stream` is true. WHATWG UTF-8
+  // decoder: invalid sequences yield one U+FFFD per maximal
+  // subpart (a lead byte plus its valid continuations), and
+  // the first invalid byte is reprocessed.
   function utf8Decode(bytes, fatal, stream, ignoreBOM) {
-    // RT6 chunked output: per-char rope concat hit the pool
-    // cap on React-sized (500KB) sources.
     var parts = [];
     var out = "";
     var i = 0;
     if (!ignoreBOM && bytes.length >= 3 &&
         bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
+    var needed = 0, seen = 0, cp = 0, lower = 0x80, upper = 0xbf;
+    var seqStart = i;
+    function fail() {
+      if (fatal)
+        throw new TypeError(
+          "The encoded data was not valid for encoding utf-8");
+      out += "\ufffd";
+    }
     while (i < bytes.length) {
       if (out.length >= 8192) { parts.push(out); out = ""; }
-      var b0 = bytes[i];
-      if (b0 < 0x80) {
-        // ASCII run (source files are mostly ASCII): one flat
-        // string per run instead of a rope node per byte.
-        var runEnd = i + 1;
-        var runMax = Math.min(bytes.length, i + 8192);
-        while (runEnd < runMax && bytes[runEnd] < 0x80) runEnd++;
-        if (out) { parts.push(out); out = ""; }
-        parts.push(String.fromCharCode.apply(null,
-          bytes.slice(i, runEnd)));
-        i = runEnd;
-        continue;
-      }
-      var cp, need;
-      if (b0 < 0x80) { cp = b0; need = 1; }
-      else if (b0 >= 0xc2 && b0 <= 0xdf) { cp = b0 & 31; need = 2; }
-      else if (b0 >= 0xe0 && b0 <= 0xef) { cp = b0 & 15; need = 3; }
-      else if (b0 >= 0xf0 && b0 <= 0xf4) { cp = b0 & 7; need = 4; }
-      else {
-        if (fatal) throw new TypeError("The encoded data was not valid UTF-8");
-        out += "\ufffd";
+      var byte = bytes[i];
+      if (needed === 0) {
+        if (byte < 0x80) {
+          var runEnd = i + 1;
+          var runMax = Math.min(bytes.length, i + 8192);
+          while (runEnd < runMax && bytes[runEnd] < 0x80) runEnd++;
+          if (out) { parts.push(out); out = ""; }
+          parts.push(String.fromCharCode.apply(null,
+            bytes.slice(i, runEnd)));
+          i = runEnd;
+          continue;
+        }
+        seqStart = i;
+        if (byte >= 0xc2 && byte <= 0xdf) {
+          needed = 1; cp = byte & 0x1f;
+        } else if (byte >= 0xe0 && byte <= 0xef) {
+          if (byte === 0xe0) lower = 0xa0;
+          if (byte === 0xed) upper = 0x9f;
+          needed = 2; cp = byte & 0x0f;
+        } else if (byte >= 0xf0 && byte <= 0xf4) {
+          if (byte === 0xf0) lower = 0x90;
+          if (byte === 0xf4) upper = 0x8f;
+          needed = 3; cp = byte & 0x07;
+        } else {
+          fail();
+          i++;
+          continue;
+        }
         i++;
         continue;
       }
-      if (i + need > bytes.length) {
-        if (stream) break;
-        if (fatal) throw new TypeError("The encoded data was not valid UTF-8");
-        out += "\ufffd";
-        break;
-      }
-      var ok = true;
-      for (var j = 1; j < need; j++) {
-        var bj = bytes[i + j];
-        if ((bj & 0xc0) !== 0x80) { ok = false; break; }
-        cp = (cp << 6) | (bj & 63);
-      }
-      var overlong = (need === 2 && cp < 0x80) ||
-        (need === 3 && cp < 0x800) || (need === 4 && cp < 0x10000);
-      if (!ok || overlong || cp > 0x10ffff ||
-          (cp >= 0xd800 && cp <= 0xdfff)) {
-        if (fatal) throw new TypeError("The encoded data was not valid UTF-8");
-        out += "\ufffd";
-        i += ok ? need : 1;
+      if (byte < lower || byte > upper) {
+        // maximal subpart ends before this byte; reprocess it
+        needed = 0; seen = 0; cp = 0; lower = 0x80; upper = 0xbf;
+        fail();
         continue;
       }
-      out += String.fromCodePoint(cp);
-      i += need;
+      lower = 0x80; upper = 0xbf;
+      cp = (cp << 6) | (byte & 0x3f);
+      seen++;
+      i++;
+      if (seen === needed) {
+        out += String.fromCodePoint(cp);
+        needed = 0; seen = 0; cp = 0;
+      }
+    }
+    if (needed !== 0) {
+      if (stream) {
+        parts.push(out);
+        return { text: parts.join(""), consumed: seqStart };
+      }
+      fail();
     }
     parts.push(out);
     return { text: parts.join(""), consumed: i };
@@ -1143,36 +1791,66 @@
   ];
   var textEncoderBrand = new WeakMap();
   function TextEncoder() {
-    requireNew(this, TextEncoder, "TextEncoder");
+    if (!(this instanceof TextEncoder))
+      throw new TypeError(
+        "Class constructor TextEncoder cannot be invoked " +
+        "without 'new'");
     textEncoderBrand.set(this, true);
   }
+  function textEncoderThis(self) {
+    if (!textEncoderBrand.has(self))
+      throw new TypeError(
+        'Value of "this" must be of type TextEncoder');
+  }
   var textEncoderProto = {};
-  defGetter(textEncoderProto, "encoding", function () {
-    brand(textEncoderBrand, this, "TextEncoder.prototype.encoding");
-    return "utf-8";
+  // Node exposes these prototype members as enumerable
+  Object.defineProperty(textEncoderProto, "encoding", {
+    get: function () { textEncoderThis(this); return "utf-8"; },
+    enumerable: true, configurable: true
   });
-  defMethod(textEncoderProto, "encode", function (input) {
-    brand(textEncoderBrand, this, "TextEncoder.prototype.encode");
-    return new Uint8Array(utf8Encode(input === undefined ? "" : String(input)));
+  Object.defineProperty(textEncoderProto, "encode", {
+    value: function (input) {
+      textEncoderThis(this);
+      return new Uint8Array(
+        utf8Encode(input === undefined ? "" : String(input)));
+    },
+    writable: true, enumerable: true, configurable: true
   });
-  defMethod(textEncoderProto, "encodeInto", function (source, destination) {
-    brand(textEncoderBrand, this, "TextEncoder.prototype.encodeInto");
-    if (!isTypedArray(destination) || destination[Symbol.toStringTag] !== "Uint8Array")
-      throw new TypeError("encodeInto: destination is not a Uint8Array");
-    source = String(source);
-    var bytes = utf8Encode(source);
-    var written = Math.min(bytes.length, destination.length);
-    // do not split a multi-byte sequence at the boundary
-    while (written > 0 && written < bytes.length &&
-           (bytes[written] & 0xc0) === 0x80) written--;
-    for (var i = 0; i < written; i++) destination[i] = bytes[i];
-    var read = utf8Decode(bytes.slice(0, written), false, false, true)
-      .text.length;
-    return { read: read, written: written };
+  Object.defineProperty(textEncoderProto, "encodeInto", {
+    value: function (source, destination) {
+      textEncoderThis(this);
+      if (!isTypedArray(destination) ||
+          destination[Symbol.toStringTag] !== "Uint8Array")
+        throw new TypeError(
+          "encodeInto: destination is not a Uint8Array");
+      source = String(source);
+      var bytes = utf8Encode(source);
+      var written = Math.min(bytes.length, destination.length);
+      while (written > 0 && written < bytes.length &&
+             (bytes[written] & 0xc0) === 0x80) written--;
+      for (var i = 0; i < written; i++) destination[i] = bytes[i];
+      var read = utf8Decode(bytes.slice(0, written), false,
+                            false, true).text.length;
+      return { read: read, written: written };
+    },
+    writable: true, enumerable: true, configurable: true
+  });
+  [["encoding", "get encoding"], ["encode", "encode"],
+   ["encodeInto", "encodeInto"]].forEach(function (pair) {
+    var d = Object.getOwnPropertyDescriptor(textEncoderProto, pair[0]);
+    try {
+      Object.defineProperty(d.get || d.value, "name",
+        { value: pair[1], configurable: true });
+    } catch (e) {}
   });
   iface("TextEncoder", TextEncoder, textEncoderProto);
 
   var textDecoderBrand = new WeakMap();
+  // Only utf-8 / utf-16le / utf-16be / windows-1252 are
+  // implemented; other WHATWG encodings (shift_jis, gbk,
+  // iso-8859-2, ...) throw the same RangeError shape with
+  // the label as given (replacement labels report
+  // "replacement", as Node does).
   var DECODER_LABELS = {
     "utf-8": "utf-8", "utf8": "utf-8", "unicode-1-1-utf-8": "utf-8",
     "unicode11utf8": "utf-8", "unicode20utf8": "utf-8",
@@ -1185,83 +1863,160 @@
     "windows-1252": "windows-1252", "iso-8859-1": "windows-1252",
     "latin1": "windows-1252", "l1": "windows-1252",
     "us-ascii": "windows-1252", "ascii": "windows-1252",
+    "ansi_x3.4-1968": "windows-1252",
     "iso-ir-100": "windows-1252", "csisolatin1": "windows-1252",
     "iso8859-1": "windows-1252", "iso88591": "windows-1252",
     "iso_8859-1": "windows-1252", "iso_8859-1:1987": "windows-1252",
     "cp819": "windows-1252", "ibm819": "windows-1252",
     "x-cp1252": "windows-1252"
   };
-  function TextDecoder(label, options) {
-    requireNew(this, TextDecoder, "TextDecoder");
-    label = label === undefined ? "utf-8" :
-      String(label).trim().toLowerCase();
-    var encoding = DECODER_LABELS[label];
+  var REPLACEMENT_LABELS = {
+    "csiso2022kr": 1, "hz-gb-2312": 1, "iso-2022-cn": 1,
+    "iso-2022-cn-ext": 1, "replacement": 1
+  };
+  function TextDecoder() {
+    if (!(this instanceof TextDecoder))
+      throw new TypeError(
+        "Class constructor TextDecoder cannot be invoked " +
+        "without 'new'");
+    var label = arguments[0], options = arguments[1];
+    var rawLabel = label === undefined ? "utf-8" : String(label);
+    var encoding = DECODER_LABELS[rawLabel.trim().toLowerCase()];
     if (!encoding)
       throw new RangeError(
-        "The encoding label provided ('" + label + "') is not supported");
+        'The "' + (REPLACEMENT_LABELS[rawLabel.trim().toLowerCase()]
+          ? "replacement" : rawLabel) +
+        '" encoding is not supported');
+    checkOptionsObject(options);
     options = options || {};
+    var fatal = !!options.fatal;
+    var ignoreBOM = !!options.ignoreBOM;
     textDecoderBrand.set(this, {
-      encoding: encoding, fatal: !!options.fatal,
-      ignoreBOM: !!options.ignoreBOM, pending: []
+      encoding: encoding, fatal: fatal,
+      ignoreBOM: ignoreBOM, pending: [], pendingUnit: -1
     });
   }
+  function textDecoderThis(self) {
+    var b = textDecoderBrand.get(self);
+    if (b === undefined)
+      throw new TypeError(
+        'Value of "this" must be of type TextDecoder');
+    return b;
+  }
   var textDecoderProto = {};
-  ["encoding", "fatal", "ignoreBOM"].forEach(function (p) {
-    defGetter(textDecoderProto, p, function () {
-      return brand(textDecoderBrand, this, "TextDecoder.prototype." + p)[p];
-    });
-  });
-  defMethod(textDecoderProto, "decode", function (input, options) {
-    var b = brand(textDecoderBrand, this, "TextDecoder.prototype.decode");
-    var bytes = b.pending;
-    b.pending = [];
-    if (input !== undefined && input !== null)
-      bytes = bytes.concat(toBytes(input, "TextDecoder.decode"));
-    var stream = !!(options && options.stream);
-    if (b.encoding === "utf-8") {
-      var r = utf8Decode(bytes, b.fatal, stream, b.ignoreBOM);
-      if (stream) b.pending = bytes.slice(r.consumed);
-      return r.text;
-    }
-    if (b.encoding === "windows-1252") {
-      var wparts = [];
-      var wunits = [];
-      for (var i = 0; i < bytes.length; i++) {
-        var byte = bytes[i];
-        wunits.push(
-          byte >= 0x80 && byte < 0xa0 ? WIN1252_HIGH[byte - 0x80] : byte);
-        if (wunits.length >= 8192) {
-          wparts.push(String.fromCharCode.apply(null, wunits));
-          wunits = [];
+  // Node order/enumerability: decode, encoding, fatal, ignoreBOM
+  Object.defineProperty(textDecoderProto, "decode", {
+    value: function (input, options) {
+      var b = textDecoderThis(this);
+      checkOptionsObject(options);
+      var stream = !!(options && options.stream);
+      var bytes = b.pending;
+      b.pending = [];
+      if (input !== undefined) {
+        if (!isArrayBuffer(input) && !isTypedArray(input) &&
+            !(input !== null && typeof input === "object" &&
+              dataViewBrand.has(input)))
+          throw new TypeError(
+            'The "list" argument must be an instance of ' +
+            "SharedArrayBuffer, ArrayBuffer or ArrayBufferView.");
+        bytes = bytes.concat(toBytes(input, "TextDecoder.decode"));
+      }
+      if (b.encoding === "utf-8") {
+        var r = utf8Decode(bytes, b.fatal, stream, b.ignoreBOM);
+        if (stream) b.pending = bytes.slice(r.consumed);
+        return r.text;
+      }
+      if (b.encoding === "windows-1252") {
+        var wparts = [];
+        var wunits = [];
+        for (var i = 0; i < bytes.length; i++) {
+          var byte = bytes[i];
+          wunits.push(byte >= 0x80 && byte < 0xa0
+            ? WIN1252_HIGH[byte - 0x80] : byte);
+          if (wunits.length >= 8192) {
+            wparts.push(String.fromCharCode.apply(null, wunits));
+            wunits = [];
+          }
+        }
+        wparts.push(String.fromCharCode.apply(null, wunits));
+        return wparts.join("");
+      }
+      // utf-16le / utf-16be: lone surrogates are U+FFFD (or
+      // fatal); a trailing lead surrogate is held when
+      // streaming, as is a trailing odd byte.
+      var le = b.encoding === "utf-16le";
+      var start = 0;
+      if (!b.ignoreBOM && bytes.length >= 2 && b.pendingUnit < 0) {
+        if (le && bytes[0] === 0xff && bytes[1] === 0xfe) start = 2;
+        if (!le && bytes[0] === 0xfe && bytes[1] === 0xff) start = 2;
+      }
+      var units = [];
+      if (b.pendingUnit >= 0) units.push(b.pendingUnit);
+      b.pendingUnit = -1;
+      var end = bytes.length;
+      if (stream && (end - start) % 2 === 1) {
+        b.pending = [bytes[end - 1]];
+        end--;
+      }
+      for (var k = start; k + 1 < end; k += 2)
+        units.push(le ? bytes[k] | (bytes[k + 1] << 8)
+                      : (bytes[k] << 8) | bytes[k + 1]);
+      var outUnits = [];
+      for (var u = 0; u < units.length; u++) {
+        var unit = units[u];
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+          var next = u + 1 < units.length ? units[u + 1] : -1;
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            outUnits.push(unit, next);
+            u++;
+          } else if (next < 0 && stream) {
+            b.pendingUnit = unit;
+          } else {
+            if (b.fatal)
+              throw new TypeError(
+                "The encoded data was not valid for encoding " +
+                b.encoding);
+            outUnits.push(0xfffd);
+          }
+        } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+          if (b.fatal)
+            throw new TypeError(
+              "The encoded data was not valid for encoding " +
+              b.encoding);
+          outUnits.push(0xfffd);
+        } else {
+          outUnits.push(unit);
         }
       }
-      wparts.push(String.fromCharCode.apply(null, wunits));
-      return wparts.join("");
-    }
-    // utf-16le / utf-16be
-    var le = b.encoding === "utf-16le";
-    var start = 0;
-    if (!b.ignoreBOM && bytes.length >= 2) {
-      if (le && bytes[0] === 0xff && bytes[1] === 0xfe) start = 2;
-      if (!le && bytes[0] === 0xfe && bytes[1] === 0xff) start = 2;
-    }
-    var units = [];
-    var end = bytes.length;
-    if (stream && (end - start) % 2 === 1) {
-      b.pending = [bytes[end - 1]];
-      end--;
-    }
-    for (var k = start; k + 1 < end; k += 2)
-      units.push(le ? bytes[k] | (bytes[k + 1] << 8)
-                    : (bytes[k] << 8) | bytes[k + 1]);
-    if ((end - start) % 2 === 1) {
-      if (b.fatal) throw new TypeError("The encoded data was not valid");
-      units.push(0xfffd);
-    }
-    var text = "";
-    for (var u = 0; u < units.length; u += 8192)
-      text += String.fromCharCode.apply(null, units.slice(u, u + 8192));
-    return text;
+      if ((end - start) % 2 === 1) {
+        if (b.fatal)
+          throw new TypeError(
+            "The encoded data was not valid for encoding " +
+            b.encoding);
+        outUnits.push(0xfffd);
+      }
+      var text = "";
+      for (var w = 0; w < outUnits.length; w += 8192)
+        text += String.fromCharCode.apply(null,
+          outUnits.slice(w, w + 8192));
+      return text;
+    },
+    writable: true, enumerable: true, configurable: true
+  });
+  ["encoding", "fatal", "ignoreBOM"].forEach(function (prop) {
+    Object.defineProperty(textDecoderProto, prop, {
+      get: function () { return textDecoderThis(this)[prop]; },
+      enumerable: true, configurable: true
+    });
+  });
+  [["decode", "decode"], ["encoding", "get encoding"],
+   ["fatal", "get fatal"], ["ignoreBOM", "get ignoreBOM"]
+  ].forEach(function (pair) {
+    var d = Object.getOwnPropertyDescriptor(textDecoderProto, pair[0]);
+    try {
+      Object.defineProperty(d.get || d.value, "name",
+        { value: pair[1], configurable: true });
+    } catch (e) {}
   });
   iface("TextDecoder", TextDecoder, textDecoderProto);
 
@@ -1297,6 +2052,33 @@
              detached: false, max: max };
   }
   function bufLen(b) { return b.detached ? 0 : b.len; }
+  // View bounds (round 115): a view is invalid when its
+  // buffer is detached or a fixed-length view falls out of
+  // bounds after a resizable shrink; Node/V8 reports both
+  // with the "detached ArrayBuffer" wording. Length-
+  // tracking views (length argument omitted on a resizable
+  // buffer) follow the buffer size instead.
+  function viewOOB(internal) {
+    var b = bufferBrand.get(internal.buffer);
+    if (b.detached) return true;
+    if (internal.tracking) return internal.byteOffset > b.len;
+    return internal.byteOffset +
+      internal.length * internal.size > b.len;
+  }
+  function viewByteLen(internal) {
+    if (viewOOB(internal)) return 0;
+    var b = bufferBrand.get(internal.buffer);
+    if (internal.tracking)
+      return Math.floor((b.len - internal.byteOffset) /
+                        internal.size) * internal.size;
+    return internal.length * internal.size;
+  }
+  function validateView(internal, method) {
+    if (viewOOB(internal))
+      throw new TypeError("Cannot perform %TypedArray%." +
+        "prototype." + method + " on a detached ArrayBuffer");
+    return viewLength(internal);
+  }
   // A native handle can go stale across a Pluto startup
   // snapshot restore (registry freed + generation bumped;
   // prelude-created buffers ride the snapshot). Reallocate
@@ -1408,47 +2190,73 @@
   });
   defGetter(arrayBufferProto, "maxByteLength", function () {
     var b = brand(bufferBrand, this, "ArrayBuffer.prototype.maxByteLength");
-    return b.max === null ? bufLen(b) : b.max;
+    return b.detached ? 0 : (b.max === null ? b.len : b.max);
   });
   defGetter(arrayBufferProto, "resizable", function () {
     return brand(bufferBrand, this, "ArrayBuffer.prototype.resizable").max !== null;
   });
-  defMethod(arrayBufferProto, "slice", function (begin, end) {
+  defMethod(arrayBufferProto, "slice", function slice(begin, end) {
     var b = brand(bufferBrand, this, "ArrayBuffer.prototype.slice");
-    if (b.detached) throw new TypeError("ArrayBuffer is detached");
+    if (b.detached)
+      throw new TypeError("Cannot perform ArrayBuffer." +
+        "prototype.slice on a detached ArrayBuffer");
     var len = b.len;
-    var from = clampIndex(toIntegerOrInfinity(begin || 0), len);
+    var from = clampIndex(toIntegerOrInfinity(
+      begin === undefined ? 0 : begin), len);
     var to = end === undefined ? len :
       clampIndex(toIntegerOrInfinity(end), len);
+    if (b.detached)
+      throw new TypeError("Cannot perform ArrayBuffer." +
+        "prototype.slice on a detached ArrayBuffer");
     var out = new ArrayBuffer(Math.max(to - from, 0));
     bufCopy(bufferBrand.get(out), 0, b, from,
             Math.max(to - from, 0));
     return out;
   });
-  defMethod(arrayBufferProto, "resize", function (newLength) {
+  defMethod(arrayBufferProto, "resize", function resize(newLength) {
     var b = brand(bufferBrand, this, "ArrayBuffer.prototype.resize");
     if (b.max === null)
-      throw new TypeError("ArrayBuffer is not resizable");
+      throw new TypeError("Method ArrayBuffer.prototype." +
+        "resize called on incompatible receiver #<ArrayBuffer>");
+    if (b.detached)
+      throw new TypeError("Cannot perform ArrayBuffer." +
+        "prototype.resize on a detached ArrayBuffer");
     newLength = toIntegerOrInfinity(newLength);
+    if (b.detached)
+      throw new TypeError("Cannot perform ArrayBuffer." +
+        "prototype.resize on a detached ArrayBuffer");
     if (newLength < 0 || newLength > b.max)
       throw new RangeError("Invalid array buffer length");
     bufResize(b, newLength);
   });
-  defMethod(arrayBufferProto, "transfer", function (newLength) {
-    var b = brand(bufferBrand, this, "ArrayBuffer.prototype.transfer");
-    if (b.detached) throw new TypeError("ArrayBuffer is detached");
-    var len = newLength === undefined ? b.len :
+  function bufferTransfer(self, newLength, fixed, name) {
+    var b = brand(bufferBrand, self,
+                  "ArrayBuffer.prototype." + name);
+    var len = newLength === undefined ? null :
       toIntegerOrInfinity(newLength);
-    if (len < 0) throw new RangeError("Invalid array buffer length");
-    var out = new ArrayBuffer(len);
+    if (len !== null && len < 0)
+      throw new RangeError("Invalid array buffer length");
+    if (b.detached)
+      throw new TypeError("Cannot perform ArrayBuffer." +
+        "prototype." + name + " on a detached ArrayBuffer");
+    if (len === null) len = b.len;
+    if (!fixed && b.max !== null && len > b.max)
+      throw new RangeError("Invalid array buffer length");
+    var out = !fixed && b.max !== null
+      ? new ArrayBuffer(len, { maxByteLength: b.max })
+      : new ArrayBuffer(len);
     bufCopy(bufferBrand.get(out), 0, b, 0,
             Math.min(len, b.len));
     bufDetach(b);
     return out;
+  }
+  defMethod(arrayBufferProto, "transfer", function transfer() {
+    return bufferTransfer(this, arguments[0], false, "transfer");
   });
   defMethod(arrayBufferProto, "transferToFixedLength",
-    function (newLength) {
-      return arrayBufferProto.transfer.call(this, newLength);
+    function transferToFixedLength() {
+      return bufferTransfer(this, arguments[0], true,
+                            "transferToFixedLength");
     });
   iface("ArrayBuffer", ArrayBuffer, arrayBufferProto);
   defSpecies(ArrayBuffer);
@@ -1463,18 +2271,22 @@
     return buf;
   }
   // Any BufferSource -> plain byte array copy.
+  // BufferSource -> byte copy. Detached / out-of-bounds
+  // sources read as empty (TextDecoder, fetch body,
+  // digest, Buffer.from(view)); Blob parts and
+  // Buffer.from(buffer) throw instead, at their call sites.
   function toBytes(input, what) {
     if (isArrayBuffer(input)) {
       var b = bufferBrand.get(input);
-      if (b.detached) throw new TypeError(what + ": ArrayBuffer is detached");
+      if (b.detached) return [];
       return bufSliceArray(b, 0, b.len);
     }
     if (isTypedArray(input) || dataViewBrand.has(input)) {
       var view = viewBrand.get(input);
       var vb = bufferBrand.get(view.buffer);
-      if (vb.detached) throw new TypeError(what + ": ArrayBuffer is detached");
+      if (viewOOB(view)) return [];
       return bufSliceArray(vb, view.byteOffset,
-                           view.byteOffset + view.byteLength);
+                           view.byteOffset + viewByteLen(view));
     }
     throw new TypeError(what + ": argument is not a BufferSource");
   }
@@ -1659,24 +2471,40 @@
     var kind = TYPED_KINDS[name];
     function Ctor(arg, byteOffset, length) {
       requireNew(this, Ctor, name);
-      var buffer, off = 0, count;
+      var buffer, off = 0, count, tracking = false;
       if (isArrayBuffer(arg)) {
         buffer = arg;
-        off = toIntegerOrInfinity(byteOffset || 0);
-        if (off < 0 || off % kind.size !== 0)
+        off = toIntegerOrInfinity(
+          byteOffset === undefined ? 0 : byteOffset);
+        if (off < 0)
+          throw new RangeError("Start offset " + off +
+            " is outside the bounds of the buffer");
+        if (off % kind.size !== 0)
           throw new RangeError("start offset of " + name +
             " should be a multiple of " + kind.size);
-        var blen = bufLen(bufferBrand.get(buffer));
-        if (off > blen) throw new RangeError("Invalid typed array length");
+        if (length !== undefined) {
+          count = toIntegerOrInfinity(length);
+          if (count < 0)
+            throw new RangeError(
+              "Invalid typed array length: " + count);
+        }
+        var bb = bufferBrand.get(buffer);
+        if (bb.detached)
+          throw new TypeError("Cannot perform Construct " +
+            "on a detached ArrayBuffer");
+        var blen = bb.len;
         if (length === undefined) {
-          if ((blen - off) % kind.size !== 0)
+          if (off > blen)
+            throw new RangeError("Start offset " + off +
+              " is outside the bounds of the buffer");
+          tracking = bb.max !== null;
+          if (!tracking && (blen - off) % kind.size !== 0)
             throw new RangeError("byte length of " + name +
               " should be a multiple of " + kind.size);
-          count = (blen - off) / kind.size;
-        } else {
-          count = toIntegerOrInfinity(length);
-          if (count < 0 || off + count * kind.size > blen)
-            throw new RangeError("Invalid typed array length");
+          count = Math.floor((blen - off) / kind.size);
+        } else if (off + count * kind.size > blen) {
+          throw new RangeError(
+            "Invalid typed array length: " + count);
         }
       } else if (isTypedArray(arg) || Array.isArray(arg) ||
                  (arg !== null && typeof arg === "object" &&
@@ -1684,6 +2512,9 @@
                    typeof arg[Symbol.iterator] === "function"))) {
         var items;
         if (isTypedArray(arg)) {
+          if (viewOOB(viewBrand.get(arg)))
+            throw new TypeError("Cannot perform Construct " +
+              "on a detached ArrayBuffer");
           items = [];
           for (var i = 0; i < arg.length; i++) items.push(arg[i]);
         } else if (typeof arg[Symbol.iterator] === "function" &&
@@ -1703,11 +2534,13 @@
       } else {
         count = arg === undefined ? 0 : toIntegerOrInfinity(arg);
         if (count < 0 || count > 2147483647)
-          throw new RangeError("Invalid typed array length");
+          throw new RangeError(
+            "Invalid typed array length: " + count);
         buffer = new ArrayBuffer(count * kind.size);
       }
       return wrapView(this, { kind: name, size: kind.size, buffer: buffer,
-                              byteOffset: off, length: count, ctor: Ctor });
+                              byteOffset: off, length: count, ctor: Ctor,
+                              tracking: tracking });
     }
     var proto = Object.create(typedArrayBaseProto);
     iface(name, Ctor, proto);
@@ -1743,12 +2576,18 @@
   defMethod(TypedArrayBase, "from", function from(source) {
     var Ctor = this;
     var mapFn = arguments[1], thisArg = arguments[2];
+    if (mapFn !== undefined && typeof mapFn !== "function")
+      throw new TypeError(
+        (source === null ? "" : "") +
+        (typeof mapFn) + " " + String(mapFn) +
+        " is not a function");
+    if (isTypedArray(source) && viewOOB(viewBrand.get(source)))
+      throw new TypeError("Cannot perform %TypedArray%." +
+        "prototype.values on a detached ArrayBuffer");
     var items = isTypedArray(source) || Array.isArray(source) ||
       (source && typeof source.length === "number")
       ? Array.prototype.slice.call(source) : Array.from(source);
     if (mapFn !== undefined) {
-      if (typeof mapFn !== "function")
-        throw new TypeError("TypedArray.from: mapFn is not a function");
       items = items.map(function (v, i) {
         return mapFn.call(thisArg, v, i);
       });
@@ -1772,8 +2611,7 @@
     get: taTagGet
   });
   function viewLength(internal) {
-    if (bufferBrand.get(internal.buffer).detached) return 0;
-    return internal.length;
+    return Math.floor(viewByteLen(internal) / internal.size);
   }
   function wrapView(target, internal) {
     internal.byteLength = internal.length * internal.size;
@@ -1816,9 +2654,12 @@
       defineProperty: function (t, prop, desc) {
         if (typeof prop === "string" && isIndexProp(prop)) {
           var idx = Number(prop);
-          if (idx < viewLength(internal) && "value" in desc)
-            writeElement(internal, idx, desc.value);
-          return true;
+          if (idx < viewLength(internal)) {
+            if ("value" in desc)
+              writeElement(internal, idx, desc.value);
+            return true;
+          }
+          throw new TypeError("Invalid typed array index");
         }
         return Reflect.defineProperty(t, prop, desc);
       },
@@ -1848,18 +2689,23 @@
   });
   defGetter(typedArrayBaseProto, "byteLength", function () {
     var internal = viewInternal(this, "TypedArray.prototype.byteLength");
-    return bufferBrand.get(internal.buffer).detached ? 0 : internal.byteLength;
+    return viewByteLen(internal);
   });
   defGetter(typedArrayBaseProto, "byteOffset", function () {
-    return viewInternal(this, "TypedArray.prototype.byteOffset").byteOffset;
+    var internal = viewInternal(this, "TypedArray.prototype.byteOffset");
+    return viewOOB(internal) ? 0 : internal.byteOffset;
   });
   defGetter(typedArrayBaseProto, "buffer", function () {
     return viewInternal(this, "TypedArray.prototype.buffer").buffer;
   });
   defMethod(typedArrayBaseProto, "set", function (source, offset) {
     var internal = viewInternal(this, "TypedArray.prototype.set");
-    offset = toIntegerOrInfinity(offset || 0);
+    offset = toIntegerOrInfinity(
+      offset === undefined ? 0 : offset);
     if (offset < 0) throw new RangeError("offset is out of bounds");
+    validateView(internal, "set");
+    if (isTypedArray(source))
+      validateView(viewBrand.get(source), "set");
     // Bulk path: Uint8Array.set(Uint8Array) is a byte copy
     // (wasm Memory.grow copies the whole memory this way;
     // per-element JS over tens of MiB is minutes).
@@ -1888,10 +2734,16 @@
     if (isTypedArray(source)) {
       items = [];
       for (var i = 0; i < source.length; i++) items.push(source[i]);
-    } else if (source && typeof source.length === "number") {
-      items = Array.prototype.slice.call(source);
     } else {
-      throw new TypeError("set: source is not array-like");
+      // Read length once: a length getter may detach the
+      // target (Node then completes a zero-length set).
+      var srcLenRaw = source === null || source === undefined
+        ? undefined : source.length;
+      if (typeof srcLenRaw !== "number")
+        throw new TypeError("set: source is not array-like");
+      var srcLen = toIntegerOrInfinity(srcLenRaw);
+      items = [];
+      for (var si = 0; si < srcLen; si++) items.push(source[si]);
     }
     if (offset + items.length > viewLength(internal))
       throw new RangeError("offset is out of bounds");
@@ -1899,18 +2751,29 @@
       writeElement(internal, offset + j, items[j]);
   });
   defMethod(typedArrayBaseProto, "subarray", function (begin, end) {
+    // No ValidateTypedArray: begin/end getters run even on
+    // a detached view, then construction throws Construct.
     var internal = viewInternal(this, "TypedArray.prototype.subarray");
     var len = viewLength(internal);
-    var from = clampIndex(toIntegerOrInfinity(begin || 0), len);
-    var to = end === undefined ? len : clampIndex(toIntegerOrInfinity(end), len);
+    var from = clampIndex(toIntegerOrInfinity(
+      begin === undefined ? 0 : begin), len);
+    var to = end === undefined ? len :
+      clampIndex(toIntegerOrInfinity(end), len);
+    if (internal.tracking && end === undefined)
+      return new internal.ctor(internal.buffer,
+        internal.byteOffset + from * internal.size);
     return new internal.ctor(internal.buffer,
-      internal.byteOffset + from * internal.size, Math.max(to - from, 0));
+      internal.byteOffset + from * internal.size,
+      Math.max(to - from, 0));
   });
   defMethod(typedArrayBaseProto, "slice", function (begin, end) {
     var internal = viewInternal(this, "TypedArray.prototype.slice");
-    var len = viewLength(internal);
-    var from = clampIndex(toIntegerOrInfinity(begin || 0), len);
-    var to = end === undefined ? len : clampIndex(toIntegerOrInfinity(end), len);
+    var len = validateView(internal, "slice");
+    var from = clampIndex(toIntegerOrInfinity(
+      begin === undefined ? 0 : begin), len);
+    var to = end === undefined ? len :
+      clampIndex(toIntegerOrInfinity(end), len);
+    validateView(internal, "slice");
     var out = new internal.ctor(Math.max(to - from, 0));
     if (internal.kind === "Uint8Array") {
       var outInternal = viewBrand.get(out);
@@ -1925,9 +2788,14 @@
   });
   defMethod(typedArrayBaseProto, "fill", function (value, start, end) {
     var internal = viewInternal(this, "TypedArray.prototype.fill");
-    var len = viewLength(internal);
-    var from = clampIndex(toIntegerOrInfinity(start || 0), len);
-    var to = end === undefined ? len : clampIndex(toIntegerOrInfinity(end), len);
+    var len = validateView(internal, "fill");
+    var from = clampIndex(toIntegerOrInfinity(
+      start === undefined ? 0 : start), len);
+    var to = end === undefined ? len :
+      clampIndex(toIntegerOrInfinity(end), len);
+    len = validateView(internal, "fill");
+    from = Math.min(from, len);
+    to = Math.min(to, len);
     if (internal.kind === "Uint8Array" && to > from) {
       var b = bufferBrand.get(internal.buffer);
       if (b.bytes) {
@@ -1945,10 +2813,14 @@
   });
   defMethod(typedArrayBaseProto, "copyWithin", function (target, start, end) {
     var internal = viewInternal(this, "TypedArray.prototype.copyWithin");
-    var len = viewLength(internal);
-    var to = clampIndex(toIntegerOrInfinity(target || 0), len);
-    var from = clampIndex(toIntegerOrInfinity(start || 0), len);
-    var fin = end === undefined ? len : clampIndex(toIntegerOrInfinity(end), len);
+    var len = validateView(internal, "copyWithin");
+    var to = clampIndex(toIntegerOrInfinity(
+      target === undefined ? 0 : target), len);
+    var from = clampIndex(toIntegerOrInfinity(
+      start === undefined ? 0 : start), len);
+    var fin = end === undefined ? len :
+      clampIndex(toIntegerOrInfinity(end), len);
+    validateView(internal, "copyWithin");
     var count = Math.min(fin - from, len - to);
     var snapshot = [];
     for (var i = 0; i < count; i++) snapshot.push(this[from + i]);
@@ -1957,7 +2829,7 @@
   });
   defMethod(typedArrayBaseProto, "reverse", function () {
     var internal = viewInternal(this, "TypedArray.prototype.reverse");
-    var len = viewLength(internal);
+    var len = validateView(internal, "reverse");
     for (var i = 0; i < Math.floor(len / 2); i++) {
       var tmp = this[i];
       this[i] = this[len - 1 - i];
@@ -1966,15 +2838,18 @@
     return this;
   });
   defMethod(typedArrayBaseProto, "toReversed", function () {
+    validateView(viewInternal(this,
+      "TypedArray.prototype.toReversed"), "toReversed");
     return this.slice().reverse();
   });
   defMethod(typedArrayBaseProto, "sort", function (compareFn) {
     var internal = viewInternal(this, "TypedArray.prototype.sort");
-    var items = [];
-    for (var i = 0; i < viewLength(internal); i++) items.push(this[i]);
     if (compareFn !== undefined && typeof compareFn !== "function")
       throw new TypeError("The comparison function must be " +
         "either a function or undefined: " + String(compareFn));
+    var len = validateView(internal, "sort");
+    var items = [];
+    for (var i = 0; i < len; i++) items.push(this[i]);
     items.sort(compareFn || function (a, b) {
       // Default TypedArray sort is a total numeric order
       // (CompareTypedArrayElements): NaN sorts last, -0
@@ -1994,15 +2869,22 @@
     return this;
   });
   defMethod(typedArrayBaseProto, "toSorted", function (compareFn) {
+    var internal = viewInternal(this,
+      "TypedArray.prototype.toSorted");
+    if (compareFn !== undefined && typeof compareFn !== "function")
+      throw new TypeError("The comparison function must be " +
+        "either a function or undefined: " + String(compareFn));
+    validateView(internal, "toSorted");
     return this.slice().sort(compareFn);
   });
   defMethod(typedArrayBaseProto, "join", function (sep) {
-    viewInternal(this, "TypedArray.prototype.join");
+    validateView(viewInternal(this,
+      "TypedArray.prototype.join"), "join");
     return Array.prototype.join.call(this, sep);
   });
   defMethod(typedArrayBaseProto, "indexOf", function (search, from) {
     var internal = viewInternal(this, "TypedArray.prototype.indexOf");
-    var len = viewLength(internal);
+    var len = validateView(internal, "indexOf");
     var i = from === undefined ? 0 : toIntegerOrInfinity(from);
     if (i < 0) i = Math.max(len + i, 0);
     for (; i < len; i++) if (this[i] === search) return i;
@@ -2010,7 +2892,7 @@
   });
   defMethod(typedArrayBaseProto, "lastIndexOf", function (search, from) {
     var internal = viewInternal(this, "TypedArray.prototype.lastIndexOf");
-    var len = viewLength(internal);
+    var len = validateView(internal, "lastIndexOf");
     var i = from === undefined ? len - 1 : toIntegerOrInfinity(from);
     if (i < 0) i = len + i;
     if (i >= len) i = len - 1;
@@ -2019,7 +2901,7 @@
   });
   defMethod(typedArrayBaseProto, "includes", function (search, from) {
     var internal = viewInternal(this, "TypedArray.prototype.includes");
-    var len = viewLength(internal);
+    var len = validateView(internal, "includes");
     var i = from === undefined ? 0 : toIntegerOrInfinity(from);
     if (i < 0) i = Math.max(len + i, 0);
     for (; i < len; i++) {
@@ -2031,14 +2913,14 @@
   });
   defMethod(typedArrayBaseProto, "at", function (index) {
     var internal = viewInternal(this, "TypedArray.prototype.at");
-    var len = viewLength(internal);
+    var len = validateView(internal, "at");
     var i = toIntegerOrInfinity(index);
     if (i < 0) i += len;
     return i >= 0 && i < len ? this[i] : undefined;
   });
   defMethod(typedArrayBaseProto, "with", function (index, value) {
     var internal = viewInternal(this, "TypedArray.prototype.with");
-    var len = viewLength(internal);
+    var len = validateView(internal, "with");
     var i = toIntegerOrInfinity(index);
     if (i < 0) i += len;
     if (i < 0 || i >= len) throw new RangeError("Invalid index");
@@ -2051,9 +2933,10 @@
     .forEach(function (name) {
       defMethod(typedArrayBaseProto, name, function (callback, thisArg) {
         var internal = viewInternal(this, "TypedArray.prototype." + name);
+        var len = validateView(internal,
+          name === "findLastIndex" ? "findIndexLast" : name);
         if (typeof callback !== "function")
           throw new TypeError(name + ": callback is not a function");
-        var len = viewLength(internal);
         var i, v;
         if (name === "forEach") {
           for (i = 0; i < len; i++) callback.call(thisArg, this[i], i, this);
@@ -2067,8 +2950,10 @@
         }
         if (name === "filter") {
           var kept = [];
-          for (i = 0; i < len; i++)
-            if (callback.call(thisArg, this[i], i, this)) kept.push(this[i]);
+          for (i = 0; i < len; i++) {
+            v = this[i];
+            if (callback.call(thisArg, v, i, this)) kept.push(v);
+          }
           return new internal.ctor(kept);
         }
         if (name === "every" || name === "some") {
@@ -2083,8 +2968,9 @@
           var reverse = name.indexOf("Last") >= 0;
           for (var k = 0; k < len; k++) {
             i = reverse ? len - 1 - k : k;
-            if (callback.call(thisArg, this[i], i, this))
-              return name.endsWith("Index") ? i : this[i];
+            v = this[i];
+            if (callback.call(thisArg, v, i, this))
+              return name.endsWith("Index") ? i : v;
           }
           return name.endsWith("Index") ? -1 : undefined;
         }
@@ -2102,39 +2988,50 @@
         return acc;
       });
     });
+  function taIterator(internal, self, kind) {
+    var i = 0;
+    return iteratorOf(function () {
+      if (viewOOB(internal))
+        throw new TypeError("Cannot perform Array " +
+          "Iterator.prototype.next on a detached ArrayBuffer");
+      if (i >= viewLength(internal))
+        return { value: undefined, done: true };
+      var idx = i++;
+      if (kind === "keys")
+        return { value: idx, done: false };
+      if (kind === "entries")
+        return { value: [idx, self[idx]], done: false };
+      return { value: self[idx], done: false };
+    });
+  }
   defMethod(typedArrayBaseProto, "keys", function () {
     var internal = viewInternal(this, "TypedArray.prototype.keys");
-    var len = viewLength(internal), i = 0;
-    return iteratorOf(function () {
-      return i < len ? { value: i++, done: false }
-                     : { value: undefined, done: true };
-    });
+    validateView(internal, "keys");
+    return taIterator(internal, this, "keys");
   });
   defMethod(typedArrayBaseProto, "values", function () {
     var internal = viewInternal(this, "TypedArray.prototype.values");
-    var self = this, i = 0;
-    return iteratorOf(function () {
-      return i < viewLength(internal)
-        ? { value: self[i++], done: false }
-        : { value: undefined, done: true };
-    });
+    validateView(internal, "values");
+    return taIterator(internal, this, "values");
   });
   defMethod(typedArrayBaseProto, "entries", function () {
     var internal = viewInternal(this, "TypedArray.prototype.entries");
-    var self = this, i = 0;
-    return iteratorOf(function () {
-      return i < viewLength(internal)
-        ? { value: [i, self[i++]], done: false }
-        : { value: undefined, done: true };
-    });
+    validateView(internal, "entries");
+    return taIterator(internal, this, "entries");
   });
   Object.defineProperty(typedArrayBaseProto, Symbol.iterator, {
     value: typedArrayBaseProto.values, writable: true, configurable: true
   });
-  defMethod(typedArrayBaseProto, "toString", function () {
-    return Array.prototype.join.call(this, ",");
+  // %TypedArray%.prototype.toString IS Array.prototype.toString
+  // (identity holds in Node); it delegates to this.join, and
+  // the TypedArray join validates detached/out-of-bounds.
+  Object.defineProperty(typedArrayBaseProto, "toString", {
+    value: Array.prototype.toString,
+    writable: true, enumerable: false, configurable: true
   });
   defMethod(typedArrayBaseProto, "toLocaleString", function () {
+    validateView(viewInternal(this,
+      "TypedArray.prototype.toLocaleString"), "toLocaleString");
     return Array.prototype.toLocaleString.call(this);
   });
   function iteratorOf(next) {
@@ -2165,8 +3062,7 @@
   // have run, per spec order.
   function u8CheckBounds(internal, what) {
     var b = bufferBrand.get(internal.buffer);
-    if (b.detached ||
-        internal.byteOffset + internal.length > b.len)
+    if (viewOOB(internal))
       throw new TypeError(what +
         ": Uint8Array is detached or out of bounds");
     return b;
@@ -2344,7 +3240,7 @@
         "Uint8Array.prototype.toBase64");
       var b64 = bytesToB64(bufSliceArray(b,
         internal.byteOffset,
-        internal.byteOffset + internal.length));
+        internal.byteOffset + viewLength(internal)));
       if (alphabet === "base64url")
         b64 = b64.replace(/\+/g, "-").replace(/\//g, "_");
       if (omitPadding) b64 = b64.replace(/=+$/, "");
@@ -2357,7 +3253,7 @@
       var b = u8CheckBounds(internal,
         "Uint8Array.prototype.toHex");
       return bufSliceArray(b, internal.byteOffset,
-        internal.byteOffset + internal.length)
+        internal.byteOffset + viewLength(internal))
         .map(function (byte) {
           return byte.toString(16).padStart(2, "0");
         }).join("");
@@ -2382,7 +3278,7 @@
       var b = u8CheckBounds(internal,
         "Uint8Array.prototype.setFromBase64");
       var result = fromBase64Impl(string, alphabet, handling,
-                                  internal.length);
+                                  viewLength(internal));
       bufWriteArray(b, internal.byteOffset, result.bytes, 0,
                     result.bytes.length);
       if (result.error) throw result.error;
@@ -2403,7 +3299,7 @@
       u8String(string, "Uint8Array.prototype.setFromHex");
       var b = u8CheckBounds(internal,
         "Uint8Array.prototype.setFromHex");
-      var result = fromHexImpl(string, internal.length);
+      var result = fromHexImpl(string, viewLength(internal));
       bufWriteArray(b, internal.byteOffset, result.bytes, 0,
                     result.bytes.length);
       if (result.error) throw result.error;
@@ -2417,15 +3313,34 @@
     requireNew(this, DataView, "DataView");
     if (!isArrayBuffer(buffer))
       throw new TypeError("DataView: first argument is not an ArrayBuffer");
-    var blen = bufLen(bufferBrand.get(buffer));
-    var off = toIntegerOrInfinity(byteOffset || 0);
-    if (off < 0 || off > blen) throw new RangeError("Invalid DataView offset");
-    var len = byteLength === undefined ? blen - off :
-      toIntegerOrInfinity(byteLength);
-    if (len < 0 || off + len > blen)
-      throw new RangeError("Invalid DataView length");
+    var bb = bufferBrand.get(buffer);
+    var off = toIntegerOrInfinity(
+      byteOffset === undefined ? 0 : byteOffset);
+    if (off < 0)
+      throw new RangeError("Start offset " + off +
+        " is outside the bounds of the buffer");
+    if (bb.detached)
+      throw new TypeError("Cannot perform DataView " +
+        "constructor on a detached ArrayBuffer");
+    var blen = bb.len;
+    if (off > blen)
+      throw new RangeError("Start offset " + off +
+        " is outside the bounds of the buffer");
+    var tracking = false, len;
+    if (byteLength === undefined) {
+      if (off > blen)
+        throw new RangeError("Start offset " + off +
+          " is outside the bounds of the buffer");
+      tracking = bb.max !== null;
+      len = blen - off;
+    } else {
+      len = toIntegerOrInfinity(byteLength);
+      if (len < 0 || off + len > blen)
+        throw new RangeError("Invalid DataView length " + len);
+    }
     var internal = { kind: "DataView", size: 1, buffer: buffer,
-                     byteOffset: off, length: len, byteLength: len };
+                     byteOffset: off, length: len, byteLength: len,
+                     tracking: tracking };
     dataViewBrand.set(this, internal);
     viewBrand.set(this, internal);
   }
@@ -2435,29 +3350,42 @@
   });
   defGetter(dataViewProto, "byteLength", function () {
     var b = brand(dataViewBrand, this, "DataView.prototype.byteLength");
-    if (bufferBrand.get(b.buffer).detached)
-      throw new TypeError("DataView is detached");
-    return b.byteLength;
+    if (viewOOB(b))
+      throw new TypeError("Cannot perform get DataView." +
+        "prototype.byteLength on a detached ArrayBuffer");
+    return viewByteLen(b);
   });
   defGetter(dataViewProto, "byteOffset", function () {
     var b = brand(dataViewBrand, this, "DataView.prototype.byteOffset");
-    if (bufferBrand.get(b.buffer).detached)
-      throw new TypeError("DataView is detached");
+    if (viewOOB(b))
+      throw new TypeError("Cannot perform get DataView." +
+        "prototype.byteOffset on a detached ArrayBuffer");
     return b.byteOffset;
   });
-  function dvCheck(self, offset, size, what) {
+  // Offset conversion runs first (getter called even when
+  // detached); set-value conversion runs before the bounds
+  // check, so a value getter that detaches also throws the
+  // detached wording.
+  function dvOffset(self, offset, what) {
     var b = brand(dataViewBrand, self, what);
-    if (bufferBrand.get(b.buffer).detached)
-      throw new TypeError("DataView is detached");
-    offset = toIntegerOrInfinity(offset);
-    if (offset < 0 || offset + size > b.byteLength)
-      throw new RangeError("Offset is outside the bounds of the DataView");
-    return { internal: b, at: b.byteOffset + offset };
+    return { internal: b,
+             offset: toIntegerOrInfinity(offset) };
+  }
+  function dvBounds(c, size, method) {
+    if (viewOOB(c.internal))
+      throw new TypeError("Cannot perform DataView." +
+        "prototype." + method + " on a detached ArrayBuffer");
+    if (c.offset < 0 || c.offset + size > viewByteLen(c.internal))
+      throw new RangeError(
+        "Offset is outside the bounds of the DataView");
+    c.at = c.internal.byteOffset + c.offset;
+    return c;
   }
   function dvInt(size, signed, bigint) {
     return {
       get: function (offset) { var littleEndian = arguments[1];
-        var c = dvCheck(this, offset, size, "DataView get");
+        var c = dvBounds(dvOffset(this, offset, "DataView get"),
+                         size, arguments[2]);
         var b = bufferBrand.get(c.internal.buffer);
         if (bigint) {
           var v = 0n;
@@ -2477,10 +3405,12 @@
         return uv;
       },
       set: function (offset, value) { var littleEndian = arguments[2];
-        var c = dvCheck(this, offset, size, "DataView set");
+        var c0 = dvOffset(this, offset, "DataView set");
+        var converted = bigint ? BigInt(value) : Number(value);
+        var c = dvBounds(c0, size, arguments[3]);
         var b = bufferBrand.get(c.internal.buffer);
         if (bigint) {
-          var bv = BigInt.asUintN(64, BigInt(value));
+          var bv = BigInt.asUintN(64, converted);
           for (var i = 0; i < 8; i++) {
             bufSet(b, c.at + (littleEndian ? i : 7 - i),
                    Number(bv & 255n));
@@ -2488,8 +3418,8 @@
           }
           return;
         }
-        var uv = Number(value) >>> 0;
-        if (size === 1) uv = Number(value) & 255;
+        var uv = converted >>> 0;
+        if (size === 1) uv = converted & 255;
         for (var j = 0; j < size; j++) {
           bufSet(b, c.at + (littleEndian ? j : size - 1 - j),
                  uv & 255);
@@ -2503,19 +3433,30 @@
    ["BigInt64", 8, true, true], ["BigUint64", 8, false, true]]
     .forEach(function (spec) {
       var pair = dvInt(spec[1], spec[2], spec[3]);
-      defMethod(dataViewProto, "get" + spec[0], pair.get);
-      defMethod(dataViewProto, "set" + spec[0], pair.set);
+      defMethod(dataViewProto, "get" + spec[0],
+        function (offset) {
+          return pair.get.call(this, offset, arguments[1],
+                               "get" + spec[0]);
+        });
+      defMethod(dataViewProto, "set" + spec[0],
+        function (offset, value) {
+          return pair.set.call(this, offset, value,
+                               arguments[2], "set" + spec[0]);
+        });
     });
   [["Float16", 2], ["Float32", 4], ["Float64", 8]].forEach(function (spec) {
     defMethod(dataViewProto, "get" + spec[0], function (offset) { var le = arguments[1];
-      var c = dvCheck(this, offset, spec[1], "DataView get" + spec[0]);
+      var c = dvBounds(dvOffset(this, offset,
+        "DataView get" + spec[0]), spec[1], "get" + spec[0]);
       return bufReadFloat(bufferBrand.get(c.internal.buffer),
                           c.at, spec[1], !!le);
     });
     defMethod(dataViewProto, "set" + spec[0], function (offset, value) { var le = arguments[2];
-      var c = dvCheck(this, offset, spec[1], "DataView set" + spec[0]);
+      var c0 = dvOffset(this, offset, "DataView set" + spec[0]);
+      var num = Number(value);
+      var c = dvBounds(c0, spec[1], "set" + spec[0]);
       bufWriteFloat(bufferBrand.get(c.internal.buffer),
-                    c.at, Number(value), spec[1], !!le);
+                    c.at, num, spec[1], !!le);
     });
   });
   iface("DataView", DataView, dataViewProto);
@@ -2523,6 +3464,14 @@
   // ---- structuredClone ----
   function structuredCloneFn(value, options) {
     var transfer = (options && options.transfer) || [];
+    for (var ti = 0; ti < transfer.length; ti++) {
+      var tv = transfer[ti];
+      if (!isArrayBuffer(tv) ||
+          bufferBrand.get(tv).detached ||
+          transfer.indexOf(tv) !== ti)
+        throw new DOMException("Cannot transfer object " +
+          "of unsupported type.", "DataCloneError");
+    }
     var seen = new Map();
     function clone(v) {
       if (v === null || typeof v !== "object") {
@@ -2547,8 +3496,11 @@
       if (isArrayBuffer(v)) {
         var b = bufferBrand.get(v);
         if (b.detached)
-          throw new DOMException("ArrayBuffer is detached", "DataCloneError");
-        out = new ArrayBuffer(b.len);
+          throw new DOMException("An ArrayBuffer is detached " +
+            "and could not be cloned.", "DataCloneError");
+        out = b.max !== null
+          ? new ArrayBuffer(b.len, { maxByteLength: b.max })
+          : new ArrayBuffer(b.len);
         bufCopy(bufferBrand.get(out), 0, b, 0, b.len);
         seen.set(v, out);
         if (transfer.indexOf(v) >= 0) bufDetach(b);
@@ -2556,10 +3508,22 @@
       }
       if (isTypedArray(v) || dataViewBrand.has(v)) {
         var internal = viewBrand.get(v);
+        if (bufferBrand.get(internal.buffer).detached)
+          throw new DOMException("An ArrayBuffer is detached " +
+            "and could not be cloned.", "DataCloneError");
+        if (viewOOB(internal))
+          throw new DOMException(
+            "[object Object] could not be cloned.",
+            "DataCloneError");
         var clonedBuffer = clone(internal.buffer);
         if (dataViewBrand.has(v)) {
-          out = new DataView(clonedBuffer, internal.byteOffset,
-                             internal.byteLength);
+          out = internal.tracking
+            ? new DataView(clonedBuffer, internal.byteOffset)
+            : new DataView(clonedBuffer, internal.byteOffset,
+                           internal.byteLength);
+        } else if (internal.tracking) {
+          out = new internal.ctor(clonedBuffer,
+                                  internal.byteOffset);
         } else {
           out = new internal.ctor(clonedBuffer, internal.byteOffset,
                                   internal.length);
@@ -2629,20 +3593,28 @@
   }
 
   // ---- URL / URLSearchParams ----
-  function pctEncode(str, extra) {
+  // WHATWG percent-encode sets: C0 controls, DEL and
+  // non-ASCII always encode, plus the component set given.
+  // "%" is in no set, so existing %XX triplets (and bare %)
+  // survive verbatim instead of decoding or double-encoding.
+  function pctEncode(str, set) {
     var bytes = utf8Encode(str);
     var out = "";
     for (var i = 0; i < bytes.length; i++) {
       var b = bytes[i];
       var ch = String.fromCharCode(b);
-      if (/[A-Za-z0-9\-._~!$&'()*+,;=:@/]/.test(ch) &&
-          extra.indexOf(ch) < 0) {
+      if (b > 0x1f && b < 0x7f && set.indexOf(ch) < 0) {
         out += ch;
       } else {
         out += "%" + b.toString(16).toUpperCase().padStart(2, "0");
       }
     }
     return out;
+  }
+  function querySet(scheme) {
+    // special-scheme query set adds the apostrophe
+    return (scheme in SPECIAL_SCHEMES || scheme === "file")
+      ? " \"#<>'" : " \"#<>";
   }
   function pctDecode(str, plusAsSpace) {
     var bytes = [];
@@ -2676,9 +3648,12 @@
   function URLSearchParams(init) {
     requireNew(this, URLSearchParams, "URLSearchParams");
     var list = [];
-    if (init !== undefined && init !== null) {
-      if (typeof init === "string") {
-        var s = init.startsWith("?") ? init.slice(1) : init;
+    if (init !== undefined) {
+      if (typeof init === "string" || init === null ||
+          typeof init === "number" || typeof init === "boolean" ||
+          typeof init === "bigint") {
+        var s = String(init);
+        s = s.startsWith("?") ? s.slice(1) : s;
         if (s) {
           s.split("&").forEach(function (pair) {
             if (pair === "") return;
@@ -2823,6 +3798,223 @@
 
   var SPECIAL_SCHEMES = { http: 80, https: 443, ws: 80, wss: 443, ftp: 21 };
   var urlBrand = new WeakMap();
+  // ---- URL host parsing (WHATWG) ----
+  // Special schemes: domain-to-ASCII (UTS46-lite: fullwidth
+  // and ideographic-dot mapping, soft-hyphen removal, Unicode
+  // lowercase, NFC, punycode labels; no bidi/joiner context
+  // checks), IPv4 in decimal/octal/hex and short forms, IPv6
+  // with canonical compression. Non-special // hosts are
+  // opaque hosts: percent-encode the C0 set, keep %XX as-is.
+  function punyEncode(label) {
+    var cps = [];
+    for (var i = 0; i < label.length;) {
+      var cp = label.codePointAt(i);
+      cps.push(cp);
+      i += cp > 0xffff ? 2 : 1;
+    }
+    var out = "";
+    var basic = 0;
+    cps.forEach(function (cp) {
+      if (cp < 0x80) { out += String.fromCharCode(cp); basic++; }
+    });
+    var handled = basic;
+    if (basic > 0 && handled < cps.length) out += "-";
+    var n = 128, delta = 0, bias = 72;
+    function adapt(d, numPoints, first) {
+      d = first ? Math.floor(d / 700) : Math.floor(d / 2);
+      d += Math.floor(d / numPoints);
+      var k = 0;
+      while (d > 455) { d = Math.floor(d / 35); k += 36; }
+      return k + Math.floor(36 * d / (d + 38));
+    }
+    function digitChar(d) {
+      return String.fromCharCode(d < 26 ? 97 + d : 48 + d - 26);
+    }
+    while (handled < cps.length) {
+      var m = Infinity;
+      cps.forEach(function (cp) { if (cp >= n && cp < m) m = cp; });
+      delta += (m - n) * (handled + 1);
+      n = m;
+      for (var j = 0; j < cps.length; j++) {
+        var cp2 = cps[j];
+        if (cp2 < n) delta++;
+        else if (cp2 === n) {
+          var q = delta;
+          for (var k = 36;; k += 36) {
+            var t = k <= bias ? 1 : (k >= bias + 26 ? 26 : k - bias);
+            if (q < t) break;
+            out += digitChar(t + (q - t) % (36 - t));
+            q = Math.floor((q - t) / (36 - t));
+          }
+          out += digitChar(q);
+          bias = adapt(delta, handled + 1, handled === basic);
+          delta = 0;
+          handled++;
+        }
+      }
+      delta++;
+      n++;
+    }
+    return out;
+  }
+  function ipv4Number(part) {
+    if (part === "") return null;
+    var radix = 10, s = part;
+    if (/^0[xX]/.test(s)) { radix = 16; s = s.slice(2); }
+    else if (s.length >= 2 && s[0] === "0") { radix = 8; s = s.slice(1); }
+    if (s === "") return 0;
+    var digits = radix === 16 ? /^[0-9A-Fa-f]+$/
+      : radix === 8 ? /^[0-7]+$/ : /^[0-9]+$/;
+    if (!digits.test(s)) return null;
+    return parseInt(s, radix);
+  }
+  function ipv4Parse(host) {
+    var parts = host.split(".");
+    if (parts[parts.length - 1] === "") {
+      if (parts.length === 1) return null;
+      parts.pop();
+    }
+    if (parts.length > 4) return null;
+    var nums = [];
+    for (var i = 0; i < parts.length; i++) {
+      var v = ipv4Number(parts[i]);
+      if (v === null) return null;
+      nums.push(v);
+    }
+    for (var j = 0; j < nums.length - 1; j++)
+      if (nums[j] > 255) return null;
+    var last = nums[nums.length - 1];
+    if (last >= Math.pow(256, 5 - nums.length)) return null;
+    var ipv4 = last;
+    for (var k = 0; k < nums.length - 1; k++)
+      ipv4 += nums[k] * Math.pow(256, 3 - k);
+    return [Math.floor(ipv4 / 16777216) % 256,
+            Math.floor(ipv4 / 65536) % 256,
+            Math.floor(ipv4 / 256) % 256,
+            ipv4 % 256].join(".");
+  }
+  function endsInNumber(host) {
+    var parts = host.split(".");
+    if (parts[parts.length - 1] === "") {
+      if (parts.length === 1) return false;
+      parts.pop();
+    }
+    var last = parts[parts.length - 1];
+    if (last !== "" && /^[0-9]+$/.test(last)) return true;
+    return ipv4Number(last) !== null;
+  }
+  function ipv6Parse(s) {
+    var v4 = null;
+    if (s.indexOf(".") >= 0) {
+      var lc = s.lastIndexOf(":");
+      if (lc < 0) return null;
+      var v4s = s.slice(lc + 1);
+      var q = v4s.split(".");
+      if (q.length !== 4) return null;
+      var bytes = [];
+      for (var i = 0; i < 4; i++) {
+        if (!/^[0-9]+$/.test(q[i])) return null;
+        if (q[i].length > 1 && q[i][0] === "0") return null;
+        var b = parseInt(q[i], 10);
+        if (b > 255) return null;
+        bytes.push(b);
+      }
+      v4 = [bytes[0] * 256 + bytes[1], bytes[2] * 256 + bytes[3]];
+      s = s.slice(0, lc + 1) + "0:0";
+    }
+    var halves = s.split("::");
+    if (halves.length > 2) return null;
+    function groups(str) {
+      if (str === "") return [];
+      var gs = str.split(":");
+      var out = [];
+      for (var i = 0; i < gs.length; i++) {
+        if (!/^[0-9A-Fa-f]{1,4}$/.test(gs[i])) return null;
+        out.push(parseInt(gs[i], 16));
+      }
+      return out;
+    }
+    var pieces;
+    if (halves.length === 2) {
+      var left = groups(halves[0]);
+      var right = groups(halves[1]);
+      if (left === null || right === null) return null;
+      if (left.length + right.length >= 8) return null;
+      pieces = left.slice();
+      while (pieces.length + right.length < 8) pieces.push(0);
+      pieces = pieces.concat(right);
+    } else {
+      pieces = groups(s);
+      if (pieces === null || pieces.length !== 8) return null;
+    }
+    if (v4) { pieces[6] = v4[0]; pieces[7] = v4[1]; }
+    return pieces;
+  }
+  function ipv6Serialize(pieces) {
+    var bestStart = -1, bestLen = 0, curStart = -1, curLen = 0;
+    for (var i = 0; i < 8; i++) {
+      if (pieces[i] === 0) {
+        if (curStart < 0) { curStart = i; curLen = 1; }
+        else curLen++;
+        if (curLen > bestLen) { bestLen = curLen; bestStart = curStart; }
+      } else { curStart = -1; curLen = 0; }
+    }
+    if (bestLen < 2) bestStart = -1;
+    var out = "[";
+    for (var j = 0; j < 8; j++) {
+      if (j === bestStart) {
+        out += j === 0 ? "::" : ":";
+        j += bestLen - 1;
+        if (j >= 7) break;
+        continue;
+      }
+      out += pieces[j].toString(16);
+      if (j < 7) out += ":";
+    }
+    return out + "]";
+  }
+  function domainToASCII(host) {
+    var decoded;
+    try { decoded = decodeURIComponent(host); }
+    catch (e) { return null; }
+    if (/[\u0000-\u0020#%\/:<>?@[\\\]^|\u007f\ufffd\u200c\u200d]/
+        .test(decoded)) return null;
+    var mapped = "";
+    for (var i = 0; i < decoded.length;) {
+      var cp = decoded.codePointAt(i);
+      i += cp > 0xffff ? 2 : 1;
+      if (cp === 0x3002 || cp === 0xff0e || cp === 0xff61) mapped += ".";
+      else if (cp === 0x00ad) { /* soft hyphen: removed */ }
+      else if (cp >= 0xff01 && cp <= 0xff5e)
+        mapped += String.fromCharCode(cp - 0xfee0);
+      else mapped += String.fromCodePoint(cp);
+    }
+    mapped = mapped.toLowerCase().normalize("NFC");
+    if (/[\u0000-\u0020#%\/:<>?@[\\\]^|\u007f]/.test(mapped))
+      return null;
+    return mapped.split(".").map(function (label) {
+      return /[^\x00-\x7f]/.test(label)
+        ? "xn--" + punyEncode(label) : label;
+    }).join(".");
+  }
+  // Returns the serialized host, or null when invalid.
+  function parseHost(host, scheme) {
+    if (host.startsWith("[")) {
+      if (!host.endsWith("]")) return null;
+      var pieces = ipv6Parse(host.slice(1, -1));
+      return pieces === null ? null : ipv6Serialize(pieces);
+    }
+    var special = scheme in SPECIAL_SCHEMES || scheme === "file";
+    if (!special) {
+      if (/[\u0000-\u0020#\/:<>?@[\\\]^|]/.test(host)) return null;
+      return pctEncode(host, "");
+    }
+    if (host === "") return "";
+    var ascii = domainToASCII(host);
+    if (ascii === null) return null;
+    if (endsInNumber(ascii)) return ipv4Parse(ascii);
+    return ascii;
+  }
   function parseURL(input, base) {
     input = String(input).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "")
       .replace(/[\t\n\r]/g, "");
@@ -2852,31 +4044,42 @@
     }
     var queryIdx = rest.indexOf("?");
     if (queryIdx >= 0) {
-      parts.search = "?" + pctEncode(rest.slice(queryIdx + 1), " \"<>#");
+      parts.search = "?" + pctEncode(rest.slice(queryIdx + 1),
+                                     querySet(scheme));
       rest = rest.slice(0, queryIdx);
     }
     var special = scheme in SPECIAL_SCHEMES || scheme === "file";
     if (special) {
       rest = rest.replace(/\\/g, "/");
-      if (rest.startsWith("//")) rest = rest.slice(2);
-      else if (scheme !== "file") {
-        // http:example.com/path -> host example.com (WHATWG-ish)
-        // http:/path -> path only, host from base if same scheme
-        if (rest.startsWith("/") && baseParts &&
-            baseParts.protocol === parts.protocol) {
-          parts.hostname = baseParts.hostname;
-          parts.port = baseParts.port;
-          parts.username = baseParts.username;
-          parts.password = baseParts.password;
-          parts.pathname = normalizePath(rest);
-          return parts;
-        }
+      if (scheme !== "file") {
+        // Same-scheme reference without // resolves against
+        // the base (http:path, http:/path); otherwise any
+        // number of leading slashes is skipped (https:///a).
+        if (baseParts && baseParts.protocol === parts.protocol &&
+            !rest.startsWith("//"))
+          return resolveRelative(rest + parts.search + parts.hash,
+                                 baseParts);
+        rest = rest.replace(/^\/+/, "");
+      } else if (!rest.startsWith("//")) {
+        // file:a, file:/a, file:c:/a -> file:///a, file:///c:/a
+        parts.pathname = normalizePath(
+          rest.startsWith("/") ? rest : "/" + rest)
+          .replace(/^\/([A-Za-z])\|/, "/$1:");
+        return parts;
+      } else {
+        rest = rest.slice(2);
       }
       var slash = rest.indexOf("/");
       var authority = slash < 0 ? rest : rest.slice(0, slash);
       var path = slash < 0 ? "" : rest.slice(slash);
+      if (scheme === "file" && /^[A-Za-z][:|]$/.test(authority)) {
+        // file://c:/a is a drive path, not host "c"
+        parts.pathname = normalizePath("/" + authority + path)
+          .replace(/^\/([A-Za-z])\|/, "/$1:");
+        return parts;
+      }
       if (!parseAuthority(authority, parts, scheme)) return null;
-      parts.pathname = normalizePath(path || (scheme === "file" ? "/" : "/"));
+      parts.pathname = normalizePath(path || "/");
       if (scheme === "file") {
         if (parts.hostname === "localhost") parts.hostname = "";
         // drive letters: /C|/ -> /C:/
@@ -2895,7 +4098,7 @@
     }
     // opaque path (mailto:, data:, blob:, about:)
     parts.opaque = true;
-    parts.pathname = pctEncode(rest, " \"<>`^|{}");
+    parts.pathname = pctEncode(rest, ""); // opaque: C0 set only
     return parts;
   }
   function parseAuthority(authority, parts, scheme) {
@@ -2906,43 +4109,51 @@
       hostport = authority.slice(at + 1);
       var colon = userinfo.indexOf(":");
       if (colon >= 0) {
-        parts.username = pctEncode(pctDecode(userinfo.slice(0, colon)),
-          " \"<>`^|{}/:;=@[\\]");
-        parts.password = pctEncode(pctDecode(userinfo.slice(colon + 1)),
-          " \"<>`^|{}/:;=@[\\]");
+        parts.username = pctEncode(userinfo.slice(0, colon),
+          " \"#<>?`^{}/:;=@[\\]|");
+        parts.password = pctEncode(userinfo.slice(colon + 1),
+          " \"#<>?`^{}/:;=@[\\]|");
       } else {
-        parts.username = pctEncode(pctDecode(userinfo),
-          " \"<>`^|{}/:;=@[\\]");
+        parts.username = pctEncode(userinfo,
+          " \"#<>?`^{}/:;=@[\\]|");
       }
     }
+    var hostStr, portStr = null;
     if (hostport.startsWith("[")) {
       var close = hostport.indexOf("]");
       if (close < 0) return false;
-      parts.hostname = hostport.slice(0, close + 1).toLowerCase();
+      hostStr = hostport.slice(0, close + 1);
       var tail = hostport.slice(close + 1);
-      if (tail.startsWith(":")) parts.port = tail.slice(1);
+      if (tail.startsWith(":")) portStr = tail.slice(1);
       else if (tail !== "") return false;
     } else {
       var cIdx = hostport.lastIndexOf(":");
       if (cIdx >= 0) {
-        parts.hostname = hostport.slice(0, cIdx);
-        parts.port = hostport.slice(cIdx + 1);
+        hostStr = hostport.slice(0, cIdx);
+        portStr = hostport.slice(cIdx + 1);
       } else {
-        parts.hostname = hostport;
+        hostStr = hostport;
       }
-      parts.hostname = pctDecode(parts.hostname).toLowerCase();
-      // IDNA/punycode is not implemented; non-ASCII hosts are
-      // percent-encoded rather than silently mangled.
-      if (/[^\x00-\x7f]/.test(parts.hostname))
-        parts.hostname = pctEncode(parts.hostname, "");
     }
-    if (parts.port !== "") {
-      if (!/^[0-9]+$/.test(parts.port)) return false;
-      var portNum = parseInt(parts.port, 10);
-      if (portNum > 65535) return false;
-      parts.port = SPECIAL_SCHEMES[scheme] === portNum ? "" : String(portNum);
+    var hostname = parseHost(hostStr, scheme);
+    if (hostname === null) return false;
+    parts.hostname = hostname;
+    // Host setter (parts.keepPort): an absent, empty or
+    // invalid port keeps the old port; the hostname still
+    // updates. In a fresh parse an invalid port fails.
+    if (portStr === null || portStr === "") {
+      parts.port = parts.keepPort ? null : "";
+    } else if (!/^[0-9]+$/.test(portStr) ||
+               parseInt(portStr, 10) > 65535) {
+      if (!parts.keepPort) return false;
+      parts.port = null;
+    } else {
+      var portNum = parseInt(portStr, 10);
+      parts.port = SPECIAL_SCHEMES[scheme] === portNum
+        ? "" : String(portNum);
     }
-    if ((scheme in SPECIAL_SCHEMES) && parts.hostname === "") return false;
+    if ((scheme in SPECIAL_SCHEMES) && parts.hostname === "")
+      return false;
     return true;
   }
   function normalizePath(path) {
@@ -2959,7 +4170,7 @@
       } else if (lower === "." || lower === "%2e") {
         if (i === segments.length - 1) out.push("");
       } else {
-        out.push(pctEncode(pctDecode(seg), " \"<>`^|{}"));
+        out.push(pctEncode(seg, " \"#<>?`^{}"));
       }
     }
     var result = out.join("/");
@@ -2988,7 +4199,8 @@
     }
     var queryIdx = rest.indexOf("?");
     if (queryIdx >= 0) {
-      parts.search = "?" + pctEncode(rest.slice(queryIdx + 1), " \"<>#");
+      parts.search = "?" + pctEncode(rest.slice(queryIdx + 1),
+        querySet(base.protocol.slice(0, -1)));
       rest = rest.slice(0, queryIdx);
       if (rest === "") return parts;
     } else {
@@ -3025,7 +4237,8 @@
   function URL(url, base) {
     requireNew(this, URL, "URL");
     var parts = parseURL(url, base);
-    if (!parts) throw new TypeError("Invalid URL");
+    if (!parts) throw Object.assign(new TypeError("Invalid URL"),
+        { code: "ERR_INVALID_URL" });
     parts.params = new URLSearchParams(
       parts.search ? parts.search.slice(1) : "");
     urlBrand.set(this, parts);
@@ -3041,7 +4254,8 @@
     get: Object.getOwnPropertyDescriptor(urlProto, "href").get,
     set: function (value) {
       var parts = parseURL(value);
-      if (!parts) throw new TypeError("Invalid URL");
+      if (!parts) throw Object.assign(new TypeError("Invalid URL"),
+        { code: "ERR_INVALID_URL" });
       var old = urlParts(this, "URL.prototype.href");
       parts.params = old.params;
       urlBrand.set(this, parts);
@@ -3082,19 +4296,27 @@
           var m = /^([A-Za-z][A-Za-z0-9+.-]*):?$/.exec(value);
           if (m) p.protocol = m[1].toLowerCase() + ":";
         } else if (prop === "username") {
-          if (!p.opaque) p.username = pctEncode(value, " \"<>`^|{}/:;=@[\\]");
+          if (!p.opaque) p.username = pctEncode(value, " \"#<>?`^{}/:;=@[\\]|");
         } else if (prop === "password") {
-          if (!p.opaque) p.password = pctEncode(value, " \"<>`^|{}/:;=@[\\]");
+          if (!p.opaque) p.password = pctEncode(value, " \"#<>?`^{}/:;=@[\\]|");
         } else if (prop === "host") {
           if (p.opaque) return;
-          var tmp = { username: "", password: "", hostname: "", port: "" };
-          if (parseAuthority(value, tmp, p.protocol.slice(0, -1))) {
+          var scheme = p.protocol.slice(0, -1);
+          var tmp = { username: "", password: "", hostname: "",
+                      port: "", keepPort: true };
+          if (value.indexOf("@") < 0 &&
+              parseAuthority(value, tmp, scheme) &&
+              !(scheme in SPECIAL_SCHEMES && tmp.hostname === "")) {
             p.hostname = tmp.hostname;
-            p.port = tmp.port;
+            if (tmp.port !== null) p.port = tmp.port;
           }
         } else if (prop === "hostname") {
           if (p.opaque) return;
-          p.hostname = pctDecode(value).toLowerCase();
+          var scheme2 = p.protocol.slice(0, -1);
+          var hn = parseHost(value, scheme2);
+          if (hn !== null &&
+              !(scheme2 in SPECIAL_SCHEMES && hn === ""))
+            p.hostname = hn;
         } else if (prop === "port") {
           if (p.opaque) return;
           if (value === "") { p.port = ""; return; }
@@ -3110,7 +4332,7 @@
         } else if (prop === "search") {
           p.search = value === "" ? "" :
             "?" + pctEncode(value.startsWith("?") ? value.slice(1) : value,
-                            " \"<>#");
+                            querySet(p.protocol.slice(0, -1)));
           uspBrand.get(p.params).list = Array.from(new URLSearchParams(
             p.search ? p.search.slice(1) : "").entries());
         } else if (prop === "hash") {
@@ -3649,8 +4871,24 @@
   function blobPartBytes(part) {
     if (typeof part === "string") return utf8Encode(part);
     if (blobBrand.has(part)) return blobBrand.get(part).bytes.slice();
-    if (isArrayBuffer(part) || isTypedArray(part) || dataViewBrand.has(part))
+    if (isArrayBuffer(part)) {
+      if (bufferBrand.get(part).detached)
+        throw new TypeError("Cannot perform Construct " +
+          "on a detached ArrayBuffer");
       return toBytes(part, "Blob part");
+    }
+    if (isTypedArray(part)) {
+      if (viewOOB(viewBrand.get(part)))
+        throw new TypeError("Cannot perform ArrayBuffer." +
+          "prototype.slice on a detached ArrayBuffer");
+      return toBytes(part, "Blob part");
+    }
+    if (dataViewBrand.has(part)) {
+      if (viewOOB(viewBrand.get(part)))
+        throw new TypeError("Cannot perform get DataView." +
+          "prototype.byteOffset on a detached ArrayBuffer");
+      return toBytes(part, "Blob part");
+    }
     return utf8Encode(String(part));
   }
   function normalizeBlobType(type) {
@@ -4215,7 +5453,9 @@
     if (signal && signal.aborted)
       return Promise.reject(signal.reason);
     var url = parseURL(rb.url);
-    if (!url) return Promise.reject(new TypeError("Invalid URL"));
+    if (!url) return Promise.reject(Object.assign(
+        new TypeError("Invalid URL"),
+        { code: "ERR_INVALID_URL" }));
     var scheme = url.protocol.slice(0, -1);
     if (scheme === "data") {
       return Promise.resolve().then(function () {
@@ -4442,8 +5682,8 @@
     });
     return out;
   }
-  function sha256(bytes) {
-    var h = SHA256_H.slice();
+  function sha256(bytes, initial, outWords) {
+    var h = (initial || SHA256_H).slice();
     var data = shaPad(bytes, 64, 8);
     var w = new Array(64);
     for (var block = 0; block < data.length; block += 64) {
@@ -4477,7 +5717,7 @@
       h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0;
       h[6] = (h[6] + g) | 0; h[7] = (h[7] + hh) | 0;
     }
-    return wordsToBytes(h, 4);
+    return wordsToBytes(outWords ? h.slice(0, outWords) : h, 4);
   }
   var MASK64 = (1n << 64n) - 1n;
   function rotr64(x, n) {
@@ -4598,7 +5838,7 @@
          "Uint16Array", "Int32Array", "Uint32Array", "BigInt64Array",
          "BigUint64Array"].indexOf(array[Symbol.toStringTag]) < 0)
       throw new DOMException(
-        "getRandomValues: argument is not an integer typed array",
+        "The data argument must be an integer-type TypedArray",
         "TypeMismatchError");
     if (array.byteLength > 65536)
       throw new DOMException(

@@ -40,9 +40,29 @@
     40: "ELOOP", 61: "ENODATA", 95: "ENOTSUP", 110: "ETIMEDOUT",
     111: "ECONNREFUSED"
   };
+  var ERRNO_MESSAGES_NODE = {
+    1: "operation not permitted", 2: "no such file or directory",
+    3: "no such process", 4: "interrupted system call",
+    5: "input/output error", 6: "no such device or address",
+    9: "bad file descriptor", 11: "resource temporarily unavailable",
+    12: "cannot allocate memory", 13: "permission denied",
+    14: "bad address", 16: "device or resource busy",
+    17: "file already exists", 18: "cross-device link not permitted",
+    19: "no such device", 20: "not a directory",
+    21: "illegal operation on a directory", 22: "invalid argument",
+    24: "too many open files", 26: "text file busy",
+    27: "file too large", 28: "no space left on device",
+    29: "illegal seek", 30: "read-only file system",
+    32: "broken pipe", 36: "file name too long",
+    39: "directory not empty", 40: "too many levels of symbolic links",
+    61: "no data available", 95: "operation not supported",
+    110: "connection timed out", 111: "connection refused"
+  };
   function nodeError(errno, syscall, path, dest) {
     var code = ERRNO_NAMES[errno] || ("ERRNO" + errno);
-    var msg = code + ": " + syscall;
+    var msg = code + ": " +
+      (ERRNO_MESSAGES_NODE[errno] || "unknown error") +
+      (syscall ? ", " + syscall : "");
     if (path !== undefined && path !== null) msg += " '" + path + "'";
     if (dest !== undefined && dest !== null) msg += " -> '" + dest + "'";
     var err = new Error(msg);
@@ -64,7 +84,14 @@
   }
   function invalidArgType(name, expected, value) {
     var err = new TypeError("The \"" + name + "\" argument must be of type " +
-      expected + ". Received " + (value === null ? "null" : typeof value));
+      expected + ". Received " + nodeReceived(value));
+    err.code = "ERR_INVALID_ARG_TYPE";
+    return err;
+  }
+  function instanceArgType(name, instance, value) {
+    var err = new TypeError("The \"" + name +
+      "\" argument must be an instance of " + instance +
+      ". Received " + nodeReceived(value));
     err.code = "ERR_INVALID_ARG_TYPE";
     return err;
   }
@@ -190,8 +217,9 @@
       if (type === "error") {
         var err = args[0];
         if (err instanceof Error) throw err;
-        var wrapped = new Error("Unhandled error." +
-          (err !== undefined ? " (" + inspect(err, 1) + ")" : ""));
+        var wrapped = new Error("Unhandled error. (" +
+          inspect(err, 1) + ")");
+        wrapped.code = "ERR_UNHANDLED_ERROR";
         wrapped.context = err;
         throw wrapped;
       }
@@ -214,7 +242,11 @@
     return list ? list.length : 0;
   });
   defMethod(eventEmitterProto, "eventNames", function () {
-    return Object.keys(eeEvents(this));
+    var events = eeEvents(this);
+    return Object.keys(events).concat(
+      Object.getOwnPropertySymbols(events).filter(function (sym) {
+        return events[sym] && events[sym].length;
+      }));
   });
   defMethod(eventEmitterProto, "setMaxListeners", function (n) {
     if (typeof n !== "number" || n < 0 || Number.isNaN(n))
@@ -274,7 +306,7 @@
   var bufferProto = Object.create(Uint8ArrayCtor.prototype);
   iface("Buffer", Buffer, bufferProto);
   Object.setPrototypeOf(Buffer, Uint8ArrayCtor);
-  Buffer.poolSize = 8192;
+  Buffer.poolSize = 65536;
   function makeBuffer(bytes) {
     var buf = new Uint8ArrayCtor(bytes);
     Object.setPrototypeOf(buf, bufferProto);
@@ -406,14 +438,20 @@
       return makeBuffer(Array.from(value).map(function (b) {
         return Number(b) & 255;
       }));
-    throw invalidArgType("value",
-      "string, Buffer, ArrayBuffer, Array, or Array-like Object", value);
+    var fromErr = new TypeError(
+      "The first argument must be of type string or an " +
+      "instance of Buffer, ArrayBuffer, or Array or an " +
+      "Array-like Object. Received " + nodeReceived(value));
+    fromErr.code = "ERR_INVALID_ARG_TYPE";
+    throw fromErr;
   };
   function allocBuffer(size, fill, encoding) {
+    if (typeof size !== "number")
+      throw invalidArgType("size", "number", size);
     size = toIntegerOrInfinity(size);
     if (size < 0 || size > 2147483647) {
       var err = new RangeError("The value of \"size\" is out of range. " +
-        "It must be >= 0 and <= 2147483647. Received " + size);
+        "It must be >= 0 && <= 9007199254740991. Received " + size);
       err.code = "ERR_OUT_OF_RANGE";
       throw err;
     }
@@ -430,10 +468,16 @@
   Buffer.allocUnsafeSlow = function (size) { return allocBuffer(size); };
   Buffer.concat = function (list, totalLength) {
     if (!Array.isArray(list))
-      throw invalidArgType("list", "Array", list);
-    var parts = list.map(function (item) {
-      if (!Buffer.isBuffer(item) && !isTypedArray(item))
-        throw invalidArgType("list", "Array of Buffer/Uint8Array", item);
+      throw instanceArgType("list", "Array", list);
+    if (totalLength !== undefined &&
+        typeof totalLength !== "number")
+      throw invalidArgType("length", "number", totalLength);
+    var parts = list.map(function (item, index) {
+      if (!Buffer.isBuffer(item) &&
+          !(isTypedArray(item) &&
+            item[Symbol.toStringTag] === "Uint8Array"))
+        throw instanceArgType("list[" + index + "]",
+                              "Buffer or Uint8Array", item);
       return bufferBytes(item);
     });
     var total = totalLength === undefined
@@ -453,10 +497,21 @@
     if (isTypedArray(string) || isArrayBuffer(string) ||
         dataViewBrand.has(string))
       return toBytes(string, "Buffer.byteLength").length;
-    return stringToBytes(String(string),
-      normalizeEncoding(encoding)).length;
+    var enc = "utf8";
+    if (encoding !== undefined && encoding !== null)
+      enc = BUFFER_ENCODINGS[String(encoding).toLowerCase()] ||
+        "utf8";
+    return stringToBytes(String(string), enc).length;
   };
+  function checkBufferArg(name, value) {
+    if (!Buffer.isBuffer(value) &&
+        !(isTypedArray(value) &&
+          value[Symbol.toStringTag] === "Uint8Array"))
+      throw instanceArgType(name, "Buffer or Uint8Array", value);
+  }
   Buffer.compare = function (a, b) {
+    checkBufferArg("buf1", a);
+    checkBufferArg("buf2", b);
     var ba = bufferBytes(a), bb = bufferBytes(b);
     var n = Math.min(ba.length, bb.length);
     for (var i = 0; i < n; i++)
@@ -550,7 +605,14 @@
       }
       needle = stringToBytes(value, normalizeEncoding(encoding));
     } else if (isTypedArray(value)) needle = bufferBytes(value);
-    else throw invalidArgType("value", "string, number, or Buffer", value);
+    else {
+      var searchErr = new TypeError(
+        "The \"value\" argument must be one of type number " +
+        "or string or an instance of Buffer or Uint8Array. " +
+        "Received " + nodeReceived(value));
+      searchErr.code = "ERR_INVALID_ARG_TYPE";
+      throw searchErr;
+    }
     var from = byteOffset === undefined ? 0 : toIntegerOrInfinity(byteOffset);
     if (!needle.length) return last ? bytes.length : Math.min(Math.max(from, 0), bytes.length);
     if (last) {
@@ -587,14 +649,24 @@
     return { type: "Buffer", data: bufferBytes(this) };
   });
   defMethod(bufferProto, "swap16", function () {
-    if (this.length % 2) throw new RangeError("Buffer size must be a multiple of 16-bits");
+    if (this.length % 2) {
+      var swapErr = new RangeError(
+        "Buffer size must be a multiple of 16-bits");
+      swapErr.code = "ERR_INVALID_BUFFER_SIZE";
+      throw swapErr;
+    }
     for (var i = 0; i < this.length; i += 2) {
       var t = this[i]; this[i] = this[i + 1]; this[i + 1] = t;
     }
     return this;
   });
   defMethod(bufferProto, "swap32", function () {
-    if (this.length % 4) throw new RangeError("Buffer size must be a multiple of 32-bits");
+    if (this.length % 4) {
+      var swapErr = new RangeError(
+        "Buffer size must be a multiple of 32-bits");
+      swapErr.code = "ERR_INVALID_BUFFER_SIZE";
+      throw swapErr;
+    }
     for (var i = 0; i < this.length; i += 4) {
       var a = this[i], b = this[i + 1];
       this[i] = this[i + 3]; this[i + 1] = this[i + 2];
@@ -603,7 +675,12 @@
     return this;
   });
   defMethod(bufferProto, "swap64", function () {
-    if (this.length % 8) throw new RangeError("Buffer size must be a multiple of 64-bits");
+    if (this.length % 8) {
+      var swapErr = new RangeError(
+        "Buffer size must be a multiple of 64-bits");
+      swapErr.code = "ERR_INVALID_BUFFER_SIZE";
+      throw swapErr;
+    }
     for (var i = 0; i < this.length; i += 8)
       for (var j = 0; j < 4; j++) {
         var t = this[i + j];
@@ -624,6 +701,17 @@
     }
     return offset;
   }
+  function checkByteLength(byteLength) {
+    if (typeof byteLength !== "number")
+      throw invalidArgType("byteLength", "number", byteLength);
+    if (byteLength < 1 || byteLength > 6) {
+      var err = new RangeError(
+        "The value of \"byteLength\" is out of range. It " +
+        "must be >= 1 and <= 6. Received " + byteLength);
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+  }
   function readIntBytes(buf, offset, size, littleEndian, signed) {
     var bytes = bufferBytes(buf);
     var value = 0;
@@ -638,8 +726,21 @@
       value -= Math.pow(2, size * 8);
     return value;
   }
-  function writeIntBytes(buf, value, offset, size, littleEndian) {
-    value = Number(value);
+  function writeIntBytes(buf, value, offset, size, littleEndian,
+                         signed) {
+    if (typeof value !== "number")
+      throw invalidArgType("value", "number", value);
+    var bits = size * 8;
+    var min = signed ? -Math.pow(2, bits - 1) : 0;
+    var max = signed ? Math.pow(2, bits - 1) - 1
+                     : Math.pow(2, bits) - 1;
+    if (value < min || value > max) {
+      var rangeErr = new RangeError(
+        "The value of \"value\" is out of range. It must be " +
+        ">= " + min + " and <= " + max + ". Received " + value);
+      rangeErr.code = "ERR_OUT_OF_RANGE";
+      throw rangeErr;
+    }
     var uv = value < 0 ? value + Math.pow(2, size * 8) : value;
     for (var i = 0; i < size; i++) {
       var byte = Math.floor(uv / Math.pow(256, i)) % 256;
@@ -660,30 +761,36 @@
         return readIntBytes(this, checkOffset(this, offset, size), size, le, true);
       });
       defMethod(bufferProto, "writeUInt" + bits + suffix, function (value, offset) {
-        return writeIntBytes(this, value, checkOffset(this, offset, size), size, le);
+        return writeIntBytes(this, value, checkOffset(this, offset, size), size, le, false);
       });
       defMethod(bufferProto, "writeInt" + bits + suffix, function (value, offset) {
-        return writeIntBytes(this, value, checkOffset(this, offset, size), size, le);
+        return writeIntBytes(this, value, checkOffset(this, offset, size), size, le, true);
       });
     });
   });
   ["LE", "BE"].forEach(function (endian) {
     var le = endian === "LE";
     defMethod(bufferProto, "readUInt" + endian, function (offset, byteLength) {
+      checkByteLength(byteLength);
       return readIntBytes(this, checkOffset(this, offset, byteLength),
         byteLength, le, false);
     });
     defMethod(bufferProto, "readInt" + endian, function (offset, byteLength) {
+      checkByteLength(byteLength);
       return readIntBytes(this, checkOffset(this, offset, byteLength),
         byteLength, le, true);
     });
     defMethod(bufferProto, "writeUInt" + endian, function (value, offset, byteLength) {
+      checkByteLength(byteLength);
       return writeIntBytes(this, value,
-        checkOffset(this, offset, byteLength), byteLength, le);
+        checkOffset(this, offset, byteLength), byteLength, le,
+        false);
     });
     defMethod(bufferProto, "writeInt" + endian, function (value, offset, byteLength) {
+      checkByteLength(byteLength);
       return writeIntBytes(this, value,
-        checkOffset(this, offset, byteLength), byteLength, le);
+        checkOffset(this, offset, byteLength), byteLength, le,
+        true);
     });
     defMethod(bufferProto, "readFloat" + endian, function (offset) {
       offset = checkOffset(this, offset, 4);
@@ -766,6 +873,13 @@
     // Node 24 also exports these from node:buffer
     atob: atobFn, btoa: btoaFn,
     Blob: Blob, File: File,
+    transcode: function (source, fromEnc, toEnc) {
+      checkBufferArg("source", source);
+      var text = bytesToString(bufferBytes(source),
+                               normalizeEncoding(fromEnc));
+      return makeBuffer(stringToBytes(text,
+                                      normalizeEncoding(toEnc)));
+    },
     resolveObjectURL: function () { throw notImplemented("buffer.resolveObjectURL"); }
   };
 
@@ -1597,6 +1711,7 @@
   function Immediate() { throw new TypeError("Immediate is not constructable"); }
   var immediateProto = {};
   iface("Immediate", Immediate, immediateProto);
+  delete immediateProto[Symbol.toStringTag];
   ["ref", "unref", "hasRef"].forEach(function (name) {
     defMethod(immediateProto, name, function () {
       var rec = immediateBrand.get(this);
@@ -1605,10 +1720,6 @@
       if (name === "unref") { rec.refd = false; return this; }
       return rec.refd && !rec.cleared;
     });
-  });
-  defMethod(immediateProto, "valueOf", function () {
-    var rec = immediateBrand.get(this);
-    return rec ? rec.id : 0;
   });
   function setImmediateFn(callback) {
     if (typeof callback !== "function")
@@ -1947,18 +2058,47 @@
     return formatArgs([].slice.call(arguments));
   }
   function utilInspect(value, options) {
-    if (typeof value === "string") return inspect(value, 1);
-    if (options && typeof options === "object" &&
-        options.depth !== undefined && options.depth !== null &&
-        options.depth < 2) {
-      // shallow: reuse inspect but cap via a depth offset
-      return inspect(value, Math.max(0, 4 - options.depth));
+    var depth = 2, hidden = false;
+    if (options && typeof options === "object") {
+      if (options.depth === null) depth = Infinity;
+      else if (typeof options.depth === "number")
+        depth = options.depth;
+      hidden = !!options.showHidden;
     }
-    return inspect(value, 0);
+    return inspect(value, depth, hidden, options);
   }
   utilInspect.custom = Symbol.for("nodejs.util.inspect.custom");
-  utilInspect.colors = {};
-  utilInspect.styles = {};
+  utilInspect.colors = {
+    reset: [0, 0], bold: [1, 22], dim: [2, 22],
+    italic: [3, 23], underline: [4, 24], blink: [5, 25],
+    inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
+    doubleunderline: [21, 24], black: [30, 39], red: [31, 39],
+    green: [32, 39], yellow: [33, 39], blue: [34, 39],
+    magenta: [35, 39], cyan: [36, 39], white: [37, 39],
+    bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49],
+    bgYellow: [43, 49], bgBlue: [44, 49], bgMagenta: [45, 49],
+    bgCyan: [46, 49], bgWhite: [47, 49], framed: [51, 54],
+    overlined: [53, 55], gray: [90, 39], redBright: [91, 39],
+    greenBright: [92, 39], yellowBright: [93, 39],
+    blueBright: [94, 39], magentaBright: [95, 39],
+    cyanBright: [96, 39], whiteBright: [97, 39],
+    bgGray: [100, 49], bgRedBright: [101, 49],
+    bgGreenBright: [102, 49], bgYellowBright: [103, 49],
+    bgBlueBright: [104, 49], bgMagentaBright: [105, 49],
+    bgCyanBright: [106, 49], bgWhiteBright: [107, 49]
+  };
+  utilInspect.styles = {
+    special: "cyan", number: "yellow", bigint: "yellow",
+    boolean: "yellow", undefined: "grey", null: "bold",
+    string: "green", symbol: "green", date: "magenta",
+    regexp: "red", module: "underline"
+  };
+  utilInspect.defaultOptions = {
+    showHidden: false, depth: 2, colors: false,
+    customInspect: true, showProxy: false, maxArrayLength: 100,
+    maxStringLength: 10000, breakLength: 80, compact: 3,
+    sorted: false, getters: false, numericSeparator: false
+  };
   function utilPromisify(fn) {
     if (typeof fn !== "function")
       throw invalidArgType("fn", "function", fn);
@@ -2049,7 +2189,7 @@
   var utilModule = {
     format: utilFormat,
     formatWithOptions: function (options) {
-      return formatArgs([].slice.call(arguments, 1));
+      return formatArgs([].slice.call(arguments, 1), options);
     },
     inspect: utilInspect,
     promisify: utilPromisify,
@@ -2114,15 +2254,49 @@
     if (sameValue(a, b)) return true;
     if (typeof a !== "object" || typeof b !== "object" ||
         a === null || b === null) return false;
+    seen = seen || [];
+    for (var s = 0; s < seen.length; s++)
+      if (seen[s][0] === a) return seen[s][1] === b;
+    seen.push([a, b]);
+    try {
+      return deepStrictEqualInner(a, b, seen);
+    } finally {
+      seen.pop();
+    }
+  }
+  function deepStrictEqualInner(a, b, seen) {
+    if (a instanceof WeakMap || b instanceof WeakMap ||
+        a instanceof WeakSet || b instanceof WeakSet)
+      return false;
+    if (Object.prototype.toString.call(a) === "[object Promise]" ||
+        Object.prototype.toString.call(b) === "[object Promise]")
+      return false;
     if (Buffer.isBuffer(a) || Buffer.isBuffer(b))
       return Buffer.isBuffer(a) && Buffer.isBuffer(b) &&
-        Buffer.compare(a, b) === 0;
+        Buffer.compare(a, b) === 0 &&
+        deepStrictKeys(a, b, seen, true);
     if (isTypedArray(a) || isTypedArray(b)) {
       if (!isTypedArray(a) || !isTypedArray(b) ||
           a.length !== b.length ||
-          a[Symbol.toStringTag] !== b[Symbol.toStringTag]) return false;
+          a[Symbol.toStringTag] !== b[Symbol.toStringTag])
+        return false;
       for (var i = 0; i < a.length; i++)
         if (!sameValue(a[i], b[i])) return false;
+      return true;
+    }
+    if (isArrayBuffer(a) || isArrayBuffer(b)) {
+      if (!isArrayBuffer(a) || !isArrayBuffer(b) ||
+          a.byteLength !== b.byteLength) return false;
+      var ua = new Uint8ArrayCtor(a), ub = new Uint8ArrayCtor(b);
+      for (var j = 0; j < ua.length; j++)
+        if (ua[j] !== ub[j]) return false;
+      return true;
+    }
+    if (dataViewBrand.has(a) || dataViewBrand.has(b)) {
+      if (!dataViewBrand.has(a) || !dataViewBrand.has(b) ||
+          a.byteLength !== b.byteLength) return false;
+      for (var k = 0; k < a.byteLength; k++)
+        if (a.getUint8(k) !== b.getUint8(k)) return false;
       return true;
     }
     if (a instanceof Date || b instanceof Date)
@@ -2130,33 +2304,94 @@
         sameValue(a.getTime(), b.getTime());
     if (a instanceof RegExp || b instanceof RegExp)
       return a instanceof RegExp && b instanceof RegExp &&
-        a.source === b.source && a.flags === b.flags;
+        a.source === b.source && a.flags === b.flags &&
+        a.lastIndex === b.lastIndex;
+    if (a instanceof Error || b instanceof Error) {
+      if (!(a instanceof Error) || !(b instanceof Error) ||
+          a.name !== b.name || a.message !== b.message ||
+          Object.getPrototypeOf(a) !== Object.getPrototypeOf(b))
+        return false;
+      return deepStrictKeys(a, b, seen, false);
+    }
     if (a instanceof Map || b instanceof Map) {
       if (!(a instanceof Map) || !(b instanceof Map) ||
           a.size !== b.size) return false;
+      var bEntries = Array.from(b.entries());
       var mapOk = true;
       a.forEach(function (value, key) {
-        if (!b.has(key) || !deepStrictEqual(value, b.get(key)))
-          mapOk = false;
+        if (!mapOk) return;
+        var found = -1;
+        for (var m = 0; m < bEntries.length; m++) {
+          if (deepStrictEqual(key, bEntries[m][0], seen) &&
+              deepStrictEqual(value, bEntries[m][1], seen)) {
+            found = m; break;
+          }
+        }
+        if (found < 0) mapOk = false;
+        else bEntries.splice(found, 1);
       });
       return mapOk;
     }
     if (a instanceof Set || b instanceof Set) {
       if (!(a instanceof Set) || !(b instanceof Set) ||
           a.size !== b.size) return false;
+      var bValues = Array.from(b.values());
       var setOk = true;
-      a.forEach(function (value) { if (!b.has(value)) setOk = false; });
+      a.forEach(function (value) {
+        if (!setOk) return;
+        var found = -1;
+        for (var m = 0; m < bValues.length; m++)
+          if (deepStrictEqual(value, bValues[m], seen)) {
+            found = m; break;
+          }
+        if (found < 0) setOk = false;
+        else bValues.splice(found, 1);
+      });
       return setOk;
     }
     if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b))
+      return false;
+    // Boxed primitives compare by wrapped value.
+    var tagA = Object.prototype.toString.call(a);
+    if (tagA !== Object.prototype.toString.call(b) &&
+        (tagA === "[object Number]" || tagA === "[object String]" ||
+         tagA === "[object Boolean]" || tagA === "[object BigInt]" ||
+         tagA === "[object Symbol]")) return false;
+    if (tagA === "[object Number]" || tagA === "[object String]" ||
+        tagA === "[object Boolean]" || tagA === "[object BigInt]" ||
+        tagA === "[object Symbol]")
+      if (!sameValue(a.valueOf(), b.valueOf())) return false;
+    return deepStrictKeys(a, b, seen, false);
+  }
+  function deepStrictKeys(a, b, seen, skipIndices) {
     var keysA = Object.keys(a), keysB = Object.keys(b);
+    if (skipIndices) {
+      keysA = keysA.filter(function (key) {
+        return !/^(0|[1-9][0-9]*)$/.test(key);
+      });
+      keysB = keysB.filter(function (key) {
+        return !/^(0|[1-9][0-9]*)$/.test(key);
+      });
+    }
     if (keysA.length !== keysB.length) return false;
+    var symsA = Object.getOwnPropertySymbols(a).filter(
+      function (sym) {
+        return Object.getOwnPropertyDescriptor(a, sym).enumerable;
+      });
+    var symsB = Object.getOwnPropertySymbols(b).filter(
+      function (sym) {
+        return Object.getOwnPropertyDescriptor(b, sym).enumerable;
+      });
+    if (symsA.length !== symsB.length) return false;
     return keysA.every(function (key) {
       return Object.prototype.hasOwnProperty.call(b, key) &&
-        deepStrictEqual(a[key], b[key]);
+        deepStrictEqual(a[key], b[key], seen);
+    }) && symsA.every(function (sym) {
+      return Object.prototype.hasOwnProperty.call(b, sym) &&
+        deepStrictEqual(a[sym], b[sym], seen);
     });
   }
-
   // ---- os ----
   function freshNodeInfo() {
     var info = nodeHostJson(9010, 0, "", "");
@@ -2356,7 +2591,7 @@
       code | ((opts.mode & 0o7777) << 4),
       b64OfString(resolved),
       bytesToB64(dataToBytes(data, opts.encoding)));
-    throwIfError(result, append ? "appendFile" : "writeFile", path);
+    throwIfError(result, "open", path);
   }
   function fsOpenSync(path, flags, mode) {
     if (typeof flags === "number") {
@@ -2534,8 +2769,23 @@
     var encoding = null;
     if (typeof options === "string") encoding = options;
     else if (options && options.encoding) encoding = options.encoding;
+    if (typeof path === "number") {
+      // Numeric path is a file descriptor in Node.
+      var chunks = [];
+      while (true) {
+        var chunk = Buffer.alloc(65536);
+        var bytesRead = fsReadSync(path, chunk, 0, chunk.length,
+                                   null);
+        if (bytesRead === 0) break;
+        chunks.push(chunk.subarray(0, bytesRead));
+      }
+      var fdBuf = Buffer.concat(chunks);
+      return encoding ? fdBuf.toString(encoding) : fdBuf;
+    }
     var resolved = resolveFsPath(path);
     var result = nodeHostJson(9021, 0, b64OfString(resolved), "");
+    if (result && result.error === 21)
+      throw nodeError(21, "read");
     throwIfError(result, "open", path);
     var buf = makeBuffer(b64ToBytes(result.data));
     return encoding ? buf.toString(encoding) : buf;
@@ -3115,6 +3365,12 @@
   };
 
   // ---- assert ----
+  // Node-shaped failure messages: +/- diffs with sorted keys
+  // for deep/strict comparisons, same-structure and
+  // reference-equal headers, match/throws wording. Honest
+  // limits: ok() cannot show the caller's source expression
+  // (stack frames carry no locations), so it shows the value;
+  // no caret pointers under function/symbol diffs.
   function AssertionError(options) {
     options = options || {};
     var err = new Error(options.message || "Assertion failed");
@@ -3123,106 +3379,676 @@
     err.actual = options.actual;
     err.expected = options.expected;
     err.operator = options.operator;
+    err.generatedMessage = !!options.generatedMessage;
     Object.setPrototypeOf(err, assertionErrorProto);
     return err;
   }
   var assertionErrorProto = Object.create(Error.prototype);
   iface("AssertionError", AssertionError, assertionErrorProto);
-  function assertFail(actual, expected, message, operator) {
+  function assertThrow(actual, expected, message, operator,
+                       generated) {
+    if (message instanceof Error) throw message;
     throw new AssertionError({
-      message: message || (inspect(actual, 1) + " " + operator + " " +
-        inspect(expected, 1)),
-      actual: actual, expected: expected, operator: operator
+      message: message, actual: actual, expected: expected,
+      operator: operator, generatedMessage: generated
     });
   }
-  function assertModule(value, message) {
-    if (!value) assertFail(value, true, message, "==");
+  // Leaf rendering inside diffs: Errors collapse to
+  // [Error: msg], everything else is plain inspect.
+  function assertLeaf(v) {
+    if (v instanceof Error) {
+      var name = typeof v.name === "string" && v.name
+        ? v.name : "Error";
+      return "[" + name + (v.message ? ": " + v.message : "") + "]";
+    }
+    if (v instanceof WeakMap) return "WeakMap { <items unknown> }";
+    if (v instanceof WeakSet) return "WeakSet { <items unknown> }";
+    return inspect(v, 2);
   }
-  assertModule.ok = assertModule;
-  assertModule.AssertionError = AssertionError;
-  assertModule.fail = function (message) {
-    throw new AssertionError({
-      message: typeof message === "string" ? message : "Failed",
-      operator: "fail"
-    });
-  };
-  assertModule.equal = function (actual, expected, message) {
-    if (actual != expected) assertFail(actual, expected, message, "==");
-  };
-  assertModule.notEqual = function (actual, expected, message) {
-    if (actual == expected) assertFail(actual, expected, message, "!=");
-  };
-  assertModule.strictEqual = function (actual, expected, message) {
-    if (!sameValue(actual, expected))
-      assertFail(actual, expected, message, "strictEqual");
-  };
-  assertModule.notStrictEqual = function (actual, expected, message) {
-    if (sameValue(actual, expected))
-      assertFail(actual, expected, message, "notStrictEqual");
-  };
-  assertModule.deepEqual = function (actual, expected, message) {
-    if (!deepStrictEqual(actual, expected))
-      assertFail(actual, expected, message, "deepEqual");
-  };
-  assertModule.deepStrictEqual = function (actual, expected, message) {
-    if (!deepStrictEqual(actual, expected))
-      assertFail(actual, expected, message, "deepStrictEqual");
-  };
-  assertModule.notDeepEqual = function (actual, expected, message) {
-    if (deepStrictEqual(actual, expected))
-      assertFail(actual, expected, message, "notDeepEqual");
-  };
-  assertModule.notDeepStrictEqual = assertModule.notDeepEqual;
-  assertModule.throws = function (fn, error, message) {
-    var thrown = null;
-    try { fn(); } catch (e) { thrown = e; }
-    if (!thrown) assertFail(undefined, error, message || "Missing expected exception", "throws");
-    if (error) {
-      if (typeof error === "function" && !(thrown instanceof error))
-        throw thrown;
-      if (error instanceof RegExp && !error.test(thrown.message))
-        throw thrown;
-      if (typeof error === "object" && !(error instanceof RegExp)) {
-        Object.keys(error).forEach(function (key) {
-          if (!deepStrictEqual(thrown[key], error[key])) throw thrown;
+  function assertContainerKind(v) {
+    if (v === null || typeof v !== "object") return null;
+    if (Array.isArray(v)) return "array";
+    if (Buffer.isBuffer(v)) return "buffer";
+    if (isTypedArray(v)) return "typed";
+    if (v instanceof Map) return "map";
+    if (v instanceof Set) return "set";
+    if (v instanceof Date || v instanceof RegExp ||
+        v instanceof Error || v instanceof WeakMap ||
+        v instanceof WeakSet || isArrayBuffer(v) ||
+        dataViewBrand.has(v)) return null;
+    return "object";
+  }
+  function assertHeader(v, kind) {
+    if (kind === "array") return "[";
+    if (kind === "buffer")
+      return "Buffer(" + v.length + ") [Uint8Array] [";
+    if (kind === "typed")
+      return (v[Symbol.toStringTag] || "TypedArray") +
+        "(" + v.length + ") [";
+    if (kind === "map") return "Map(" + v.size + ") {";
+    if (kind === "set") return "Set(" + v.size + ") {";
+    var ctor = inspCtorName(v);
+    if (Object.getPrototypeOf(v) === null)
+      return "[Object: null prototype] {";
+    return (ctor ? ctor + " " : "") + "{";
+  }
+  function assertClose(kind) {
+    return kind === "array" || kind === "buffer" ||
+      kind === "typed" ? "]" : "}";
+  }
+  // Entries as [keyLabel|null, value, getterLabel|null].
+  function assertEntries(v, kind) {
+    var out = [];
+    if (kind === "array" || kind === "buffer" ||
+        kind === "typed") {
+      for (var i = 0; i < v.length; i++)
+        out.push([null, v[i], null]);
+      if (kind === "array")
+        Object.keys(v).forEach(function (k) {
+          if (!/^(0|[1-9][0-9]*)$/.test(k) ||
+              Number(k) >= v.length)
+            out.push([k, v[k], null]);
         });
+      return out;
+    }
+    if (kind === "map") {
+      v.forEach(function (value, key) {
+        out.push([assertLeaf(key) + " =>", value, null]);
+      });
+      return out;
+    }
+    if (kind === "set") {
+      v.forEach(function (value) { out.push([null, value, null]); });
+      return out;
+    }
+    var keys = Object.keys(v).sort();
+    Object.getOwnPropertySymbols(v).forEach(function (sym) {
+      var d = Object.getOwnPropertyDescriptor(v, sym);
+      if (d && d.enumerable) keys.push(sym);
+    });
+    keys.forEach(function (k) {
+      var d = Object.getOwnPropertyDescriptor(v, k);
+      var label = typeof k === "symbol" ? String(k)
+        : /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k
+        : inspQuoteStr(k);
+      var getter = null;
+      if (d && !("value" in d))
+        getter = d.get && d.set ? "[Getter/Setter: "
+          : d.get ? "[Getter: " : "[Setter: ";
+      out.push([label + ":", v[k], getter]);
+    });
+    return out;
+  }
+  // Diff lines: [sign, text] with sign " ", "+" or "-".
+  // Equal subtrees expand fully (Node diff shape); circular
+  // ancestors get <ref *N> / [Circular *N] like inspect.
+  function assertDiffLines(a, b, depth, ancA, ancB, refs) {
+    if (ancA.indexOf(a) >= 0 && ancB.indexOf(b) >= 0) {
+      if (!refs.has(a)) refs.set(a, refs.size + 1);
+      return [[" ", "  ".repeat(depth) +
+               "[Circular *" + refs.get(a) + "]"]];
+    }
+    if (sameValue(a, b) || deepStrictEqual(a, b))
+      return assertEqualLines(a, depth, ancA, refs);
+    var kindA = assertContainerKind(a);
+    var kindB = assertContainerKind(b);
+    var sameKind = kindA && kindA === kindB &&
+      (kindA !== "object" ||
+       Object.getPrototypeOf(a) === Object.getPrototypeOf(b)) &&
+      (kindA !== "typed" ||
+       a[Symbol.toStringTag] === b[Symbol.toStringTag]);
+    if (!sameKind) {
+      var lines = [];
+      assertEqualLines(a, depth, ancA, refs).forEach(function (l) {
+        lines.push(["+", l[1]]);
+      });
+      assertEqualLines(b, depth, ancB, refs).forEach(function (l) {
+        lines.push(["-", l[1]]);
+      });
+      return lines;
+    }
+    var pad = "  ".repeat(depth);
+    var inner = "  ".repeat(depth + 1);
+    var out = [[" ", pad + assertHeader(a, kindA)]];
+    var entriesA = assertEntries(a, kindA);
+    var entriesB = assertEntries(b, kindB);
+    // Merge by label (arrays/typed/set merge by position).
+    var merged = [];
+    var usedB = [];
+    entriesA.forEach(function (ea, i) {
+      var match = -1;
+      for (var j = 0; j < entriesB.length; j++) {
+        if (usedB[j]) continue;
+        if (ea[0] === null ? j === i : entriesB[j][0] === ea[0]) {
+          match = j; break;
+        }
       }
+      if (match >= 0) usedB[match] = true;
+      merged.push([ea, match >= 0 ? entriesB[match] : null]);
+    });
+    entriesB.forEach(function (eb, j) {
+      if (!usedB[j]) merged.push([null, eb]);
+    });
+    if (kindA === "object")
+      merged.sort(function (x, y) {
+        var kx = (x[0] || x[1])[0], ky = (y[0] || y[1])[0];
+        return kx < ky ? -1 : kx > ky ? 1 : 0;
+      });
+    ancA.push(a); ancB.push(b);
+    merged.forEach(function (pair, idx) {
+      var ea = pair[0], eb = pair[1];
+      var label = (ea || eb)[0];
+      var prefix = inner + (label ? label + " " : "");
+      var sub;
+      if (ea && eb && !ea[2] && !eb[2]) {
+        sub = assertDiffLines(ea[1], eb[1], depth + 1,
+                              ancA, ancB, refs);
+        // Re-anchor: first line carries the label, the rest
+        // keep their own indentation.
+        var leafPair = sub.length >= 2 && sub[0][0] === "+" &&
+          sub[1][0] === "-";
+        sub = sub.map(function (l, li) {
+          if (li === 0 || (leafPair && li === 1))
+            return [l[0], prefix +
+              l[1].slice("  ".repeat(depth + 1).length)];
+          return l;
+        });
+      } else {
+        sub = [];
+        if (ea)
+          assertValueLines(ea, depth + 1, ancA, refs)
+            .forEach(function (l) {
+              sub.push(["+", prefix + l]);
+            });
+        if (eb)
+          assertValueLines(eb, depth + 1, ancB, refs)
+            .forEach(function (l) {
+              sub.push(["-", prefix + l]);
+            });
+      }
+      if (idx < merged.length - 1)
+        sub = sub.map(function (l) { return [l[0], l[1] + ","]; });
+      // Commas belong on the last line of each sign run, not
+      // every line: undo for all but run ends.
+      if (idx < merged.length - 1) {
+        for (var s = 0; s < sub.length - 1; s++)
+          if (sub[s][0] === sub[s + 1][0] || sub[s][0] === " ")
+            sub[s] = [sub[s][0], sub[s][1].slice(0, -1)];
+      }
+      out = out.concat(sub);
+    });
+    ancA.pop(); ancB.pop();
+    out.push([" ", pad + assertClose(kindA)]);
+    return out;
+  }
+  function assertValueLines(entry, depth, anc, refs) {
+    var lines = assertEqualLines(entry[1], depth, anc, refs)
+      .map(function (l) {
+        return l[1].slice("  ".repeat(depth).length);
+      });
+    if (entry[2]) {
+      lines[0] = entry[2] + lines[0];
+      lines[lines.length - 1] += "]";
+    }
+    return lines;
+  }
+  function assertEqualLines(v, depth, anc, refs) {
+    var pad = "  ".repeat(depth);
+    if (v instanceof WeakMap || v instanceof WeakSet) {
+      var wname = v instanceof WeakMap ? "WeakMap" : "WeakSet";
+      return [[" ", pad + wname + " {"],
+              [" ", pad + "  <items unknown>"],
+              [" ", pad + "}"]];
+    }
+    var kind = assertContainerKind(v);
+    if (!kind)
+      return [[" ", pad + assertLeaf(v)]];
+    if (anc.indexOf(v) >= 0) {
+      if (!refs.has(v)) refs.set(v, refs.size + 1);
+      return [[" ", pad + "[Circular *" + refs.get(v) + "]"]];
+    }
+    var entries = assertEntries(v, kind);
+    if (!entries.length)
+      return [[" ", pad + assertHeader(v, kind) +
+               assertClose(kind)]];
+    var out = [[" ", pad + assertHeader(v, kind)]];
+    anc.push(v);
+    entries.forEach(function (entry, idx) {
+      var label = entry[0];
+      var prefix = "  ".repeat(depth + 1) +
+        (label ? label + " " : "");
+      var sub = assertValueLines(entry, depth + 1, anc, refs)
+        .map(function (l, li) {
+          return [" ", li === 0 ? prefix + l
+            : "  ".repeat(depth + 1) + l];
+        });
+      if (idx < entries.length - 1)
+        sub[sub.length - 1] =
+          [" ", sub[sub.length - 1][1] + ","];
+      out = out.concat(sub);
+    });
+    anc.pop();
+    out.push([" ", pad + assertClose(kind)]);
+    return out;
+  }
+  function assertRenderLines(lines) {
+    return lines.map(function (l) {
+      // Sign replaces the first indent space.
+      return l[0] === " " ? l[1]
+        : l[0] + l[1].slice(1);
+    }).join("\n");
+  }
+  // The +/- body shared by strict/deep failures, or the
+  // short "a !== b" form for small primitives.
+  function assertDiffBody(a, b) {
+    var leafA = assertLeaf(a), leafB = assertLeaf(b);
+    var lenA = typeof a === "string" ? a.length : leafA.length;
+    var lenB = typeof b === "string" ? b.length : leafB.length;
+    var bothPrim = assertContainerKind(a) === null &&
+      assertContainerKind(b) === null &&
+      typeof a !== "object" && typeof b !== "object" &&
+      typeof a !== "function" && typeof b !== "function";
+    var oneNullish = (a === null || a === undefined) !==
+      (b === null || b === undefined);
+    if ((bothPrim || oneNullish) && lenA + lenB <= 12 &&
+        !sameValue(a, -0) && !sameValue(b, -0) &&
+        !(a !== null && typeof a === "object" &&
+          assertEntries(a, assertContainerKind(a) || "object")
+            .length) &&
+        !(b !== null && typeof b === "object" &&
+          assertEntries(b, assertContainerKind(b) || "object")
+            .length))
+      return { text: leafA + " !== " + leafB, diff: false };
+    var refs = new Map();
+    var lines = assertDiffLines(a, b, 1, [], [], refs);
+    var text = assertRenderLines(lines);
+    if (refs.size) {
+      // Node marks the first occurrence; our renderer only
+      // knows refs after the fact, so patch the header line
+      // of each referenced container at depth 0/1.
+      refs.forEach(function (num) {
+        text = text.replace(/^(\s*)(\{|Map|Set|\[)/m,
+          "$1<ref *" + num + "> $2");
+      });
+    }
+    // Caret under the first differing character for
+    // single-line primitive diffs with a shared prefix.
+    if (bothPrim && leafA.indexOf("\n") < 0 &&
+        leafB.indexOf("\n") < 0) {
+      var i = 0;
+      while (i < leafA.length && i < leafB.length &&
+             leafA[i] === leafB[i]) i++;
+      if (i >= 3 && i < Math.max(leafA.length, leafB.length))
+        text += "\n" + " ".repeat(i + 2) + "^";
+    }
+    return { text: text, diff: true };
+  }
+  function assertSameStructure(actual, expected, message,
+                               operator) {
+    var refs = new Map();
+    var body = assertRenderLines(
+      assertEqualLines(actual, 0, [], refs));
+    assertThrow(actual, expected,
+      message !== undefined ? message
+        : "Values have same structure but are not " +
+          "reference-equal:\n\n" + body + "\n",
+      operator, message === undefined);
+  }
+  function assertCompareFail(actual, expected, message,
+                             operator, header) {
+    if (message instanceof Error) throw message;
+    var body = assertDiffBody(actual, expected);
+    var text;
+    if (message !== undefined)
+      text = operator === "strictEqual" ||
+             operator === "deepStrictEqual"
+        ? message + (body.diff ? "\n+ actual - expected" : "") +
+          "\n\n" + body.text + "\n" : message;
+    else
+      text = header + (body.diff ? "\n+ actual - expected" : "") +
+        "\n\n" + body.text + "\n";
+    assertThrow(actual, expected, text, operator,
+                message === undefined);
+  }
+  function assertDeepEqualLoose(a, b, seen) {
+    if (a == b) return true; // eslint-disable-line eqeqeq
+    if (typeof a !== "object" || typeof b !== "object" ||
+        a === null || b === null) return false;
+    if (a instanceof Date || b instanceof Date)
+      return a instanceof Date && b instanceof Date &&
+        a.getTime() == b.getTime(); // eslint-disable-line
+    if (a instanceof RegExp || b instanceof RegExp)
+      return a instanceof RegExp && b instanceof RegExp &&
+        a.source === b.source && a.flags === b.flags;
+    var keysA = Object.keys(a), keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every(function (key) {
+      return Object.prototype.hasOwnProperty.call(b, key) &&
+        assertDeepEqualLoose(a[key], b[key]);
+    });
+  }
+  function assertReferenceOnly(v) {
+    return v instanceof WeakMap || v instanceof WeakSet ||
+      (!!v && typeof v === "object" &&
+       Object.prototype.toString.call(v) === "[object Promise]");
+  }
+  function assertValidateThrown(thrown, error, message, operator,
+                                missing) {
+    // Returns true when the thrown value satisfies `error`;
+    // otherwise throws the AssertionError Node would raise.
+    if (error === undefined || error === null) return true;
+    if (error instanceof RegExp) {
+      if (error.test(String(thrown))) return true;
+      assertThrow(thrown, error,
+        message !== undefined ? message
+          : "The input did not match the regular expression " +
+            String(error) + ". Input:\n\n" +
+            inspect(String(thrown), 2) + "\n",
+        operator, message === undefined);
+    }
+    if (typeof error === "function") {
+      // A constructor (has a prototype object) vs a plain
+      // validation function.
+      if (error.prototype &&
+          (error === Error ||
+           error.prototype instanceof Error ||
+           /^[A-Z]/.test(error.name || ""))) {
+        if (thrown instanceof error) return true;
+        var received = thrown && thrown.constructor
+          ? thrown.constructor.name : typeof thrown;
+        assertThrow(thrown, error,
+          message !== undefined ? message
+            : "The error is expected to be an instance of \"" +
+              error.name + "\". Received \"" + received +
+              "\"\n\nError message:\n\n" +
+              (thrown && thrown.message !== undefined
+                ? thrown.message : String(thrown)),
+          operator, message === undefined);
+      }
+      if (error.call({}, thrown) === true) return true;
+      assertThrow(thrown, error,
+        message !== undefined ? message
+          : "The validation function is expected to return " +
+            "\"true\". Received false\n\nCaught error:\n\n" +
+            String(thrown),
+        operator, message === undefined);
+    }
+    if (typeof error === "object") {
+      var keys = Object.keys(error);
+      var ok = keys.every(function (key) {
+        return deepStrictEqual(thrown && thrown[key], error[key]);
+      });
+      if (ok) return true;
+      var actualPart = {};
+      keys.forEach(function (key) {
+        actualPart[key] = thrown && thrown[key];
+      });
+      var refs = new Map();
+      var lines = assertDiffLines(actualPart, error, 1, [], [],
+                                  refs);
+      lines[0] = [" ", "  Comparison {"];
+      assertThrow(thrown, error,
+        message !== undefined ? message
+          : "Expected values to be strictly deep-equal:\n" +
+            "+ actual - expected\n\n" +
+            assertRenderLines(lines) + "\n",
+        operator, message === undefined);
     }
     return true;
-  };
-  assertModule.doesNotThrow = function (fn, error, message) {
-    try { fn(); }
-    catch (e) {
-      assertFail(e, undefined, message || "Got unwanted exception", "doesNotThrow");
+  }
+  function makeAssert(strictMode) {
+    function assertModule(value, message) {
+      if (arguments.length === 0)
+        assertThrow(undefined, true,
+          "No value argument passed to `assert.ok()`",
+          "==", true);
+      if (!value) {
+        if (message !== undefined)
+          assertThrow(value, true, message, "==", false);
+        assertThrow(value, true,
+          "The expression evaluated to a falsy value:\n\n" +
+          "  assert.ok(" + inspect(value, 1) + ")\n",
+          "==", true);
+      }
     }
-  };
-  assertModule.rejects = async function (fn, error, message) {
-    var promise = typeof fn === "function" ? fn() : fn;
-    var thrown = null;
-    try { await promise; } catch (e) { thrown = e; }
-    if (!thrown)
-      assertFail(undefined, error, message || "Missing expected rejection", "rejects");
-    if (typeof error === "function" && !(thrown instanceof error))
-      throw thrown;
-    if (error instanceof RegExp && !error.test(thrown.message))
-      throw thrown;
-  };
-  assertModule.doesNotReject = async function (fn, message) {
-    var promise = typeof fn === "function" ? fn() : fn;
-    await promise;
-  };
-  assertModule.ifError = function (value) {
-    if (value !== null && value !== undefined) throw value;
-  };
-  assertModule.match = function (string, regexp, message) {
-    if (!regexp.test(string))
-      assertFail(string, regexp, message, "match");
-  };
-  assertModule.doesNotMatch = function (string, regexp, message) {
-    if (regexp.test(string))
-      assertFail(string, regexp, message, "doesNotMatch");
-  };
-  assertModule.strict = assertModule;
+    assertModule.ok = assertModule;
+    assertModule.AssertionError = AssertionError;
+    assertModule.fail = function (message) {
+      if (arguments.length > 1) {
+        // Deprecated Node form: fail(actual, expected,
+        // message, operator).
+        assertThrow(arguments[0], arguments[1],
+          typeof arguments[2] === "string" ? arguments[2]
+            : "Failed",
+          arguments[3] || "fail",
+          typeof arguments[2] !== "string");
+      }
+      assertThrow(undefined, undefined,
+        typeof message === "string" ? message : "Failed",
+        "fail", typeof message !== "string");
+    };
+    assertModule.equal = function (actual, expected, message) {
+      if (strictMode)
+        return assertModule.strictEqual(actual, expected,
+                                        message);
+      if (actual != expected) // eslint-disable-line eqeqeq
+        assertThrow(actual, expected,
+          message !== undefined ? message
+            : assertLeaf(actual) + " == " + assertLeaf(expected),
+          "==", message === undefined);
+    };
+    assertModule.notEqual = function (actual, expected, message) {
+      if (strictMode)
+        return assertModule.notStrictEqual(actual, expected,
+                                           message);
+      if (actual == expected) // eslint-disable-line eqeqeq
+        assertThrow(actual, expected,
+          message !== undefined ? message
+            : assertLeaf(actual) + " != " + assertLeaf(expected),
+          "!=", message === undefined);
+    };
+    assertModule.strictEqual = function (actual, expected,
+                                         message) {
+      if (sameValue(actual, expected)) return;
+      if (actual !== null && expected !== null &&
+          (typeof actual === "object" ||
+           typeof actual === "function") &&
+          (typeof expected === "object" ||
+           typeof expected === "function")) {
+        if (deepStrictEqual(actual, expected) &&
+            !assertReferenceOnly(actual))
+          assertSameStructure(actual, expected, message,
+                              "strictEqual");
+        assertCompareFail(actual, expected, message,
+          "strictEqual",
+          "Expected \"actual\" to be reference-equal to " +
+          "\"expected\":");
+      }
+      assertCompareFail(actual, expected, message, "strictEqual",
+        "Expected values to be strictly equal:");
+    };
+    assertModule.notStrictEqual = function (actual, expected,
+                                            message) {
+      if (sameValue(actual, expected))
+        assertThrow(actual, expected,
+          message !== undefined ? message
+            : "Expected \"actual\" to be strictly unequal to: " +
+              assertLeaf(actual),
+          "notStrictEqual", message === undefined);
+    };
+    function deepFail(actual, expected, message, operator) {
+      if (assertReferenceOnly(actual) &&
+          assertReferenceOnly(expected) &&
+          actual.constructor === expected.constructor)
+        assertSameStructure(actual, expected, message, operator);
+      assertCompareFail(actual, expected, message, operator,
+        "Expected values to be strictly deep-equal:");
+    }
+    assertModule.deepEqual = function (actual, expected, message) {
+      if (strictMode)
+        return assertModule.deepStrictEqual(actual, expected,
+                                            message);
+      if (!assertDeepEqualLoose(actual, expected))
+        deepFail(actual, expected, message, "deepEqual");
+    };
+    assertModule.deepStrictEqual = function (actual, expected,
+                                             message) {
+      if (!deepStrictEqual(actual, expected) ||
+          (assertReferenceOnly(actual) && actual !== expected))
+        deepFail(actual, expected, message, "deepStrictEqual");
+    };
+    assertModule.notDeepEqual = function (actual, expected,
+                                          message) {
+      var equal = strictMode
+        ? deepStrictEqual(actual, expected)
+        : assertDeepEqualLoose(actual, expected);
+      if (equal && !(assertReferenceOnly(actual) &&
+                     actual !== expected)) {
+        var op = strictMode ? "notDeepStrictEqual"
+                            : "notDeepEqual";
+        if (actual !== null && typeof actual === "object") {
+          var refs = new Map();
+          assertThrow(actual, expected,
+            message !== undefined ? message
+              : "Expected \"actual\" not to be strictly " +
+                "deep-equal to:\n\n" +
+                assertRenderLines(assertEqualLines(
+                  actual, 0, [], refs)) + "\n",
+            op, message === undefined);
+        }
+        assertThrow(actual, expected,
+          message !== undefined ? message
+            : "Expected \"actual\" not to be strictly " +
+              "deep-equal to: " + assertLeaf(actual),
+          op, message === undefined);
+      }
+    };
+    assertModule.notDeepStrictEqual = function (actual, expected,
+                                                message) {
+      var wasStrict = strictMode;
+      strictMode = true;
+      try {
+        assertModule.notDeepEqual(actual, expected, message);
+      } finally { strictMode = wasStrict; }
+    };
+    function throwsImpl(fn, error, message, operator, missing) {
+      var thrown = null, didThrow = false;
+      try { fn(); } catch (e) { thrown = e; didThrow = true; }
+      if (!didThrow) {
+        var name = typeof error === "function" && error.name
+          ? " (" + error.name + ")" : "";
+        assertThrow(undefined, error,
+          missing + name +
+            (message !== undefined ? ": " + message : "."),
+          operator, false);
+      }
+      assertValidateThrown(thrown, error, message, operator);
+      return true;
+    }
+    assertModule.throws = function (fn, error, message) {
+      if (typeof error === "string") {
+        message = error; error = undefined;
+      }
+      return throwsImpl(fn, error, message, "throws",
+                        "Missing expected exception");
+    };
+    assertModule.doesNotThrow = function (fn, error, message) {
+      if (typeof error === "string") {
+        message = error; error = undefined;
+      }
+      try { fn(); }
+      catch (e) {
+        if (error !== undefined && error !== null) {
+          var matches = typeof error === "function"
+            ? e instanceof error
+            : error instanceof RegExp
+              ? error.test(String(e)) : false;
+          if (!matches) throw e;
+        }
+        assertThrow(e, undefined,
+          message !== undefined ? message
+            : "Got unwanted exception.\nActual message: \"" +
+              (e && e.message !== undefined ? e.message
+                                            : String(e)) + "\"",
+          "doesNotThrow", false);
+      }
+    };
+    assertModule.rejects = async function (fn, error, message) {
+      if (typeof error === "string") {
+        message = error; error = undefined;
+      }
+      var promise = typeof fn === "function" ? fn() : fn;
+      var thrown = null, didThrow = false;
+      try { await promise; }
+      catch (e) { thrown = e; didThrow = true; }
+      if (!didThrow) {
+        var name = typeof error === "function" && error.name
+          ? " (" + error.name + ")" : "";
+        assertThrow(undefined, error,
+          "Missing expected rejection" + name +
+            (message !== undefined ? ": " + message : "."),
+          "rejects", false);
+      }
+      assertValidateThrown(thrown, error, message, "rejects");
+      return true;
+    };
+    assertModule.doesNotReject = async function (fn, message) {
+      var promise = typeof fn === "function" ? fn() : fn;
+      try { await promise; }
+      catch (e) {
+        assertThrow(e, undefined,
+          message !== undefined ? message
+            : "Got unwanted rejection.\nActual message: \"" +
+              (e && e.message !== undefined ? e.message
+                                            : String(e)) + "\"",
+          "doesNotReject", false);
+      }
+    };
+    assertModule.ifError = function (value) {
+      if (value !== null && value !== undefined)
+        assertThrow(value, null,
+          "ifError got unwanted exception: " +
+            (value instanceof Error ? value.message
+             : assertLeaf(value)),
+          "ifError", false);
+    };
+    function matchImpl(string, regexp, message, operator,
+                       shouldMatch) {
+      if (typeof string !== "string")
+        assertThrow(string, regexp,
+          "The \"string\" argument must be of type string. " +
+          "Received " + nodeReceived(string),
+          operator, true);
+      if (!(regexp instanceof RegExp))
+        assertThrow(string, regexp,
+          "The \"regexp\" argument must be an instance of " +
+          "RegExp. Received " + nodeReceived(regexp),
+          operator, true);
+      if (regexp.test(string) !== shouldMatch)
+        assertThrow(string, regexp,
+          message !== undefined ? message
+            : (shouldMatch
+                ? "The input did not match the regular " +
+                  "expression "
+                : "The input was expected to not match the " +
+                  "regular expression ") +
+              String(regexp) + ". Input:\n\n" +
+              inspect(string, 2) + "\n",
+          operator, message === undefined);
+    }
+    assertModule.match = function (string, regexp, message) {
+      matchImpl(string, regexp, message, "match", true);
+    };
+    assertModule.doesNotMatch = function (string, regexp,
+                                          message) {
+      matchImpl(string, regexp, message, "doesNotMatch", false);
+    };
+    return assertModule;
+  }
+  var assertModule = makeAssert(false);
+  var assertStrictModule = makeAssert(true);
+  assertModule.strict = assertStrictModule;
+  assertStrictModule.strict = assertStrictModule;
 
   // ---- querystring / string_decoder ----
   var querystringModule = {
@@ -3234,8 +4060,9 @@
         var idx = pair.indexOf(eq || "=");
         var key = idx >= 0 ? pair.slice(0, idx) : pair;
         var value = idx >= 0 ? pair.slice(idx + (eq || "=").length) : "";
-        key = querystringModule.unescape(key);
-        value = querystringModule.unescape(value);
+        key = querystringModule.unescape(key.replace(/\+/g, " "));
+        value = querystringModule.unescape(
+          value.replace(/\+/g, " "));
         if (out[key] === undefined) out[key] = value;
         else if (Array.isArray(out[key])) out[key].push(value);
         else out[key] = [out[key], value];
@@ -3265,11 +4092,23 @@
     },
     escape: function (str) { return encodeURIComponent(String(str)); },
     unescape: function (str) {
-      try {
-        return decodeURIComponent(String(str).replace(/\+/g, " "));
-      } catch (e) {
-        return String(str);
+      // Lenient percent-decoding: valid %XX decode as UTF-8
+      // bytes, invalid sequences stay literal, + is literal
+      // here (parse converts it to space first).
+      str = String(str);
+      var bytes = [];
+      for (var i = 0; i < str.length; i++) {
+        if (str[i] === "%" && i + 2 < str.length &&
+            /^[0-9a-fA-F]{2}$/.test(str.slice(i + 1, i + 3))) {
+          bytes.push(parseInt(str.slice(i + 1, i + 3), 16));
+          i += 2;
+        } else {
+          var encoded = utf8Encode(str[i]);
+          for (var j = 0; j < encoded.length; j++)
+            bytes.push(encoded[j]);
+        }
       }
+      return utf8Decode(bytes, false, false, true).text;
     }
   };
   function StringDecoder(encoding) {
@@ -3388,7 +4227,245 @@
     throw notImplemented("zlib.zstdDecompressSync");
   };
 
-  // ---- node crypto (random family; hashes are stubs) ----
+  // ---- node crypto (random family + hashes/HMAC/KDFs) ----
+  // Hash cores reuse the prelude SHA-1/256/512 family (same
+  // closure); MD5 + SHA-224 + SHA-512/224/256 IVs live here.
+  // Hash/Hmac are Transform streams like Node: write/end
+  // feed update, the digest is pushed on flush. Ciphers,
+  // sign/verify, key generation and scrypt stay honest stubs.
+  var SHA224_H = [0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939,
+                  0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4];
+  var SHA512_224_H = [
+    0x8c3d37c819544da2n, 0x73e1996689dcd4d6n,
+    0x1dfab7ae32ff9c82n, 0x679dd514582f9fcfn,
+    0x0f6d2b697bd44da8n, 0x77e36f7304c48942n,
+    0x3f9d85a86a1d36c8n, 0x1112e6ad91d692a1n];
+  var SHA512_256_H = [
+    0x22312194fc2bf72cn, 0x9f555fa3c84c64c2n,
+    0x2393b86b6f53b151n, 0x963877195940eabdn,
+    0x96283ee2a88effe3n, 0xbe5e1e2553863992n,
+    0x2b0199fc2c85b8aan, 0x0eb72ddc81c52ca2n];
+  function md5(bytes) {
+    var S = [7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+             5,9,14,20, 5,9,14,20, 5,9,14,20, 5,9,14,20,
+             4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+             6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21];
+    var K = [];
+    for (var ki = 0; ki < 64; ki++)
+      K.push(Math.floor(Math.abs(Math.sin(ki + 1)) * 4294967296));
+    var data = bytes.slice();
+    var bitLen = bytes.length * 8;
+    data.push(0x80);
+    while (data.length % 64 !== 56) data.push(0);
+    for (var li = 0; li < 8; li++)
+      data.push(Math.floor(bitLen / Math.pow(2, li * 8)) & 255);
+    var a0 = 0x67452301, b0 = 0xefcdab89,
+        c0 = 0x98badcfe, d0 = 0x10325476;
+    for (var block = 0; block < data.length; block += 64) {
+      var m = [];
+      for (var wi = 0; wi < 16; wi++) {
+        var o = block + wi * 4;
+        m.push(data[o] | (data[o + 1] << 8) |
+               (data[o + 2] << 16) | (data[o + 3] << 24));
+      }
+      var a = a0, b = b0, c = c0, d = d0;
+      for (var i = 0; i < 64; i++) {
+        var f, g;
+        if (i < 16) { f = (b & c) | (~b & d); g = i; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+        else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+        else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+        var tmp = d; d = c; c = b;
+        var sum = (a + f + K[i] + m[g]) | 0;
+        b = (b + ((sum << S[i]) | (sum >>> (32 - S[i])))) | 0;
+        a = tmp;
+      }
+      a0 = (a0 + a) | 0; b0 = (b0 + b) | 0;
+      c0 = (c0 + c) | 0; d0 = (d0 + d) | 0;
+    }
+    var out = [];
+    [a0, b0, c0, d0].forEach(function (w) {
+      for (var i = 0; i < 4; i++) out.push((w >>> (i * 8)) & 255);
+    });
+    return out;
+  }
+  // name -> {block, digest(bytes)}; aliases Node accepts
+  var HASH_ALGS = {
+    "md5": { block: 64, fn: md5 },
+    "sha1": { block: 64, fn: sha1 },
+    "sha224": { block: 64, fn: function (b) {
+      return sha256(b, SHA224_H, 7); } },
+    "sha256": { block: 64, fn: sha256 },
+    "sha384": { block: 128, fn: function (b) {
+      return sha512Family(b, SHA384_H, 6); } },
+    "sha512": { block: 128, fn: function (b) {
+      return sha512Family(b, SHA512_H, 8); } },
+    "sha512-224": { block: 128, fn: function (b) {
+      return sha512Family(b, SHA512_224_H, 4).slice(0, 28); } },
+    "sha512-256": { block: 128, fn: function (b) {
+      return sha512Family(b, SHA512_256_H, 4); } }
+  };
+  function hashAlgName(algorithm, forDigest) {
+    if (typeof algorithm !== "string") {
+      var err = new TypeError("The \"algorithm\" argument must be " +
+        "of type string. Received type " + typeof algorithm +
+        " (" + algorithm + ")");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    var name = algorithm.toLowerCase().replace(/-/g, "");
+    if (name === "sha512224") name = "sha512-224";
+    else if (name === "sha512256") name = "sha512-256";
+    if (!HASH_ALGS[name]) {
+      if (forDigest) {
+        var derr = new TypeError("Invalid digest: " + algorithm);
+        derr.code = "ERR_CRYPTO_INVALID_DIGEST";
+        throw derr;
+      }
+      throw new Error("Digest method not supported");
+    }
+    return name;
+  }
+  function cryptoDataBytes(data, encoding, argName) {
+    if (typeof data === "string")
+      return stringToBytes(data, normalizeEncoding(encoding));
+    if (data && (ArrayBuffer.isView(data) ||
+                 data instanceof ArrayBuffer))
+      return bufferBytes(data);
+    var err = new TypeError("The \"" + (argName || "data") +
+      "\" argument must be of type string or an instance of " +
+      "Buffer, TypedArray, or DataView. Received type " +
+      (data === null ? "null" : typeof data) +
+      (typeof data === "number" ? " (" + data + ")" : ""));
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  function hashFinalizedError() {
+    var err = new Error("Digest already called");
+    err.code = "ERR_CRYPTO_HASH_FINALIZED";
+    return err;
+  }
+  // shared Hash/Hmac object: Transform + update/digest/copy
+  function makeHashObject(algName, keyBytes) {
+    var alg = HASH_ALGS[algName];
+    var chunks = [];
+    var finalized = false;
+    function compute() {
+      var all = [];
+      chunks.forEach(function (c) { all = all.concat(c); });
+      if (!keyBytes) return alg.fn(all);
+      var key = keyBytes;
+      if (key.length > alg.block) key = alg.fn(key);
+      var ipad = [], opad = [];
+      for (var i = 0; i < alg.block; i++) {
+        var kb = i < key.length ? key[i] : 0;
+        ipad.push(kb ^ 0x36); opad.push(kb ^ 0x5c);
+      }
+      return alg.fn(opad.concat(alg.fn(ipad.concat(all))));
+    }
+    var obj = new Transform({
+      transform: function (chunk, encoding, callback) {
+        try { obj.update(chunk, encoding); callback(); }
+        catch (e) { callback(e); }
+      },
+      flush: function (callback) {
+        if (finalized) { callback(hashFinalizedError()); return; }
+        finalized = true;
+        callback(null, makeBuffer(compute()));
+      }
+    });
+    obj.update = function (data, encoding) {
+      if (finalized) throw hashFinalizedError();
+      chunks.push(cryptoDataBytes(data, encoding));
+      return obj;
+    };
+    obj.digest = function (encoding) {
+      if (finalized) throw hashFinalizedError();
+      finalized = true;
+      var out = compute();
+      if (encoding === undefined) return makeBuffer(out);
+      var enc = BUFFER_ENCODINGS[String(encoding).toLowerCase()];
+      if (!enc) return makeBuffer(out);
+      return bytesToString(out, enc);
+    };
+    if (!keyBytes) {
+      // Hash.copy exists in Node; Hmac has no copy
+      obj.copy = function () {
+        if (finalized) throw hashFinalizedError();
+        var dup = makeHashObject(algName, null);
+        chunks.forEach(function (c) { dup.update(makeBuffer(c)); });
+        return dup;
+      };
+    }
+    return obj;
+  }
+  function hmacBytes(algName, keyBytes, dataBytes) {
+    var h = makeHashObject(algName, keyBytes);
+    h.update(makeBuffer(dataBytes));
+    return bufferBytes(h.digest());
+  }
+  function pbkdf2Bytes(password, salt, iterations, keylen, algName) {
+    var pw = cryptoDataBytes(password, undefined, "password");
+    var saltBytes = cryptoDataBytes(salt, undefined, "salt");
+    if (typeof iterations !== "number" || iterations < 1 ||
+        iterations > 2147483647) {
+      var err = new RangeError("The value of \"iterations\" is out " +
+        "of range. It must be >= 1 && <= 2147483647. Received " +
+        iterations);
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+    if (typeof keylen !== "number" || keylen < 0 ||
+        keylen > 2147483647) {
+      var kerr = new RangeError("The value of \"keylen\" is out " +
+        "of range. It must be >= 0 && <= 2147483647. Received " +
+        keylen);
+      kerr.code = "ERR_OUT_OF_RANGE";
+      throw kerr;
+    }
+    if (keylen === 0) throw new Error("Deriving bits failed");
+    var out = [];
+    var blockIndex = 1;
+    while (out.length < keylen) {
+      var block = saltBytes.concat([
+        (blockIndex >>> 24) & 255, (blockIndex >>> 16) & 255,
+        (blockIndex >>> 8) & 255, blockIndex & 255]);
+      var u = hmacBytes(algName, pw, block);
+      var t = u.slice();
+      for (var i = 1; i < iterations; i++) {
+        u = hmacBytes(algName, pw, u);
+        for (var j = 0; j < t.length; j++) t[j] ^= u[j];
+      }
+      out = out.concat(t);
+      blockIndex++;
+    }
+    return out.slice(0, keylen);
+  }
+  function hkdfBytes(algName, ikm, salt, info, keylen) {
+    var ikmBytes = cryptoDataBytes(ikm, undefined, "ikm");
+    var saltBytes = cryptoDataBytes(salt, undefined, "salt");
+    var infoBytes = cryptoDataBytes(info, undefined, "info");
+    if (typeof keylen !== "number" || keylen < 0 ||
+        keylen > 2147483647) {
+      var err = new RangeError("The value of \"keylen\" is out " +
+        "of range. It must be >= 0 && <= 2147483647. Received " +
+        keylen);
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+    if (keylen === 0) throw new Error("Deriving bits failed");
+    var hashLen = HASH_ALGS[algName].fn([]).length;
+    if (saltBytes.length === 0)
+      saltBytes = new Array(hashLen).fill(0);
+    var prk = hmacBytes(algName, saltBytes, ikmBytes);
+    var out = [], t = [], counter = 1;
+    while (out.length < keylen) {
+      t = hmacBytes(algName, prk, t.concat(infoBytes, [counter]));
+      out = out.concat(t);
+      counter++;
+    }
+    return out.slice(0, keylen);
+  }
   var cryptoModule = {
     randomBytes: function (size, callback) {
       var bytes = b64ToBytes(hostRandomB64(size));
@@ -3451,10 +4528,18 @@
     subtle: cryptoObj.subtle,
     constants: {},
     getCiphers: function () { return []; },
-    getHashes: function () { return []; },
+    getHashes: function () {
+      return Object.keys(HASH_ALGS).sort();
+    },
     getCurves: function () { return []; },
-    createHash: function () { throw notImplemented("crypto.createHash"); },
-    createHmac: function () { throw notImplemented("crypto.createHmac"); },
+    createHash: function (algorithm) {
+      return makeHashObject(hashAlgName(algorithm, false), null);
+    },
+    createHmac: function (algorithm, key) {
+      var name = hashAlgName(algorithm, true);
+      return makeHashObject(name,
+        cryptoDataBytes(key, undefined, "key"));
+    },
     createCipheriv: function () {
       throw notImplemented("crypto.createCipheriv");
     },
@@ -3468,11 +4553,33 @@
     generateKeyPair: function () {
       throw notImplemented("crypto.generateKeyPair");
     },
-    pbkdf2: function () { throw notImplemented("crypto.pbkdf2"); },
-    pbkdf2Sync: function () { throw notImplemented("crypto.pbkdf2Sync"); },
+    pbkdf2: function (password, salt, iterations, keylen, digest,
+                      callback) {
+      var result, error = null;
+      try {
+        result = makeBuffer(pbkdf2Bytes(password, salt, iterations,
+          keylen, hashAlgName(digest, true)));
+      } catch (e) { error = e; }
+      queueTask(function () { callback(error, result); });
+    },
+    pbkdf2Sync: function (password, salt, iterations, keylen, digest) {
+      return makeBuffer(pbkdf2Bytes(password, salt, iterations,
+        keylen, hashAlgName(digest, true)));
+    },
     scrypt: function () { throw notImplemented("crypto.scrypt"); },
     scryptSync: function () { throw notImplemented("crypto.scryptSync"); },
-    hkdf: function () { throw notImplemented("crypto.hkdf"); }
+    hkdf: function (digest, ikm, salt, info, keylen, callback) {
+      var result, error = null;
+      try {
+        result = makeBuffer(hkdfBytes(hashAlgName(digest, true),
+          ikm, salt, info, keylen)).buffer;
+      } catch (e) { error = e; }
+      queueTask(function () { callback(error, result); });
+    },
+    hkdfSync: function (digest, ikm, salt, info, keylen) {
+      return makeBuffer(hkdfBytes(hashAlgName(digest, true),
+        ikm, salt, info, keylen)).buffer;
+    }
   };
 
   // ---- dns (lookup via host getaddrinfo; rest stubs) ----
@@ -4145,16 +5252,18 @@
     }
     return null;
   }
-  function moduleNotFound(request, fromDir) {
+  function moduleNotFound(request, parentFilename) {
     var err = new Error("Cannot find module '" + request + "'" +
-      (fromDir ? "\nRequire stack:\n- " + fromDir : ""));
+      (parentFilename
+        ? "\nRequire stack:\n- " + parentFilename : ""));
     err.code = "MODULE_NOT_FOUND";
-    err.requireStack = fromDir ? [fromDir] : [];
+    err.requireStack = parentFilename ? [parentFilename] : [];
     return err;
   }
   var REQUIRE_CONDITIONS = ["node", "require", "default"];
   var IMPORT_CONDITIONS = ["node", "import", "default"];
-  function resolveRequest(request, fromDir, conditions) {
+  function resolveRequest(request, fromDir, conditions,
+                          parentFilename) {
     conditions = conditions || REQUIRE_CONDITIONS;
     if (typeof request !== "string")
       throw invalidArgType("id", "string", request);
@@ -4162,7 +5271,12 @@
       ? request.slice(5) : request;
     if (Object.prototype.hasOwnProperty.call(nodeBuiltins, builtinName))
       return { builtin: builtinName };
-    if (request.startsWith("node:")) throw moduleNotFound(request, fromDir);
+    if (request.startsWith("node:")) {
+      var builtinErr = new Error(
+        "No such built-in module: " + request);
+      builtinErr.code = "ERR_UNKNOWN_BUILTIN_MODULE";
+      throw builtinErr;
+    }
     var resolved = null;
     if (request.startsWith("./") || request.startsWith("../") ||
         request === "." || request === ".." ||
@@ -4176,7 +5290,7 @@
     } else {
       resolved = resolveBareSpecifier(request, fromDir, conditions);
     }
-    if (!resolved) throw moduleNotFound(request, fromDir);
+    if (!resolved) throw moduleNotFound(request, parentFilename);
     // Canonicalise symlinks like Node (realpath), best effort.
     var real = nodeHostJson(9032, 0, b64OfString(resolved), "");
     if (!real.error && real.path) resolved = stringOfB64(real.path);
@@ -4253,15 +5367,16 @@
     return mod.exports;
   }
   function makeRequire(fromDir, parentModule) {
+    var parentFilename = parentModule && parentModule.filename;
     function requireFn(request) {
       var resolved = resolveRequest(request, fromDir,
-        REQUIRE_CONDITIONS);
+        REQUIRE_CONDITIONS, parentFilename);
       if (resolved.builtin) return nodeBuiltins[resolved.builtin];
       return loadModuleFile(resolved.filename, parentModule);
     }
     requireFn.resolve = function (request) {
       var resolved = resolveRequest(request, fromDir,
-        REQUIRE_CONDITIONS);
+        REQUIRE_CONDITIONS, parentFilename);
       return resolved.builtin ? resolved.builtin : resolved.filename;
     };
     requireFn.resolve.paths = function (request) {
@@ -4286,7 +5401,8 @@
       : String(filenameOrUrl);
     var dir = filename.endsWith("/")
       ? filename : pathModule.dirname(pathModule.resolve(filename));
-    return makeRequire(dir, null);
+    return makeRequire(dir,
+      { filename: pathModule.resolve(filename) });
   }
   Module.createRequire = createRequire;
 
@@ -4318,7 +5434,7 @@
   };
   var nodeBuiltins = {
     assert: assertModule,
-    "assert/strict": assertModule,
+    "assert/strict": assertStrictModule,
     async_hooks: asyncHooksModule,
     buffer: bufferModule,
     child_process: childProcessModule,
@@ -4551,7 +5667,9 @@
     if (immediates.length) {
       var rec = immediates.shift();
       beforeExitFired = false;
-      try { rec.callback.apply(null, rec.args); }
+      // Node invokes the callback with the Immediate handle
+      // as `this`
+      try { rec.callback.apply(rec.obj, rec.args); }
       catch (e) { pendingUncaught.push(e); }
       return 1;
     }
