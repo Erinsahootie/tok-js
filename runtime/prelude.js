@@ -40,6 +40,10 @@
   delete globalThis.__tokLegacyClear;
   var queueNextTickFn = globalThis.__tokQueueNextTick;
   delete globalThis.__tokQueueNextTick;
+  var isProxyFn = globalThis.__tokIsProxy;
+  delete globalThis.__tokIsProxy;
+  var promiseStateFn = globalThis.__tokPromiseState;
+  delete globalThis.__tokPromiseState;
 
   // Engine gaps polyfilled (standard builtins the bare engine
   // lacks; user code gets them too).
@@ -76,7 +80,7 @@
     }, writable: true, configurable: true });
   } } catch (e) {}
 
-  var VERSION = "0.7.0";
+  var VERSION = "0.8.0";
   var engineConsole = globalThis.console;
 
   // ---- small utilities ----
@@ -414,8 +418,36 @@
     // group into padded columns under compact=3 (column count
     // approximated from entry count/lengths). A multiline
     // part (Error stack) forces multiline parents.
+    // nesting height of a value, capped at cap+1; compact=N
+    // keeps subtrees of height <= N on one line (Node)
+    function heightOf(val, anc, cap, depth) {
+      if (val === null || typeof val !== "object") return 0;
+      if (anc.indexOf(val) >= 0) return 0;
+      if (depth > maxDepth) return 0;
+      if (cap <= 0) return 1;
+      anc.push(val);
+      var max = 0;
+      function see(child) {
+        var h = heightOf(child, anc, cap - 1, depth + 1);
+        if (h > max) max = h;
+      }
+      if (val instanceof Map)
+        val.forEach(function (mv, mk) { see(mk); see(mv); });
+      else if (val instanceof Set)
+        val.forEach(function (sv) { see(sv); });
+      else if (!isTypedArray(val) && !isArrayBuffer(val) &&
+               !(val instanceof Date) && !(val instanceof RegExp) &&
+               !(val instanceof WeakMap) && !(val instanceof WeakSet)) {
+        inspKeys(val, showHidden).forEach(function (k) {
+          var d = Object.getOwnPropertyDescriptor(val, k);
+          if (d && "value" in d) see(d.value);
+        });
+      }
+      anc.pop();
+      return max + 1;
+    }
     function joinParts(parts, open, close, indent, prefixLen,
-                       group, alignRight) {
+                       group, alignRight, height) {
       if (!parts.length) return open + close;
       var single = open + " " + parts.join(", ") + " " + close;
       var multi = parts.some(function (x) {
@@ -425,6 +457,8 @@
       var grouping = group && compact !== false && !multi &&
         parts.length > 6;
       if (compact !== false && !multi && !grouping &&
+          !(typeof compact === "number" && height !== undefined &&
+            height > compact) &&
           prefixLen + visibleLen(single) <= breakLength - 9)
         return single;
       if (grouping) {
@@ -656,7 +690,7 @@
         }
         var header = name + "(" + val.length + ") ";
         return header + joinParts(items, "[", "]", indent,
-          indent, true, align);
+          indent, true, align, 1);
       }
       if (isArrayBuffer(val)) return arrayBufferText(val);
       if (dataViewBrand.has(val))
@@ -675,6 +709,31 @@
       if (val instanceof RegExp) return colorize(String(val), 31);
       if (val instanceof Error)
         return recError(val, depth, anc, indent, prefixLen);
+      if (typeof promiseStateFn === "function") {
+        var pstate = promiseStateFn(val);
+        if (pstate && pstate[0] >= 0) {
+          if (depth > maxDepth) return "[Promise]";
+          var pcn = inspCtorName(val);
+          var plabel = pcn && pcn !== "Promise"
+            ? pcn + " [Promise]" : "Promise";
+          var pparts = [];
+          if (pstate[0] === 0) pparts.push("<pending>");
+          else if (pstate[0] === 2)
+            pparts.push("<rejected> " +
+              rec(pstate[1], depth + 1, anc, indent + 2,
+                  indent + 13));
+          else
+            pparts.push(rec(pstate[1], depth + 1, anc,
+                            indent + 2, indent + 2));
+          inspKeys(val, showHidden).forEach(function (k) {
+            pparts.push(inspProp(val, k, depth, anc,
+                                 showHidden, indent));
+          });
+          var pbody = joinParts(pparts, "{", "}", indent,
+                                indent, false, null, 1);
+          return plabel + " " + pbody;
+        }
+      }
       if (anc.indexOf(val) >= 0) {
         if (!refs.has(val)) refs.set(val, refs.size + 1);
         return "[Circular *" + refs.get(val) + "]";
@@ -730,7 +789,9 @@
           ? acn + "(" + val.length + ") " : "";
         out = prefix + aHeader +
           joinParts(parts, "[", "]", indent, indent,
-            true, alignR);
+            true, alignR,
+            typeof compact === "number"
+              ? heightOf(val, anc.slice(0, -1), compact, depth) : 1);
       } else if (val instanceof Map || val instanceof Set) {
         var isMap = val instanceof Map, mp = [], count = 0;
         val.forEach(function (mv, mk) {
@@ -760,7 +821,9 @@
         out = prefix + mHeader +
           (mp.length
             ? " " + joinParts(mp, "{", "}", indent, indent,
-                false, null)
+                false, null,
+                typeof compact === "number"
+                  ? heightOf(val, anc.slice(0, -1), compact, depth) : 1)
             : " {}");
       } else {
         var keys = sortedKeys(inspKeys(val, showHidden));
@@ -779,7 +842,9 @@
           ? "[Object: null prototype] "
           : ocn ? ocn + " " : "";
         var body = joinParts(kp, "{", "}", indent, indent,
-          false, null);
+          false, null,
+          typeof compact === "number"
+            ? heightOf(val, anc.slice(0, -1), compact, depth) : 1);
         out = prefix + oHeader + body;
       }
       anc.pop();
@@ -2582,6 +2647,26 @@
     Object.defineProperty(TypedArrayBase, "name",
       { value: "TypedArray", configurable: true });
   } catch (e) {}
+  // TypedArraySpeciesCreate: this.constructor[Symbol.species]
+  // decides the result constructor for subarray/slice/map/
+  // filter; null/undefined species falls back to the kind's
+  // own constructor. toSorted/toReversed/with deliberately
+  // do NOT use species (plain kind copy, as in Node).
+  function taSpeciesCtor(self, internal) {
+    var ctor = self.constructor;
+    if (ctor !== undefined && ctor !== null) {
+      var species = ctor[Symbol.species];
+      if (species !== undefined && species !== null)
+        return species;
+    }
+    return internal.ctor;
+  }
+  function taPlainCopy(self, internal) {
+    var len = viewLength(internal);
+    var out = new internal.ctor(len);
+    for (var i = 0; i < len; i++) out[i] = self[i];
+    return out;
+  }
   defMethod(TypedArrayBase, "from", function from(source) {
     var Ctor = this;
     var mapFn = arguments[1], thisArg = arguments[2];
@@ -2593,9 +2678,28 @@
     if (isTypedArray(source) && viewOOB(viewBrand.get(source)))
       throw new TypeError("Cannot perform %TypedArray%." +
         "prototype.values on a detached ArrayBuffer");
-    var items = isTypedArray(source) || Array.isArray(source) ||
-      (source && typeof source.length === "number")
-      ? Array.prototype.slice.call(source) : Array.from(source);
+    if (source === null || source === undefined)
+      throw new TypeError((source === null ? "object null" :
+        "undefined") + " is not iterable (cannot read " +
+        "property Symbol(Symbol.iterator))");
+    var items;
+    if (source !== null && source !== undefined &&
+        typeof source[Symbol.iterator] === "function" &&
+        !isTypedArray(source)) {
+      items = Array.from(source);
+    } else if (source !== null && source !== undefined &&
+               (isTypedArray(source) || Array.isArray(source) ||
+                typeof source.length === "number")) {
+      // array-like: read by index so holes/missing entries
+      // become undefined (slice.call kept holes, which the
+      // mapFn then skipped and the ctor read as 0)
+      items = [];
+      var n = toIntegerOrInfinity(source.length);
+      if (n < 0) n = 0;
+      for (var i = 0; i < n; i++) items.push(source[i]);
+    } else {
+      items = Array.from(source);
+    }
     if (mapFn !== undefined) {
       items = items.map(function (v, i) {
         return mapFn.call(thisArg, v, i);
@@ -2773,10 +2877,11 @@
       begin === undefined ? 0 : begin), len);
     var to = end === undefined ? len :
       clampIndex(toIntegerOrInfinity(end), len);
+    var Species = taSpeciesCtor(this, internal);
     if (internal.tracking && end === undefined)
-      return new internal.ctor(internal.buffer,
+      return new Species(internal.buffer,
         internal.byteOffset + from * internal.size);
-    return new internal.ctor(internal.buffer,
+    return new Species(internal.buffer,
       internal.byteOffset + from * internal.size,
       Math.max(to - from, 0));
   });
@@ -2788,8 +2893,10 @@
     var to = end === undefined ? len :
       clampIndex(toIntegerOrInfinity(end), len);
     validateView(internal, "slice");
-    var out = new internal.ctor(Math.max(to - from, 0));
-    if (internal.kind === "Uint8Array") {
+    var Species = taSpeciesCtor(this, internal);
+    var out = new Species(Math.max(to - from, 0));
+    if (internal.kind === "Uint8Array" &&
+        Species === internal.ctor) {
       var outInternal = viewBrand.get(out);
       bufCopy(bufferBrand.get(outInternal.buffer),
               outInternal.byteOffset,
@@ -2852,9 +2959,10 @@
     return this;
   });
   defMethod(typedArrayBaseProto, "toReversed", function () {
-    validateView(viewInternal(this,
-      "TypedArray.prototype.toReversed"), "toReversed");
-    return this.slice().reverse();
+    var internal = viewInternal(this,
+      "TypedArray.prototype.toReversed");
+    validateView(internal, "toReversed");
+    return taPlainCopy(this, internal).reverse();
   });
   defMethod(typedArrayBaseProto, "sort", function (compareFn) {
     var internal = viewInternal(this, "TypedArray.prototype.sort");
@@ -2889,7 +2997,7 @@
       throw new TypeError("The comparison function must be " +
         "either a function or undefined: " + String(compareFn));
     validateView(internal, "toSorted");
-    return this.slice().sort(compareFn);
+    return taPlainCopy(this, internal).sort(compareFn);
   });
   defMethod(typedArrayBaseProto, "join", function (sep) {
     validateView(viewInternal(this,
@@ -2938,7 +3046,7 @@
     var i = toIntegerOrInfinity(index);
     if (i < 0) i += len;
     if (i < 0 || i >= len) throw new RangeError("Invalid index");
-    var out = this.slice();
+    var out = taPlainCopy(this, internal);
     out[i] = value;
     return out;
   });
@@ -2957,7 +3065,7 @@
           return undefined;
         }
         if (name === "map") {
-          var mapped = new internal.ctor(len);
+          var mapped = new (taSpeciesCtor(this, internal))(len);
           for (i = 0; i < len; i++)
             mapped[i] = callback.call(thisArg, this[i], i, this);
           return mapped;
@@ -2968,7 +3076,7 @@
             v = this[i];
             if (callback.call(thisArg, v, i, this)) kept.push(v);
           }
-          return new internal.ctor(kept);
+          return new (taSpeciesCtor(this, internal))(kept);
         }
         if (name === "every" || name === "some") {
           for (i = 0; i < len; i++) {
@@ -4519,6 +4627,31 @@
     }
     while (i < pattern.length) {
       var ch = pattern[i];
+      if (ch === "/" && pattern[i + 1] === ":" &&
+          component === "pathname") {
+        // /:name? and /:name* make the slash optional too;
+        // /:name+ captures across segments
+        var saveI = i;
+        i += 2;
+        var segName = readName();
+        var segInner = segmentChars + "+?";
+        if (pattern[i] === "(") segInner = readRegex();
+        var segMod = modifier();
+        if (segName && (segMod === "?" || segMod === "*" ||
+                        segMod === "+")) {
+          if (groups.indexOf(segName) >= 0)
+            throw urlPatternError();
+          groups.push(segName);
+          if (segMod === "?")
+            regex += "(?:/(" + segInner + "))?";
+          else if (segMod === "*")
+            regex += "(?:/(.*))?";
+          else
+            regex += "/(.+)";
+          continue;
+        }
+        i = saveI;
+      }
       if (ch === ":") {
         i++;
         var name = readName();
@@ -4836,16 +4969,18 @@
 
   // ---- Headers ----
   var headersBrand = new WeakMap();
-  function normalizeHeaderName(name) {
+  function normalizeHeaderName(name, method) {
     name = String(name);
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name))
-      throw new TypeError("Invalid header name: " + name);
+      throw new TypeError("Headers." + (method || "append") +
+        ": \"" + name + "\" is an invalid header name.");
     return name.toLowerCase();
   }
-  function normalizeHeaderValue(value) {
+  function normalizeHeaderValue(value, method) {
     value = String(value).replace(/^[\t ]+|[\t ]+$/g, "");
     if (/[\0\r\n]/.test(value))
-      throw new TypeError("Invalid header value");
+      throw new TypeError("Headers." + (method || "append") +
+        ": \"" + value + "\" is an invalid header value.");
     return value;
   }
   function Headers(init) {
@@ -4878,8 +5013,8 @@
   }
   defMethod(headersProto, "append", function (name, value) {
     var list = headersList(this, "Headers.prototype.append");
-    name = normalizeHeaderName(name);
-    value = normalizeHeaderValue(value);
+    name = normalizeHeaderName(name, "append");
+    value = normalizeHeaderValue(value, "append");
     if (name === "set-cookie") { list.push([name, value]); return; }
     for (var i = 0; i < list.length; i++) {
       if (list[i][0] === name) {
@@ -4891,8 +5026,8 @@
   });
   defMethod(headersProto, "set", function (name, value) {
     var b = brand(headersBrand, this, "Headers.prototype.set");
-    name = normalizeHeaderName(name);
-    value = normalizeHeaderValue(value);
+    name = normalizeHeaderName(name, "set");
+    value = normalizeHeaderValue(value, "set");
     var found = false;
     b.list = b.list.filter(function (p) {
       if (p[0] !== name) return true;
@@ -4902,7 +5037,7 @@
     if (!found) b.list.push([name, value]);
   });
   defMethod(headersProto, "get", function (name) {
-    name = normalizeHeaderName(name);
+    name = normalizeHeaderName(name, "get");
     var values = headersList(this, "Headers.prototype.get")
       .filter(function (p) { return p[0] === name; })
       .map(function (p) { return p[1]; });
@@ -4914,13 +5049,13 @@
       .map(function (p) { return p[1]; });
   });
   defMethod(headersProto, "has", function (name) {
-    name = normalizeHeaderName(name);
+    name = normalizeHeaderName(name, "has");
     return headersList(this, "Headers.prototype.has")
       .some(function (p) { return p[0] === name; });
   });
   defMethod(headersProto, "delete", function (name) {
     var b = brand(headersBrand, this, "Headers.prototype.delete");
-    name = normalizeHeaderName(name);
+    name = normalizeHeaderName(name, "delete");
     b.list = b.list.filter(function (p) { return p[0] !== name; });
   });
   function sortedHeaders(list) {
@@ -5312,7 +5447,7 @@
       integrity = ib.integrity;
       keepalive = ib.keepalive;
       if (ib.bodyUsed && init.body === undefined)
-        throw new TypeError("Request body already used");
+        throw new TypeError("Cannot construct a Request with a Request object that has already been used.");
     } else {
       url = new URL(String(input)).href;
     }
@@ -5332,7 +5467,7 @@
       body = extractBody(init.body);
     }
     if ((method === "GET" || method === "HEAD") && body)
-      throw new TypeError("Request with GET/HEAD method cannot have body");
+      throw new TypeError("Request with GET/HEAD method cannot have body.");
     if (body && body.contentType && !headers.has("content-type"))
       headers.set("content-type", body.contentType);
     requestBrand.set(this, {
@@ -5390,10 +5525,10 @@
     init = init || {};
     var status = init.status === undefined ? 200 : Number(init.status);
     if (!Number.isInteger(status) || status < 200 || status > 599)
-      throw new RangeError("Invalid response status code " + status);
+      throw new RangeError('init["status"] must be in the range of 200 to 599, inclusive.');
     var extracted = extractBody(body === undefined ? null : body);
     if (extracted && NULL_BODY_STATUS.indexOf(status) >= 0)
-      throw new TypeError("Response with null body status cannot have body");
+      throw new TypeError("Response constructor: Invalid response status code " + status);
     var headers = new Headers(init.headers);
     if (extracted && extracted.contentType && !headers.has("content-type"))
       headers.set("content-type", extracted.contentType);
@@ -5491,7 +5626,7 @@
     function takeBytes(self) {
       var b = brand(brandMap, self, what + " body");
       if (b.bodyUsed)
-        return Promise.reject(new TypeError("Body already used"));
+        return Promise.reject(new TypeError("Body is unusable: Body has already been read"));
       b.bodyUsed = true;
       if (b.bodyStream) {
         var reader = b.bodyStream.getReader();
@@ -5575,6 +5710,15 @@
       request = requestBrand.has(input) && init === undefined
         ? input : new Request(input, init);
     } catch (e) {
+      if (e && e.name === "TypeError" &&
+          /Invalid URL/.test(e.message)) {
+        var inputText = requestBrand.has(input)
+          ? requestBrand.get(input).url : String(input);
+        var wrapped = new TypeError(
+          "Failed to parse URL from " + inputText);
+        wrapped.cause = e;
+        return Promise.reject(wrapped);
+      }
       return Promise.reject(e);
     }
     var rb = requestBrand.get(request);
@@ -5582,9 +5726,15 @@
     if (signal && signal.aborted)
       return Promise.reject(signal.reason);
     var url = parseURL(rb.url);
-    if (!url) return Promise.reject(Object.assign(
-        new TypeError("Invalid URL"),
-        { code: "ERR_INVALID_URL" }));
+    if (!url) {
+      var parseErr = new TypeError("Invalid URL");
+      parseErr.code = "ERR_INVALID_URL";
+      parseErr.input = rb.url;
+      var fetchErr = new TypeError(
+        "Failed to parse URL from " + rb.url);
+      fetchErr.cause = parseErr;
+      return Promise.reject(fetchErr);
+    }
     var scheme = url.protocol.slice(0, -1);
     if (scheme === "data") {
       return Promise.resolve().then(function () {
@@ -5667,7 +5817,13 @@
           if (signal) signal.removeEventListener("abort", onAbort);
           if (result.error !== undefined) {
             if (signal && signal.aborted) reject(signal.reason);
-            else reject(new TypeError("fetch failed"));
+            else {
+              var failed = new TypeError("fetch failed");
+              failed.cause = new Error(
+                typeof result.error === "string" && result.error
+                  ? result.error : "fetch failed");
+              reject(failed);
+            }
             return;
           }
           if (rb.redirect === "error" &&
@@ -6674,7 +6830,8 @@
         "TypeMismatchError");
     if (array.byteLength > 65536)
       throw new DOMException(
-        "getRandomValues: quota exceeded", "QuotaExceededError");
+        "The requested length exceeds 65,536 bytes",
+        "QuotaExceededError");
     var bytes = b64ToBytes(hostRandomB64(array.byteLength) || "");
     var internal = viewBrand.get(array);
     bufWriteArray(bufferBrand.get(internal.buffer),
@@ -6864,6 +7021,26 @@
                (name === undefined || b.name === String(name)));
     });
   });
+  var eluStart = null;
+  defMethod(performanceProto, "eventLoopUtilization",
+    function (utilization1, utilization2) {
+      brand(performanceBrand, this,
+        "Performance.prototype.eventLoopUtilization");
+      var now = performanceObj.now();
+      if (eluStart === null) eluStart = now;
+      if (utilization1 && typeof utilization1 === "object") {
+        var baseActive = utilization2 &&
+          typeof utilization2 === "object"
+          ? utilization2.active : now - eluStart;
+        var activeMs = Math.max(0,
+          baseActive - (utilization1.active || 0));
+        return { idle: 0, active: activeMs,
+                 utilization: activeMs > 0 ? 1 : 0 };
+      }
+      var active = Math.max(0, now - eluStart);
+      return { idle: 0, active: active,
+               utilization: active > 0 ? 1 : 0 };
+    });
   defMethod(performanceProto, "clearResourceTimings", function () {
     brand(performanceBrand, this, "Performance.prototype.clearResourceTimings");
   });
@@ -8226,8 +8403,10 @@
       requireNew(this, Ctor, name);
       format = String(format);
       if (!(format in COMPRESSION_FORMATS))
-        throw new TypeError(
-          "Unsupported compression format: " + format);
+        throw new TypeError("Failed to construct '" + name +
+          "': 1st argument '" + format +
+          "' is not a valid enum value of type " +
+          "CompressionFormat.");
       var fmt = COMPRESSION_FORMATS[format];
       var chunks = [];
       var inner = new TransformStream({

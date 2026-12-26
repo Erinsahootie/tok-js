@@ -1102,6 +1102,8 @@
     this.readableEnded = false;
     this.destroyed = false;
     this.readableHighWaterMark = options.highWaterMark || 16384;
+    this.readableObjectMode = !!options.objectMode;
+    this._stream.objectMode = !!options.objectMode;
     this.readableLength = 0;
     this.readableFlowing = null;
     if (options.read) this._read = options.read;
@@ -1160,7 +1162,8 @@
   defMethod(nodeReadableProto, "push", function (chunk, encoding) {
     var st = this._stream;
     if (st.destroyed || st.ended) return false;
-    if (chunk !== null) chunk = chunkToBuffer(chunk, encoding);
+    if (chunk !== null && !st.objectMode)
+      chunk = chunkToBuffer(chunk, encoding);
     st.buffer.push(chunk);
     if (chunk && chunk.length) this.readableLength += chunk.length;
     var self = this;
@@ -1327,6 +1330,14 @@
     writable: true, configurable: true
   });
   Readable.from = function (iterable, options) {
+    options = options || {};
+    // Node: object mode unless the iterable yields only
+    // strings/Buffers; preserve numbers/objects as chunks.
+    // Peek is impossible for generators, so default to
+    // objectMode and let string/Buffer chunks pass through
+    // the object-mode push path unchanged.
+    if (options.objectMode === undefined)
+      options = Object.assign({}, options, { objectMode: true });
     var stream = new Readable(options);
     var iterator;
     if (iterable && typeof iterable[Symbol.asyncIterator] === "function")
@@ -1343,8 +1354,7 @@
         if (result.done) stream.push(null);
         else {
           var value = result.value;
-          stream.push(typeof value === "string" || isTypedArray(value)
-            ? value : String(value));
+          stream.push(value);
         }
       }, function (err) { stream.destroy(err); });
     };
@@ -2013,15 +2023,21 @@
     var err = warning instanceof Error ? warning : new Error(String(warning));
     if (typeof type === "string") err.name = type;
     else if (type && typeof type === "object") {
-      if (type.type) err.name = type.type;
+      err.name = type.type || "Warning";
       if (type.code) err.code = type.code;
-    }
+    } else if (!(warning instanceof Error)) err.name = "Warning";
     if (code) err.code = code;
-    if (processObj.listenerCount("warning"))
-      processObj.emit("warning", err);
-    else
-      engineConsole.error("(tok-js:" + processObj.pid + ") " +
-        err.name + ": " + err.message);
+    processObj.nextTick(function () {
+      if (processObj.listenerCount("warning"))
+        processObj.emit("warning", err);
+      else {
+        engineConsole.error("(tok-js:" + processObj.pid + ") " +
+          (err.code ? "[" + err.code + "] " : "") +
+          err.name + ": " + err.message);
+        engineConsole.error("(Use `tok-js --trace-warnings ...` " +
+          "to show where the warning was created)");
+      }
+    });
   };
   processObj.setMaxListeners = function (n) {
     EventEmitter.prototype.setMaxListeners.call(processObj, n);
@@ -2275,7 +2291,9 @@
       return isTypedArray(v) && v[Symbol.toStringTag] === "Uint8Array";
     },
     isDataView: function (v) { return dataViewBrand.has(v); },
-    isProxy: function () { return false; },
+    isProxy: function (v) {
+      return typeof isProxyFn === "function" && isProxyFn(v);
+    },
     isArgumentsObject: function (v) {
       return Object.prototype.toString.call(v) === "[object Arguments]";
     },
@@ -2349,11 +2367,17 @@
       config = config || {};
       var args = config.args || processObj.argv.slice(2);
       var options = config.options || {};
-      var values = {}, positionals = [];
+      var values = Object.create(null), positionals = [];
       var shortMap = {};
       Object.keys(options).forEach(function (name) {
         var opt = options[name] || {};
         if (opt.short) shortMap[opt.short] = name;
+      });
+      // a single-character option name is its own short form
+      // unless another option explicitly claims that short
+      Object.keys(options).forEach(function (name) {
+        if (name.length === 1 && !shortMap[name])
+          shortMap[name] = name;
       });
       function setValue(name, value) {
         var opt = options[name] || {};
@@ -2362,9 +2386,10 @@
           values[name].push(value);
         } else values[name] = value;
       }
-      function unknown(name) {
+      function unknown(name, isShort) {
         if (config.strict === false) return;
-        var err = new TypeError("Unknown option '--" + name + "'");
+        var err = new TypeError("Unknown option '" +
+          (isShort ? "-" : "--") + name + "'");
         err.code = "ERR_PARSE_ARGS_UNKNOWN_OPTION";
         throw err;
       }
@@ -2400,7 +2425,7 @@
           var chars = arg.slice(1);
           for (var j = 0; j < chars.length; j++) {
             var shortName = shortMap[chars[j]];
-            if (!shortName) { unknown(chars[j]); continue; }
+            if (!shortName) { unknown(chars[j], true); continue; }
             if (options[shortName].type === "boolean") {
               setValue(shortName, true);
             } else {
@@ -2726,13 +2751,26 @@
   }
   var STAT_KINDS = ["isFile", "isDirectory", "isSymbolicLink",
     "isFIFO", "isSocket", "isBlockDevice", "isCharacterDevice"];
-  function Stats(raw) {
-    this.dev = raw.dev; this.ino = raw.ino; this.mode = raw.mode;
-    this.nlink = raw.nlink; this.uid = raw.uid; this.gid = raw.gid;
-    this.rdev = raw.rdev; this.size = raw.size;
-    this.blksize = raw.blksize; this.blocks = raw.blocks;
-    this.atimeMs = raw.atimeMs; this.mtimeMs = raw.mtimeMs;
-    this.ctimeMs = raw.ctimeMs; this.birthtimeMs = raw.birthtimeMs;
+  function Stats(raw, bigint) {
+    var conv = bigint
+      ? function (v) { return BigInt(Math.round(v || 0)); }
+      : function (v) { return v; };
+    this.dev = conv(raw.dev); this.ino = conv(raw.ino);
+    this.mode = conv(raw.mode);
+    this.nlink = conv(raw.nlink); this.uid = conv(raw.uid);
+    this.gid = conv(raw.gid);
+    this.rdev = conv(raw.rdev); this.size = conv(raw.size);
+    this.blksize = conv(raw.blksize); this.blocks = conv(raw.blocks);
+    this.atimeMs = conv(raw.atimeMs); this.mtimeMs = conv(raw.mtimeMs);
+    this.ctimeMs = conv(raw.ctimeMs);
+    this.birthtimeMs = conv(raw.birthtimeMs);
+    if (bigint) {
+      this.atimeNs = BigInt(Math.round((raw.atimeMs || 0) * 1e6));
+      this.mtimeNs = BigInt(Math.round((raw.mtimeMs || 0) * 1e6));
+      this.ctimeNs = BigInt(Math.round((raw.ctimeMs || 0) * 1e6));
+      this.birthtimeNs =
+        BigInt(Math.round((raw.birthtimeMs || 0) * 1e6));
+    }
     this.atime = new Date(raw.atimeMs);
     this.mtime = new Date(raw.mtimeMs);
     this.ctime = new Date(raw.ctimeMs);
@@ -2765,12 +2803,12 @@
     if (result.error) return null;
     return new Stats(result);
   }
-  function fsStatSync(path, follow, syscall) {
+  function fsStatSync(path, follow, syscall, options) {
     var resolved = resolveFsPath(path);
     var result = nodeHostJson(9020, follow ? 1 : 0,
       b64OfString(resolved), "");
     throwIfError(result, syscall, path);
-    return new Stats(result);
+    return new Stats(result, !!(options && options.bigint));
   }
   function readFileSyncInternal(path) {
     var result = nodeHostJson(9021, 0, b64OfString(path), "");
@@ -3138,7 +3176,7 @@
     },
     statSync: function (path, options) {
       var stat = null;
-      try { stat = fsStatSync(path, true, "stat"); }
+      try { stat = fsStatSync(path, true, "stat", options); }
       catch (e) {
         if (options && options.throwIfNoEntry === false &&
             e.code === "ENOENT") return undefined;
@@ -3147,17 +3185,17 @@
       return stat;
     },
     lstatSync: function (path, options) {
-      try { return fsStatSync(path, false, "lstat"); }
+      try { return fsStatSync(path, false, "lstat", options); }
       catch (e) {
         if (options && options.throwIfNoEntry === false &&
             e.code === "ENOENT") return undefined;
         throw e;
       }
     },
-    fstatSync: function (fd) {
+    fstatSync: function (fd, options) {
       var result = nodeHostJson(9042, fd, "", "");
       throwIfError(result, "fstat");
-      return new Stats(result);
+      return new Stats(result, !!(options && options.bigint));
     },
     readdirSync: fsReaddirSync,
     mkdirSync: fsMkdirSync,
@@ -3529,7 +3567,44 @@
   var urlModule = {
     URL: URL, URLSearchParams: URLSearchParams,
     fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL,
-    format: function (url) { return String(url); },
+    format: function (url) {
+      if (typeof url === "string") return url;
+      if (url instanceof URL) return url.href;
+      if (!url || typeof url !== "object") return String(url);
+      var protocol = url.protocol ? String(url.protocol) : "";
+      if (protocol && !protocol.endsWith(":")) protocol += ":";
+      var host = url.host ? String(url.host) : "";
+      if (!host && url.hostname) {
+        host = String(url.hostname);
+        if (url.port) host += ":" + url.port;
+      }
+      var auth = url.auth ? String(url.auth) + "@" : "";
+      var slashes = !!host && !!protocol &&
+        protocol !== "mailto:";
+      var out = protocol;
+      if (slashes && host) out += "//" + auth + host;
+      else if (host) out += auth + host;
+      var pathname = url.pathname ? String(url.pathname) : "";
+      if (pathname) {
+        if (host && !pathname.startsWith("/")) pathname = "/" + pathname;
+        out += pathname;
+      }
+      var search = url.search ? String(url.search) : "";
+      if (!search && url.query) {
+        if (typeof url.query === "string") {
+          // legacy: a string query is only used via search;
+          // Node drops it here (parse puts it in search too)
+          search = "";
+        } else {
+          var qs = querystringModule.stringify(url.query);
+          if (qs) search = "?" + qs;
+        }
+      }
+      if (search) out += search.startsWith("?") ? search : "?" + search;
+      var hash = url.hash ? String(url.hash) : "";
+      if (hash) out += hash.startsWith("#") ? hash : "#" + hash;
+      return out;
+    },
     parse: function (urlString) {
       var parsed = new URL(String(urlString));
       return {
@@ -4455,6 +4530,36 @@
       });
     };
   });
+  var crc32Table = null;
+  zlibModule.crc32 = function (data, value) {
+    var bytes;
+    if (typeof data === "string")
+      bytes = dataToBytes(data, "utf8");
+    else if (isTypedArray(data) || dataViewBrand.has(data) ||
+             isArrayBuffer(data))
+      bytes = bufferBytes(data);
+    else {
+      var err = new TypeError('The "data" argument must be of ' +
+        "type string or an instance of Buffer, TypedArray, or " +
+        "DataView. Received type " + typeof data +
+        " (" + String(data) + ")");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (!crc32Table) {
+      crc32Table = [];
+      for (var n = 0; n < 256; n++) {
+        var c = n;
+        for (var k = 0; k < 8; k++)
+          c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crc32Table.push(c >>> 0);
+      }
+    }
+    var crc = (value === undefined ? 0 : value >>> 0) ^ 0xffffffff;
+    for (var i = 0; i < bytes.length; i++)
+      crc = crc32Table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  };
   zlibModule.brotliCompressSync = function () {
     throw notImplemented("zlib.brotliCompressSync");
   };
@@ -5369,7 +5474,44 @@
         if (output) output.write(query);
         questionCallback = callback;
       };
-      rl.close = function () { rl.emit("close"); };
+      rl.close = function () {
+        if (!rl._closed) {
+          rl._closed = true;
+          rl.emit("close");
+        }
+      };
+      var lineQueue = [], lineWaiters = [], linesDone = false;
+      rl._pushLine = function (line) {
+        if (lineWaiters.length) lineWaiters.shift()(
+          { value: line, done: false });
+        else lineQueue.push(line);
+      };
+      rl._finishLines = function () {
+        linesDone = true;
+        while (lineWaiters.length)
+          lineWaiters.shift()({ value: undefined, done: true });
+      };
+      rl[Symbol.asyncIterator] = function () {
+        return {
+          next: function () {
+            if (lineQueue.length)
+              return Promise.resolve(
+                { value: lineQueue.shift(), done: false });
+            if (linesDone)
+              return Promise.resolve(
+                { value: undefined, done: true });
+            return new Promise(function (resolve) {
+              lineWaiters.push(resolve);
+            });
+          },
+          return: function () {
+            rl.close();
+            return Promise.resolve(
+              { value: undefined, done: true });
+          },
+          [Symbol.asyncIterator]: function () { return this; }
+        };
+      };
       rl.write = function (data) {
         if (output) output.write(data);
       };
@@ -5383,17 +5525,25 @@
             var cb = questionCallback;
             questionCallback = null;
             cb(line);
-          } else rl.emit("line", line);
+          } else {
+            rl.emit("line", line);
+            rl._pushLine(line);
+          }
         }
       }
       input.on("data", onData);
       input.on("end", function () {
         if (buffer.length) {
-          if (questionCallback) questionCallback(buffer);
-          else rl.emit("line", buffer);
+          var lastLine = buffer.replace(/\r$/, "");
+          if (questionCallback) questionCallback(lastLine);
+          else {
+            rl.emit("line", lastLine);
+            rl._pushLine(lastLine);
+          }
           buffer = "";
         }
-        rl.emit("close");
+        rl._finishLines();
+        rl.close();
       });
       if (input.resume) input.resume();
       return rl;
@@ -5402,6 +5552,24 @@
     clearScreenDown: function () { return true; },
     cursorTo: function () { return true; },
     moveCursor: function () { return true; }
+  };
+  var readlinePromisesModule = {
+    createInterface: function (options) {
+      var rl = readlineModule.createInterface(options);
+      var callbackQuestion = rl.question;
+      rl.question = function (query, callback) {
+        if (typeof callback === "function")
+          return callbackQuestion(query, callback);
+        return new Promise(function (resolve) {
+          callbackQuestion(query, resolve);
+        });
+      };
+      return rl;
+    },
+    clearLine: readlineModule.clearLine,
+    clearScreenDown: readlineModule.clearScreenDown,
+    cursorTo: readlineModule.cursorTo,
+    moveCursor: readlineModule.moveCursor
   };
   function VmScript(code, options) {
     this._code = String(code);
@@ -6373,7 +6541,7 @@
     },
     querystring: querystringModule,
     readline: readlineModule,
-    "readline/promises": readlineModule,
+    "readline/promises": readlinePromisesModule,
     repl: replModule,
     stream: streamModule,
     "stream/promises": streamModule.promises,

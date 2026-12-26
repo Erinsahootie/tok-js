@@ -4053,6 +4053,35 @@
   childProcessModule.spawn = spawnChild;
   childProcessModule.exec = execChild;
   childProcessModule.execFile = execFileChild;
+  // util.promisify(exec/execFile) resolves {stdout, stderr}
+  var promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
+  execChild[promisifyCustom] = function (command, options) {
+    return new Promise(function (resolve, reject) {
+      execChild(command, options, function (error, stdout, stderr) {
+        if (error) {
+          error.stdout = stdout;
+          error.stderr = stderr;
+          reject(error);
+        } else resolve({ stdout: stdout, stderr: stderr });
+      });
+    });
+  };
+  execFileChild[promisifyCustom] = function (file, args, options) {
+    if (args && !Array.isArray(args)) {
+      options = args;
+      args = [];
+    }
+    return new Promise(function (resolve, reject) {
+      execFileChild(file, args, options,
+        function (error, stdout, stderr) {
+          if (error) {
+            error.stdout = stdout;
+            error.stderr = stderr;
+            reject(error);
+          } else resolve({ stdout: stdout, stderr: stderr });
+        });
+    });
+  };
   childProcessModule.fork = function (modulePath, args, options) {
     if (args && !Array.isArray(args)) {
       options = args;

@@ -62,7 +62,7 @@ SubtleCrypto: HMAC, AES-GCM/CBC/CTR/KW, PBKDF2, HKDF),
 WebSocket client (`ws://`; `wss://` has no TLS client yet),
 navigator.locks, scheduler.postTask/yield,
 PerformanceObserver (mark/measure), performance.now/timeOrigin
-+ mark/measure, `navigator.userAgent` (`tok-js/0.7.0`),
++ mark/measure, `navigator.userAgent` (`tok-js/0.8.0`),
 MessageChannel/MessagePort, BroadcastChannel (same-process),
 Readable/Writable/Transform streams, Compression/
 DecompressionStream (zlib), `self`, `reportError`, `onerror`/

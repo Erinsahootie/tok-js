@@ -4,6 +4,82 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## 0.8.0 — 2026-12-26
+
+25 WPT/Test262 rounds (tests 158-182), most-used first,
+differential vs Node.
+
+- Numeric literals with trailing dot: `5.`, `5.e2`,
+  `5..toString()` (test 158).
+- `process.nextTick` numeric arguments no longer corrupted
+  by packed-double args storage (test 159).
+- `Object.assign` Set with Throw=true: non-writable and
+  non-extensible targets throw, partial assignment order
+  preserved (test 160).
+- Sealed array length shrink blocked by non-configurable
+  elements, strict-mode TypeError (test 161).
+- Circular `Array.prototype.join`/`toString` join the cyclic
+  element as empty string instead of crashing (test 162).
+- TypedArray species: subclass results for subarray/slice/
+  map/filter, Symbol.species overrides; toSorted/
+  toReversed/with stay plain kind. Derived-class `super()`
+  object result becomes `this`, so TypedArray/String/Number
+  subclasses initialise correctly (test 163).
+- `%TypedArray%.from` array-like sources read every index,
+  holes become undefined for the mapFn (test 164).
+- `JSON.parse` reviver third argument `context.source` for
+  parsed primitives, nested-parse safe (test 165).
+- Proxy trap ordering: Object.keys/values/entries and
+  Object.assign interleave descriptor/get/set per key
+  (test 166).
+- V8 error wording: Reflect.apply/construct, Promise
+  chaining cycle, property descriptor, sort comparator
+  (test 167).
+- `Error.stack` is a lazy V8-style accessor: name/message
+  and prepareStackTrace before first access count, then
+  cached; assignment sticks. Private-brand TypeErrors name
+  the member/class (test 168).
+- Node `util.parseArgs` single-character options are their
+  own short form, values has null prototype, unknown short
+  option wording; `util.types.isProxy` sees real proxies
+  via a captured engine helper (test 169).
+- `util.inspect` Promise settled state (fulfilled/pending/
+  rejected, subclass label, own properties) without
+  attaching handlers; compact=N keeps only subtrees of
+  height <= N on one line (test 170).
+- Legacy `url.format(object)` assembly (test 171).
+- `zlib.crc32` for string/Buffer/TypedArray/DataView with
+  optional initial value. Brotli/zstd remain honest stubs
+  (test 172).
+- URLPattern optional segments: `/:name?` and `/:name*`
+  make the slash optional, `/:name+` spans segments
+  (test 173).
+- `util.promisify(child_process.exec/execFile)` resolves
+  `{stdout, stderr}`, failures carry stdout/stderr/code
+  (test 174).
+- `fs.statSync`/`lstatSync`/`fstatSync` `{bigint:true}`
+  BigInt fields plus ns fields (test 175).
+- readline interfaces are async iterable;
+  `readline/promises` question() returns a Promise
+  (test 176).
+- `Readable.from` preserves object chunks in object mode
+  (test 177).
+- `import.meta.resolve` for builtins, relative specifiers
+  and scheme URLs; missing bare package throws
+  ERR_MODULE_NOT_FOUND (tests/modules/178-import-meta-resolve).
+  Honest limit: bare package resolution beyond builtins is
+  not implemented there.
+- Headers/Request/Response undici error wording, body-used
+  errors (test 179).
+- fetch invalid-URL wording with cause; network failure
+  cause carries the host error message (test 180).
+- CompressionStream enum error and getRandomValues quota
+  wording (test 181).
+- `process.emitWarning` default name Warning, type/code,
+  next-tick warning event; `performance.
+  eventLoopUtilization` shape. Honest limit: no host loop
+  accounting, idle is reported as 0 (test 182).
+
 ## 0.7.0 — 2026-12-25
 
 25 WPT/Test262 rounds (tests 133-157), most-used first,
