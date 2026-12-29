@@ -34859,6 +34859,40 @@ fn locBuildOpt(sid:i64, arr:[]i64, cap:i64,
   }
   ret n
 }
+// Locale tailoring the root collation lacks (Intl round):
+// lang 1 = sv/fi (a-ring/a-umlaut/o-umlaut after z),
+// 2 = da (ae/oe/a-ring after z), 3 = es (n-tilde after n).
+// Rewrites those letters to z/n + U+FFFF + rank so the root
+// multi-level compare orders them correctly.
+fn collateTailor(str:i64, lang:i64) -> i64 !io {
+  st := bufStart()
+  i := 0
+  for i < sLen[str] {
+    utfDecode(sOff[str], i, sLen[str])
+    cp := decCp; bl := decLen
+    rank := 0
+    if lang == 1 {
+      if cp == 229 || cp == 197 { rank = 97 }
+      if cp == 228 || cp == 196 { rank = 98 }
+      if cp == 246 || cp == 214 { rank = 99 }
+    } else if lang == 2 {
+      if cp == 230 || cp == 198 { rank = 97 }
+      if cp == 248 || cp == 216 { rank = 98 }
+      if cp == 229 || cp == 197 { rank = 99 }
+    } else if lang == 3 {
+      if cp == 241 || cp == 209 { rank = 97 }
+    }
+    if rank != 0 {
+      if lang == 3 { bpPush('n') } else { bpPush('z') }
+      bufPushCp(65535)
+      bufPushCp(rank)
+    } else {
+      bufPushCp(cp)
+    }
+    i += bl
+  }
+  ret bufDone(st, 0)
+}
 // sens: 0 base, 1 accent, 2 case, 3 variant.
 // caseFirst: 0 default/false/lower, 1 upper, 2 lower.
 fn localeCompareSignOpt(a:i64, b:i64, sens:i64,
@@ -35848,6 +35882,32 @@ fn stringBuiltin(id:i64) -> bool !io {
       // side effects / errors like Node
       getPropTriple(ot, on, oo, internLit("collation"))
       if excFlag != 0 { finishUndef(); ret true }
+    }
+    // Locale tailoring: sv/fi/da/es letter order.
+    tailorLang := 0
+    if bArgc > 1 {
+      locStr := -1
+      if argTag(1) == T_STR {
+        locStr = flattenStr(argStr(1))
+      } else if argTag(1) == T_ARR {
+        getPropTriple(T_ARR, 0.0, stO[bPos + 2],
+                      internStr(numToStr(0.0)))
+        if gpT == T_STR { locStr = flattenStr(gpO) }
+      }
+      if locStr >= 0 && sLen[locStr] >= 2 {
+        c0 := i64(bp[sOff[locStr]])
+        c1 := i64(bp[sOff[locStr] + 1])
+        if c0 >= 65 && c0 <= 90 { c0 += 32 }
+        if c1 >= 65 && c1 <= 90 { c1 += 32 }
+        if (c0 == 115 && c1 == 118) ||
+           (c0 == 102 && c1 == 105) { tailorLang = 1 }
+        if c0 == 100 && c1 == 97 { tailorLang = 2 }
+        if c0 == 101 && c1 == 115 { tailorLang = 3 }
+      }
+    }
+    if tailorLang != 0 {
+      s = collateTailor(s, tailorLang)
+      other = collateTailor(other, tailorLang)
     }
     if numeric != 0 {
       finishNum(f64(localeCompareNumeric(
