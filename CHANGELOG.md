@@ -4,6 +4,27 @@ Semantic versioning by stage/round: patch = small bugfixes,
 minor = bigger features, major = breaking. tok-js follows the
 Tok family version, recorded in `VERSION`.
 
+## Unreleased
+
+Small WPT/Test262 rounds resumed (tests 183-186), local
+only, push at 25.
+
+- Iterator helpers: `Iterator` global (abstract, subclassable,
+  `Iterator.from`) and prototype `map`/`filter`/`take`/`drop`/
+  `flatMap`/`toArray`/`forEach`/`some`/`every`/`find`/`reduce`
+  on the shared iterator prototype (test 183).
+- `DisposableStack` / `AsyncDisposableStack`: use/adopt/defer/
+  move/disposed, reverse-order disposal, SuppressedError
+  aggregation. The `using` declaration syntax is still parser
+  work (test 184).
+- `SharedArrayBuffer` + `Atomics` load/store/add/sub/and/or/
+  xor/exchange/compareExchange/isLockFree/notify/wait/
+  waitAsync/pause. Honest limit: single-realm, no cross-worker
+  sharing, crossOriginIsolated stays false (test 185).
+- `Navigator` constructor (navigator instanceof Navigator),
+  `PerformanceObserverEntryList` spec name, and
+  `PerformanceResourceTiming` type (test 186).
+
 ## 0.8.0 — 2026-12-26
 
 25 WPT/Test262 rounds (tests 158-182), most-used first,
