@@ -6,8 +6,16 @@ Tok family version, recorded in `VERSION`.
 
 ## Unreleased
 
+- Fix Pluto embedding build: `js.tok` called `getenv`
+  (Date zone-name lookup) assuming a Tok builtin extern
+  that does not exist; only `cli.tok` declared it, so the
+  CLI built but Pluto's `tokc --lib` embed failed with
+  "unknown function getenv". Declaration moved into
+  `js.tok`, removed from `cli.tok` (duplicate extern is
+  an error).
+
 Node/Bun/Deno parity rounds 225-249 (tests 225-249),
-most-used first. Audit after:
+most-used first, pushed at e87df9e8. Audit after:
 zero missing global prototype/static members vs Node 24
 and vs Bun 1.4.4 (own-property audit), zero missing
 builtin modules vs either (79 listed: Node 72 + bun,

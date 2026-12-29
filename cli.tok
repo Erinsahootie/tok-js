@@ -27,7 +27,8 @@ extern fn tok_cli_add_arg(arg:[]u8) -> i64 !io
 extern fn tok_cli_get_exit_code() -> i64 !io
 extern fn tok_cli_abspath(path:[]u8, buf:[]u8) -> i64 !io
 extern fn tok_cli_exists(path:[]u8) -> i64 !io
-extern fn getenv(name:i64) -> i64 !io
+// getenv is declared in js.tok (shared engine); redeclaring
+// it here is a duplicate-function error.
 
 cliLoopHandle := -1
 cliResolveHandle := -1
