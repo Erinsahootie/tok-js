@@ -25481,7 +25481,7 @@ fn iterSnapshot(srcVal:i64) -> i64 !io {
 // back to Node's (GMT+HH:MM) form.
 extern fn clock_gettime(clk:i32, ts:i64) -> i32 !io
 extern fn localtime_r(timep:i64, result:i64) -> i64 !io
-// getenv is a Tok builtin extern
+extern fn getenv(name:i64) -> i64 !io
 extern fn strlen(s:i64) -> i64 !io
 extern fn readlink(path:i64, buf:i64, n:i64) -> i64 !io
 tsBuf := alloc(u8, 16)
