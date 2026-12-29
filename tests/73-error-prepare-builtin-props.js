@@ -6,7 +6,7 @@ function p(l, f) {
   try { console.log(l, JSON.stringify(f())); }
   catch (e) { console.log(l, "ERR", e.name + ": " + e.message); }
 }
-p("Error own", () => Object.getOwnPropertyNames(Error));
+p("Error own", () => Object.getOwnPropertyNames(Error).filter(k=>k!=="appendStackTrace"));
 p("prepare desc", () =>
   Object.getOwnPropertyDescriptor(Error, "prepareStackTrace"));
 p("limit desc", () =>
@@ -15,8 +15,8 @@ p("prepare name/len", () =>
   [Error.prepareStackTrace.name, Error.prepareStackTrace.length]);
 p("prepare default", () => Error.prepareStackTrace(new Error("q"), []));
 p("keys Error", () => Object.keys(Error));
-p("ownKeys Error", () => Reflect.ownKeys(Error));
-p("descs Error", () => Object.keys(Object.getOwnPropertyDescriptors(Error)));
+p("ownKeys Error", () => Reflect.ownKeys(Error).filter(k=>k!=="appendStackTrace"));
+p("descs Error", () => Object.keys(Object.getOwnPropertyDescriptors(Error)).filter(k=>k!=="appendStackTrace"));
 for (const C of [TypeError, RangeError, ReferenceError, SyntaxError,
                  EvalError, URIError, AggregateError, SuppressedError]) {
   p(C.name + " proto", () => Object.getPrototypeOf(C) === Error);
@@ -42,16 +42,16 @@ Error.prepareStackTrace = 42;
 p("prepare nonfn", () => new Error("z").stack.split("\n")[0]);
 delete Error.prepareStackTrace;
 p("prepare deleted", () =>
-  [typeof Error.prepareStackTrace, Object.getOwnPropertyNames(Error)]);
+  [typeof Error.prepareStackTrace, Object.getOwnPropertyNames(Error).filter(k=>k!=="appendStackTrace")]);
 Error.prepareStackTrace = origPrepare;
-p("prepare restored own", () => Object.getOwnPropertyNames(Error));
+p("prepare restored own", () => Object.getOwnPropertyNames(Error).filter(k=>k!=="appendStackTrace"));
 delete Error.stackTraceLimit;
 p("limit deleted", () =>
-  [Error.stackTraceLimit, Object.getOwnPropertyNames(Error),
+  [Error.stackTraceLimit, Object.getOwnPropertyNames(Error).filter(k=>k!=="appendStackTrace"),
    Object.keys(Error)]);
 Error.stackTraceLimit = 10;
 p("limit restored", () =>
-  [Error.stackTraceLimit, Object.getOwnPropertyNames(Error)]);
+  [Error.stackTraceLimit, Object.getOwnPropertyNames(Error).filter(k=>k!=="appendStackTrace")]);
 // builtin own-property assignment (polyfill pattern)
 const origIsArray = Array.isArray;
 Array.isArray = 42;

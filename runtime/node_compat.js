@@ -6078,7 +6078,8 @@
       throw invalidArgType("id", "string", request);
     var builtinName = request.startsWith("node:")
       ? request.slice(5) : request;
-    if (request === "test") builtinName = "__plain_test__";
+    if (request === "test" || request === "sqlite" ||
+        request === "sea") builtinName = "__plain_" + request + "__";
     if (Object.prototype.hasOwnProperty.call(nodeBuiltins, builtinName))
       return { builtin: builtinName };
     if (request.startsWith("node:")) {
@@ -6874,3 +6875,863 @@
     });
   });
 
+
+  // ---- Node/Bun/Deno parity rounds 225-249 (Erin) ----
+  // 225: Buffer Uint (not UInt) + BigUint aliases, Bun endianless.
+  [["readUint8","readUInt8"],["writeUint8","writeUInt8"],
+   ["readUint16LE","readUInt16LE"],["readUint16BE","readUInt16BE"],
+   ["writeUint16LE","writeUInt16LE"],["writeUint16BE","writeUInt16BE"],
+   ["readUint32LE","readUInt32LE"],["readUint32BE","readUInt32BE"],
+   ["writeUint32LE","writeUInt32LE"],["writeUint32BE","writeUInt32BE"],
+   ["readUintLE","readUIntLE"],["readUintBE","readUIntBE"],
+   ["writeUintLE","writeUIntLE"],["writeUintBE","writeUIntBE"],
+   ["readBigUint64LE","readBigUInt64LE"],
+   ["readBigUint64BE","readBigUInt64BE"],
+   ["writeBigUint64LE","writeBigUInt64LE"],
+   ["writeBigUint64BE","writeBigUInt64BE"],
+   ["readInt16","readInt16LE"],["readInt32","readInt32LE"],
+   ["readFloat","readFloatLE"],["readDouble","readDoubleLE"],
+   ["writeFloat","writeFloatLE"],["writeDouble","writeDoubleLE"],
+   ["writeUint16","writeUInt16LE"],["writeUInt16","writeUInt16LE"],
+   ["writeUint32","writeUInt32LE"],["writeUInt32","writeUInt32LE"],
+   ["readBigInt64","readBigInt64LE"],
+   ["readBigUInt64","readBigUInt64LE"]]
+  .forEach(function (pair) {
+    defMethod(bufferProto, pair[0], bufferProto[pair[1]]);
+  });
+  // 226: Buffer encoding slice/write family.
+  ["ascii","base64","base64url","hex","latin1","ucs2","utf8",
+   "utf16le"].forEach(function (enc) {
+    defMethod(bufferProto, enc + "Slice", function (start, end) {
+      return this.toString(enc, start, end);
+    });
+    defMethod(bufferProto, enc + "Write",
+      function (string, offset, length) {
+        return this.write(String(string), offset, length, enc);
+      });
+  });
+  // 227: Buffer inspect/offset/parent/toLocaleString + statics.
+  defMethod(bufferProto, "inspect", function () {
+    return inspectHook(this);
+  });
+  defGetter(bufferProto, "offset", function () {
+    return this.byteOffset;
+  });
+  defGetter(bufferProto, "parent", function () {
+    return this.buffer;
+  });
+  defMethod(bufferProto, "toLocaleString", function () {
+    return this.toString();
+  });
+  Buffer.copyBytesFrom = function (view, offset, length) {
+    var bytes = toBytes(view, "Buffer.copyBytesFrom");
+    offset = offset === undefined ? 0
+      : clampIndex(toIntegerOrInfinity(offset), bytes.length);
+    var end = length === undefined ? bytes.length
+      : Math.min(bytes.length, offset + toIntegerOrInfinity(length));
+    return makeBuffer(bytes.slice(offset, Math.max(offset, end)));
+  };
+  Buffer.of = function () {
+    return makeBuffer([].slice.call(arguments));
+  };
+  bufferModule.copyBytesFrom = Buffer.copyBytesFrom;
+  bufferModule.of = Buffer.of;
+
+  // 228: legacy initMessageEvent / initCustomEvent.
+  defMethod(messageEvent.proto, "initMessageEvent",
+    function (type, bubbles, cancelable, data, origin,
+              lastEventId, source, ports) {
+      var b = brand(eventBrand, this,
+        "MessageEvent.prototype.initMessageEvent");
+      if (b.dispatching) return;
+      this.initEvent(type, bubbles, cancelable);
+      var m = brand(messageEvent.brand, this,
+        "MessageEvent.prototype.initMessageEvent");
+      m.data = data === undefined ? null : data;
+      m.origin = origin === undefined ? "" : String(origin);
+      m.lastEventId = lastEventId === undefined ? ""
+        : String(lastEventId);
+      m.source = source === undefined ? null : source;
+      m.ports = ports ? ports.slice() : [];
+    });
+  defMethod(customEvent.proto, "initCustomEvent",
+    function (type, bubbles, cancelable, detail) {
+      var b = brand(eventBrand, this,
+        "CustomEvent.prototype.initCustomEvent");
+      if (b.dispatching) return;
+      this.initEvent(type, bubbles, cancelable);
+      brand(customEvent.brand, this,
+        "CustomEvent.prototype.initCustomEvent").detail =
+        detail === undefined ? null : detail;
+    });
+
+  // 229: PerformanceMark/Measure/ResourceTiming own toJSON+fields.
+  [performanceMarkProto, performanceMeasureProto].forEach(
+    function (proto) {
+      defMethod(proto, "toJSON", function () {
+        var b = perfEntryBrand.get(this);
+        if (!b) throw new TypeError(
+          "PerformanceEntry: illegal invocation");
+        return { name: b.name, entryType: b.entryType,
+                 startTime: b.startTime, duration: b.duration,
+                 detail: b.detail === undefined ? null : b.detail };
+      });
+    });
+  ["name","entryType","startTime","duration",
+   "contentEncoding","contentType","deliveryType",
+   "finalResponseHeadersStart","firstInterimResponseStart",
+   "renderBlockingStatus"].forEach(function (prop) {
+    defGetter(perfResourceTimingProto, prop, function () {
+      var b = perfEntryBrand.get(this);
+      if (!b) throw new TypeError(
+        "PerformanceResourceTiming: illegal invocation");
+      if (b[prop] !== undefined) return b[prop];
+      return (prop === "contentEncoding" || prop === "contentType" ||
+              prop === "deliveryType" ||
+              prop === "renderBlockingStatus") ? "" : 0;
+    });
+  });
+  defMethod(perfResourceTimingProto, "toJSON", function () {
+    var b = perfEntryBrand.get(this);
+    if (!b) throw new TypeError(
+      "PerformanceResourceTiming: illegal invocation");
+    var out = {};
+    ["name","entryType","startTime","duration","initiatorType",
+     "nextHopProtocol","workerStart","redirectStart","redirectEnd",
+     "fetchStart","domainLookupStart","domainLookupEnd",
+     "connectStart","connectEnd","secureConnectionStart",
+     "requestStart","responseStart","responseEnd","transferSize",
+     "encodedBodySize","decodedBodySize","responseStatus",
+     "contentEncoding","contentType","deliveryType",
+     "finalResponseHeadersStart","firstInterimResponseStart",
+     "renderBlockingStatus"].forEach(function (k) {
+       out[k] = b[k] !== undefined ? b[k]
+         : (typeof this[k] === "string" ? "" : 0);
+     }, this);
+    return out;
+  });
+
+  // 230: performance.nodeTiming / timerify / markResourceTiming.
+  defGetter(performanceProto, "nodeTiming", function () {
+    brand(performanceBrand, this, "Performance.prototype.nodeTiming");
+    var entry = Object.create(performanceEntryProto);
+    perfEntryBrand.set(entry, {
+      name: "node", entryType: "node", startTime: 0,
+      duration: perfNow(), nodeStart: 0, v8Start: 0,
+      bootstrapComplete: 0, environment: 0, loopStart: -1,
+      loopExit: -1, idleTime: 0
+    });
+    ["nodeStart","v8Start","bootstrapComplete","environment",
+     "loopStart","loopExit","idleTime"].forEach(function (k) {
+       Object.defineProperty(entry, k, {
+         value: perfEntryBrand.get(entry)[k], enumerable: true
+       });
+     });
+    return entry;
+  });
+  defMethod(performanceProto, "timerify", function (fn, options) {
+    brand(performanceBrand, this, "Performance.prototype.timerify");
+    if (typeof fn !== "function")
+      throw invalidArgType("fn", "function", fn);
+    var name = options && options.name ? String(options.name)
+      : (fn.name || "anonymous");
+    return function () {
+      var start = perfNow();
+      try { return fn.apply(this, arguments); }
+      finally {
+        var entry = Object.create(performanceMeasureProto);
+        perfEntryBrand.set(entry, {
+          name: name, entryType: "measure", startTime: start,
+          duration: perfNow() - start, detail: null
+        });
+        perfNotify(entry);
+      }
+    };
+  });
+  defMethod(performanceProto, "markResourceTiming",
+    function (timingInfo, requestedUrl, initiatorType,
+              global, cacheMode, bodyInfo, responseStatus) {
+      brand(performanceBrand, this,
+        "Performance.prototype.markResourceTiming");
+      var entry = Object.create(perfResourceTimingProto);
+      perfEntryBrand.set(entry, {
+        name: String(requestedUrl || ""), entryType: "resource",
+        startTime: 0, duration: 0,
+        initiatorType: String(initiatorType || ""),
+        responseStatus: Number(responseStatus) || 0
+      });
+      perfEntries.push(entry);
+      perfNotify(entry);
+      return entry;
+    });
+
+  // 231: TextEncoder/DecoderStream own readable/writable.
+  [textEncoderStreamProto, textDecoderStreamProto].forEach(
+    function (proto) {
+      ["readable","writable"].forEach(function (prop) {
+        var desc = Object.getOwnPropertyDescriptor(
+          transformProto, prop);
+        if (desc && desc.get) defGetter(proto, prop, desc.get);
+      });
+    });
+
+  // 232: SubtleCrypto.supports + KEM shape (honest reject).
+  SubtleCrypto.supports = function (operation, algorithm) {
+    var ops = ["digest","sign","verify","encrypt","decrypt",
+      "generateKey","deriveKey","deriveBits","importKey",
+      "exportKey","wrapKey","unwrapKey"];
+    if (ops.indexOf(String(operation)) < 0) return false;
+    var name = typeof algorithm === "string" ? algorithm
+      : algorithm && algorithm.name;
+    if (!name) return false;
+    return ["SHA-1","SHA-256","SHA-384","SHA-512","AES-GCM",
+      "AES-CBC","AES-CTR","AES-KW","HMAC","HKDF","PBKDF2",
+      "ECDSA","ECDH","RSA-OAEP","RSASSA-PKCS1-v1_5","RSA-PSS",
+      "Ed25519","X25519"].indexOf(String(name)) >= 0;
+  };
+  ["encapsulateBits","encapsulateKey","decapsulateBits",
+   "decapsulateKey","getPublicKey"].forEach(function (name) {
+     defMethod(subtleProto, name, function () {
+       brand(subtleBrand, this, "SubtleCrypto.prototype." + name);
+       return Promise.reject(new TypeError(
+         name + ": key algorithm is not supported in tok-js"));
+     });
+   });
+
+  // 233: Request.attribute (Node legacy, undefined).
+  Object.defineProperty(requestProto, "attribute", {
+    value: undefined, writable: false, enumerable: true,
+    configurable: false
+  });
+
+  // 234: Map/WeakMap getOrInsert (Bun / TC39 upsert).
+  [Map, WeakMap].forEach(function (Ctor) {
+    defMethod(Ctor.prototype, "getOrInsert",
+      function (key, value) {
+        if (!this.has(key)) this.set(key, value);
+        return this.get(key);
+      });
+    defMethod(Ctor.prototype, "getOrInsertComputed",
+      function (key, callback) {
+        if (!this.has(key)) {
+          if (typeof callback !== "function")
+            throw new TypeError("callback is not a function");
+          this.set(key, callback(key));
+        }
+        return this.get(key);
+      });
+  });
+
+  // 235: Iterator chunks/windows/includes/join + concat/zip.
+  function iterSizeArg(v, name) {
+    var n = toIntegerOrInfinity(v);
+    if (n <= 0) throw new RangeError(name + " size must be > 0");
+    return n;
+  }
+  defMethod(iteratorProto, "chunks", function (size) {
+    size = iterSizeArg(size, "chunks");
+    var it = this;
+    return wrapIterator(function () {
+      var chunk = [];
+      while (chunk.length < size) {
+        var r = it.next();
+        if (r.done) break;
+        chunk.push(r.value);
+      }
+      return chunk.length ? { value: chunk, done: false }
+        : { value: undefined, done: true };
+    });
+  });
+  defMethod(iteratorProto, "windows", function (size) {
+    size = iterSizeArg(size, "windows");
+    var it = this, buf = [], started = false;
+    return wrapIterator(function () {
+      while (buf.length < size) {
+        var r = it.next();
+        if (r.done) return { value: undefined, done: true };
+        buf.push(r.value);
+      }
+      var out = buf.slice();
+      buf.shift();
+      return { value: out, done: false };
+    });
+  });
+  defMethod(iteratorProto, "includes", function (value) {
+    var r;
+    while (!(r = this.next()).done)
+      if (r.value === value ||
+          (r.value !== r.value && value !== value)) return true;
+    return false;
+  });
+  defMethod(iteratorProto, "join", function (separator) {
+    var sep = separator === undefined ? "," : String(separator);
+    var parts = [], r;
+    while (!(r = this.next()).done)
+      parts.push(r.value === null || r.value === undefined
+        ? "" : String(r.value));
+    return parts.join(sep);
+  });
+  defMethod(Iterator, "concat", function () {
+    var sources = [].slice.call(arguments);
+    var idx = 0, current = null;
+    return wrapIterator(function () {
+      while (true) {
+        if (!current) {
+          if (idx >= sources.length)
+            return { value: undefined, done: true };
+          current = Iterator.from(sources[idx++]);
+        }
+        var r = current.next();
+        if (!r.done) return r;
+        current = null;
+      }
+    });
+  });
+  function zipIterators(sources, keys) {
+    var its = sources.map(function (s) { return Iterator.from(s); });
+    return wrapIterator(function () {
+      var values = [], anyDone = false;
+      its.forEach(function (it) {
+        var r = it.next();
+        if (r.done) anyDone = true;
+        values.push(r.value);
+      });
+      if (anyDone) return { value: undefined, done: true };
+      if (keys) {
+        var obj = {};
+        keys.forEach(function (k, i) { obj[k] = values[i]; });
+        return { value: obj, done: false };
+      }
+      return { value: values, done: false };
+    });
+  }
+  defMethod(Iterator, "zip", function (sources) {
+    return zipIterators(Array.from(sources), null);
+  });
+  defMethod(Iterator, "zipKeyed", function (sources) {
+    var keys = Object.keys(sources);
+    return zipIterators(keys.map(function (k) {
+      return sources[k];
+    }), keys);
+  });
+
+  // 236: Headers/URLSearchParams/FormData Bun extensions.
+  defGetter(headersProto, "count", function () {
+    return brand(headersBrand, this, "Headers.prototype.count")
+      .list.length;
+  });
+  defMethod(headersProto, "getAll", function (name) {
+    name = String(name).toLowerCase();
+    if (name !== "set-cookie")
+      throw new TypeError('Only "set-cookie" is supported.');
+    return brand(headersBrand, this, "Headers.prototype.getAll")
+      .list.filter(function (p) { return p[0] === name; })
+      .map(function (p) { return p[1]; });
+  });
+  defMethod(headersProto, "toJSON", function () {
+    var out = {};
+    brand(headersBrand, this, "Headers.prototype.toJSON")
+      .list.forEach(function (p) { out[p[0]] = p[1]; });
+    return out;
+  });
+  defGetter(uspProto, "length", function () {
+    return uspList(this, "URLSearchParams.prototype.length").length;
+  });
+  defMethod(uspProto, "toJSON", function () {
+    var out = {};
+    uspList(this, "URLSearchParams.prototype.toJSON")
+      .forEach(function (p) { out[p[0]] = p[1]; });
+    return out;
+  });
+  defGetter(formDataProto, "length", function () {
+    return brand(formDataBrand, this, "FormData.prototype.length")
+      .list.length;
+  });
+  defMethod(formDataProto, "toJSON", function () {
+    var out = {};
+    brand(formDataBrand, this, "FormData.prototype.toJSON")
+      .list.forEach(function (p) { out[p[0]] = p[1]; });
+    return out;
+  });
+  FormData.from = function (input) {
+    var fd = new FormData();
+    if (input && typeof input === "object") {
+      if (formDataBrand.has(input)) {
+        formDataBrand.get(input).list.forEach(function (p) {
+          fd.append(p[0], p[1]);
+        });
+      } else if (typeof input[Symbol.iterator] === "function") {
+        for (var pair of input) fd.append(pair[0], pair[1]);
+      } else {
+        Object.keys(input).forEach(function (k) {
+          fd.append(k, input[k]);
+        });
+      }
+    }
+    return fd;
+  };
+
+  // 237: ReadableStream text/json/bytes/blob, reader readMany,
+  // Request/Response textStream.
+  function collectReadable(stream) {
+    var reader = stream.getReader();
+    var chunks = [];
+    function step() {
+      return reader.read().then(function (r) {
+        if (r.done) return chunks;
+        chunks.push(r.value);
+        return step();
+      });
+    }
+    return step().then(function () {
+      var bytes = [];
+      chunks.forEach(function (c) {
+        if (typeof c === "string") bytes = bytes.concat(utf8Encode(c));
+        else bytes = bytes.concat(toBytes(c, "stream chunk"));
+      });
+      return bytes;
+    });
+  }
+  defMethod(readableProto, "bytes", function () {
+    return collectReadable(this).then(function (bytes) {
+      return new Uint8ArrayCtor(bytes);
+    });
+  });
+  defMethod(readableProto, "text", function () {
+    return collectReadable(this).then(function (bytes) {
+      return utf8Decode(bytes, false, false, false).text;
+    });
+  });
+  defMethod(readableProto, "json", function () {
+    return this.text().then(function (t) { return JSON.parse(t); });
+  });
+  defMethod(readableProto, "blob", function () {
+    return collectReadable(this).then(function (bytes) {
+      return new Blob([bufferFromBytes(bytes)]);
+    });
+  });
+  defMethod(readableReaderProto, "readMany", function () {
+    var self = this;
+    return this.read().then(function (r) {
+      return r.done ? [] : [r];
+    });
+  });
+  [requestProto, responseProto].forEach(function (proto) {
+    defMethod(proto, "textStream", function () {
+      var body = this.body;
+      if (!body) return new ReadableStream({
+        start: function (c) { c.close(); }
+      });
+      return body.pipeThrough(new TextDecoderStream());
+    });
+  });
+
+  // 238: Event proto constants, fetch.preconnect, timingSafeEqual.
+  [["NONE",0],["CAPTURING_PHASE",1],["AT_TARGET",2],
+   ["BUBBLING_PHASE",3]].forEach(function (pair) {
+     Object.defineProperty(eventProto, pair[0], {
+       value: pair[1], writable: false, enumerable: true,
+       configurable: false
+     });
+   });
+  fetchFn.preconnect = function () {};
+  defMethod(cryptoProto, "timingSafeEqual", function (a, b) {
+    var ba = toBytes(a, "timingSafeEqual");
+    var bb = toBytes(b, "timingSafeEqual");
+    if (ba.length !== bb.length)
+      throw new RangeError(
+        "Input buffers must have the same byte length");
+    var diff = 0;
+    for (var i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
+    return diff === 0;
+  });
+  // DataView.BYTES_PER_ELEMENT (Bun), Error.appendStackTrace.
+  try {
+    Object.defineProperty(DataView, "BYTES_PER_ELEMENT",
+      { value: 1, writable: false, enumerable: false,
+        configurable: false });
+  } catch (e) {}
+  Object.defineProperty(Error, "appendStackTrace", {
+    value: function (error, frame) {
+      if (error && typeof error.stack === "string")
+        error.stack += "\n    at " + String(frame);
+    }, writable: true, enumerable: false, configurable: true
+  });
+
+  // 247-249: missing builtin modules.
+  // Internal aliases point at the real public modules.
+  nodeBuiltins._http_agent = { Agent: httpModule.Agent,
+    globalAgent: httpModule.globalAgent };
+  nodeBuiltins._http_client = { ClientRequest: httpModule.ClientRequest,
+    request: httpModule.request, get: httpModule.get };
+  nodeBuiltins._http_common = { methods: httpModule.METHODS,
+    STATUS_CODES: httpModule.STATUS_CODES };
+  nodeBuiltins._http_incoming = {
+    IncomingMessage: httpModule.IncomingMessage };
+  nodeBuiltins._http_outgoing = {
+    OutgoingMessage: httpModule.OutgoingMessage };
+  nodeBuiltins._http_server = { Server: httpModule.Server,
+    ServerResponse: httpModule.ServerResponse,
+    createServer: httpModule.createServer };
+  nodeBuiltins._stream_duplex = { Duplex: Duplex };
+  nodeBuiltins._stream_passthrough = { PassThrough: PassThrough };
+  nodeBuiltins._stream_readable = { Readable: Readable,
+    ReadableState: function () {}, from: Readable.from,
+    fromWeb: Readable.fromWeb, toWeb: Readable.toWeb,
+    wrap: function (s) { return s; }, _fromList: function () {} };
+  nodeBuiltins._stream_transform = { Transform: Transform };
+  nodeBuiltins._stream_wrap = { StreamWrap: function () {
+    throw notImplemented("_stream_wrap.StreamWrap"); } };
+  nodeBuiltins._stream_writable = { Writable: Writable,
+    WritableState: function () {} };
+  nodeBuiltins._tls_common = { DEFAULT_CIPHERS: "",
+    DEFAULT_MIN_VERSION: "TLSv1.2", DEFAULT_MAX_VERSION: "TLSv1.3" };
+  nodeBuiltins._tls_wrap = { TLSSocket: function () {
+    throw notImplemented("_tls_wrap.TLSSocket"); },
+    connect: tlsModule.connect, createServer: tlsModule.createServer };
+  // inspector/promises
+  function InspectorSession() {}
+  defMethod(InspectorSession.prototype, "post", function () {
+    return Promise.reject(notImplemented("inspector Session.post"));
+  });
+  defMethod(InspectorSession.prototype, "connect", function () {
+    throw notImplemented("inspector Session.connect");
+  });
+  defMethod(InspectorSession.prototype, "disconnect", function () {});
+  nodeBuiltins["inspector/promises"] = {
+    open: function () { throw notImplemented("inspector.open"); },
+    close: function () {}, url: function () { return undefined; },
+    waitForDebugger: function () {
+      throw notImplemented("inspector.waitForDebugger"); },
+    console: consoleObj, Session: InspectorSession,
+    Network: {}, NetworkResources: {}, DOMStorage: {}
+  };
+  inspectorModule.Session = InspectorSession;
+  // node:test/reporters: each is a reporter factory; ours
+  // returns an async-iterable-ish transform that passes
+  // through TAP-ish lines (honest subset).
+  function makeReporter(name) {
+    return function (source) {
+      var lines = [];
+      return (async function* () {
+        if (source && typeof source[Symbol.asyncIterator] ===
+            "function") {
+          for await (var event of source) {
+            if (event && event.type === "test:pass")
+              yield name === "tap"
+                ? "ok " + (event.data && event.data.name) + "\n"
+                : "pass " + (event.data && event.data.name) + "\n";
+            else if (event && event.type === "test:fail")
+              yield name === "tap"
+                ? "not ok " + (event.data && event.data.name) + "\n"
+                : "fail " + (event.data && event.data.name) + "\n";
+          }
+        }
+      })();
+    };
+  }
+  nodeBuiltins["test/reporters"] = {
+    dot: makeReporter("dot"), junit: makeReporter("junit"),
+    spec: makeReporter("spec"), tap: makeReporter("tap"),
+    lcov: makeReporter("lcov")
+  };
+  // node:sea (not a single-executable app: honest answers)
+  nodeBuiltins.sea = {
+    isSea: function () { return false; },
+    getAsset: function (key) {
+      throw new Error("getAsset: not a single executable application");
+    },
+    getRawAsset: function (key) {
+      throw new Error("getRawAsset: not a single executable application");
+    },
+    getAssetAsBlob: function (key) {
+      throw new Error("getAssetAsBlob: not a single executable application");
+    },
+    getAssetKeys: function () { return []; }
+  };
+  // node:sqlite subset: DatabaseSync with in-memory tables;
+  // a file path persists as JSON (NOT the SQLite file format,
+  // documented). SQL subset: CREATE/DROP TABLE, INSERT,
+  // SELECT with WHERE col = value / ORDER BY / LIMIT,
+  // UPDATE, DELETE. Parameters: ? positional.
+  function sqliteParseValue(token, params, state) {
+    token = token.trim();
+    if (token === "?") return params[state.i++];
+    if (/^'.*'$/.test(token))
+      return token.slice(1, -1).replace(/''/g, "'");
+    if (/^-?\d+$/.test(token)) return parseInt(token, 10);
+    if (/^-?\d*\.\d+$/.test(token)) return parseFloat(token);
+    if (/^null$/i.test(token)) return null;
+    if (/^true$/i.test(token)) return 1;
+    if (/^false$/i.test(token)) return 0;
+    return token;
+  }
+  function sqliteSplitList(text) {
+    var out = [], depth = 0, cur = "", inStr = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      if (inStr) {
+        cur += ch;
+        if (ch === "'") inStr = false;
+      } else if (ch === "'") { inStr = true; cur += ch; }
+      else if (ch === "(") { depth++; cur += ch; }
+      else if (ch === ")") { depth--; cur += ch; }
+      else if (ch === "," && depth === 0) {
+        out.push(cur); cur = "";
+      } else cur += ch;
+    }
+    if (cur.trim()) out.push(cur);
+    return out;
+  }
+  function DatabaseSync(path, options) {
+    requireNew(this, DatabaseSync, "DatabaseSync");
+    this._path = path === undefined ? ":memory:" : String(path);
+    this._tables = {};
+    this._open = true;
+    if (this._path !== ":memory:") {
+      var text = readTextFileInternal(this._path);
+      if (text) {
+        try { this._tables = JSON.parse(text); } catch (e) {
+          throw new Error("node:sqlite: " + this._path +
+            " is not a tok-js sqlite-subset database " +
+            "(real SQLite files are not supported)");
+        }
+      }
+    }
+  }
+  DatabaseSync.prototype._save = function () {
+    if (this._path === ":memory:") return;
+    fsModule.writeFileSync(this._path, JSON.stringify(this._tables));
+  };
+  DatabaseSync.prototype._table = function (name) {
+    var t = this._tables[name];
+    if (!t) throw new Error("no such table: " + name);
+    return t;
+  };
+  DatabaseSync.prototype._run = function (sql, params) {
+    if (!this._open) throw new Error("database is not open");
+    sql = String(sql).trim().replace(/;$/, "");
+    var state = { i: 0 };
+    var m;
+    if ((m = /^create table (?:if not exists )?(\w+)\s*\((.*)\)$/i
+        .exec(sql))) {
+      if (!this._tables[m[1]]) {
+        var cols = sqliteSplitList(m[2]).map(function (def) {
+          return def.trim().split(/\s+/)[0].replace(/["`[\]]/g, "");
+        }).filter(function (c) {
+          return !/^(primary|unique|check|foreign|constraint)$/i
+            .test(c);
+        });
+        this._tables[m[1]] = { columns: cols, rows: [],
+                               nextRowid: 1 };
+        this._save();
+      }
+      return { changes: 0, lastInsertRowid: 0, rows: [] };
+    }
+    if ((m = /^drop table (?:if exists )?(\w+)$/i.exec(sql))) {
+      delete this._tables[m[1]];
+      this._save();
+      return { changes: 0, lastInsertRowid: 0, rows: [] };
+    }
+    if ((m = /^insert into (\w+)\s*(?:\(([^)]*)\))?\s*values\s*\((.*)\)$/i
+        .exec(sql))) {
+      var table = this._table(m[1]);
+      var cols2 = m[2] ? sqliteSplitList(m[2]).map(function (c) {
+        return c.trim();
+      }) : table.columns;
+      var values = sqliteSplitList(m[3]).map(function (tok) {
+        return sqliteParseValue(tok, params, state);
+      });
+      var row = {};
+      table.columns.forEach(function (c) { row[c] = null; });
+      cols2.forEach(function (c, i) { row[c] = values[i]; });
+      row._rowid = table.nextRowid++;
+      table.rows.push(row);
+      this._save();
+      return { changes: 1, lastInsertRowid: row._rowid, rows: [] };
+    }
+    if ((m = /^select (.+?) from (\w+)(?:\s+where\s+(\w+)\s*=\s*(\?|'[^']*'|-?[\d.]+))?(?:\s+order by\s+(\w+)(\s+desc)?)?(?:\s+limit\s+(\d+))?$/i
+        .exec(sql))) {
+      var t2 = this._table(m[2]);
+      var rows = t2.rows.slice();
+      if (m[3]) {
+        var want = sqliteParseValue(m[4], params, state);
+        rows = rows.filter(function (r) { return r[m[3]] === want; });
+      }
+      if (m[5]) {
+        var key = m[5], desc = !!m[6];
+        rows.sort(function (a, b) {
+          return (a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0) *
+            (desc ? -1 : 1);
+        });
+      }
+      if (m[7]) rows = rows.slice(0, parseInt(m[7], 10));
+      var selectCols = m[1].trim() === "*"
+        ? t2.columns : sqliteSplitList(m[1]).map(function (c) {
+            return c.trim().split(/\s+(?:as\s+)?/i).pop();
+          });
+      var srcCols = m[1].trim() === "*"
+        ? t2.columns : sqliteSplitList(m[1]).map(function (c) {
+            return c.trim().split(/\s+/)[0];
+          });
+      return { changes: 0, lastInsertRowid: 0,
+        columns: selectCols,
+        rows: rows.map(function (r) {
+          var out = {};
+          selectCols.forEach(function (c, i) {
+            out[c] = r[srcCols[i]];
+          });
+          return out;
+        }) };
+    }
+    if ((m = /^update (\w+) set (.+?)(?:\s+where\s+(\w+)\s*=\s*(\?|'[^']*'|-?[\d.]+))?$/i
+        .exec(sql))) {
+      var t3 = this._table(m[1]);
+      var sets = sqliteSplitList(m[2]).map(function (part) {
+        var kv = part.split("=");
+        return [kv[0].trim(),
+                sqliteParseValue(kv.slice(1).join("="), params, state)];
+      });
+      var want3 = m[3] ? sqliteParseValue(m[4], params, state)
+        : undefined;
+      var changes = 0;
+      t3.rows.forEach(function (r) {
+        if (!m[3] || r[m[3]] === want3) {
+          sets.forEach(function (kv) { r[kv[0]] = kv[1]; });
+          changes++;
+        }
+      });
+      this._save();
+      return { changes: changes, lastInsertRowid: 0, rows: [] };
+    }
+    if ((m = /^delete from (\w+)(?:\s+where\s+(\w+)\s*=\s*(\?|'[^']*'|-?[\d.]+))?$/i
+        .exec(sql))) {
+      var t4 = this._table(m[1]);
+      var want4 = m[2] ? sqliteParseValue(m[3], params, state)
+        : undefined;
+      var before = t4.rows.length;
+      t4.rows = m[2] ? t4.rows.filter(function (r) {
+        return r[m[2]] !== want4;
+      }) : [];
+      this._save();
+      return { changes: before - t4.rows.length,
+               lastInsertRowid: 0, rows: [] };
+    }
+    if (/^(begin|commit|rollback|pragma|vacuum)/i.test(sql))
+      return { changes: 0, lastInsertRowid: 0, rows: [] };
+    throw new Error("node:sqlite subset: unsupported SQL: " + sql);
+  };
+  function SqliteStatement(db, sql) {
+    this._db = db; this._sql = sql; this._returnArrays = false;
+  }
+  SqliteStatement.prototype._exec = function (params) {
+    return this._db._run(this._sql, params);
+  };
+  SqliteStatement.prototype.run = function () {
+    var r = this._exec([].slice.call(arguments));
+    return { changes: r.changes,
+             lastInsertRowid: r.lastInsertRowid };
+  };
+  SqliteStatement.prototype.all = function () {
+    var r = this._exec([].slice.call(arguments));
+    if (!this._returnArrays) return r.rows;
+    return r.rows.map(function (row) {
+      return r.columns.map(function (c) { return row[c]; });
+    });
+  };
+  SqliteStatement.prototype.get = function () {
+    return this.all.apply(this, arguments)[0];
+  };
+  SqliteStatement.prototype.iterate = function () {
+    var rows = this.all.apply(this, arguments), i = 0;
+    return iteratorOf(function () {
+      return i < rows.length
+        ? { value: rows[i++], done: false }
+        : { value: undefined, done: true };
+    });
+  };
+  SqliteStatement.prototype.columns = function () {
+    var r = this._db._run(
+      /^select/i.test(this._sql.trim()) ? this._sql
+        : "select * from sqlite_master", []);
+    return (r.columns || []).map(function (name) {
+      return { name: name, column: name, table: null,
+               database: "main", type: null };
+    });
+  };
+  SqliteStatement.prototype.setReturnArrays = function (v) {
+    this._returnArrays = !!v;
+  };
+  SqliteStatement.prototype.setReadBigInts = function () {};
+  SqliteStatement.prototype.setAllowBareNamedParameters =
+    function () {};
+  SqliteStatement.prototype.setAllowUnknownNamedParameters =
+    function () {};
+  SqliteStatement.prototype.close = function () {};
+  DatabaseSync.prototype.prepare = function (sql) {
+    return new SqliteStatement(this, String(sql));
+  };
+  DatabaseSync.prototype.exec = function (sql) {
+    String(sql).split(";").forEach(function (part) {
+      if (part.trim()) this._run(part, []);
+    }, this);
+  };
+  DatabaseSync.prototype.close = function () { this._open = false; };
+  DatabaseSync.prototype.open = function () { this._open = true; };
+  DatabaseSync.prototype.function = function () {
+    throw notImplemented("node:sqlite DatabaseSync.function");
+  };
+  DatabaseSync.prototype.aggregate = function () {
+    throw notImplemented("node:sqlite DatabaseSync.aggregate");
+  };
+  DatabaseSync.prototype.createTagStore = function () {
+    throw notImplemented("node:sqlite createTagStore");
+  };
+  DatabaseSync.prototype.createSession = function () {
+    throw notImplemented("node:sqlite createSession");
+  };
+  DatabaseSync.prototype.applyChangeset = function () {
+    throw notImplemented("node:sqlite applyChangeset");
+  };
+  DatabaseSync.prototype.enableLoadExtension = function () {
+    throw notImplemented("node:sqlite enableLoadExtension");
+  };
+  DatabaseSync.prototype.loadExtension = function () {
+    throw notImplemented("node:sqlite loadExtension");
+  };
+  DatabaseSync.prototype.enableDefensive = function () {};
+  DatabaseSync.prototype.setAuthorizer = function () {};
+  DatabaseSync.prototype.serialize = function () {
+    return makeBuffer(stringToBytes(JSON.stringify(this._tables),
+                                    "utf8"));
+  };
+  DatabaseSync.prototype.deserialize = function (buffer) {
+    this._tables = JSON.parse(
+      bytesToString(toBytes(buffer, "deserialize"), "utf8"));
+  };
+  Object.defineProperty(DatabaseSync.prototype, "location", {
+    get: function () {
+      return this._path === ":memory:" ? null : this._path;
+    }, enumerable: true, configurable: true
+  });
+  nodeBuiltins.sqlite = { DatabaseSync: DatabaseSync,
+    StatementSync: SqliteStatement, constants: {} };
+
+  // Refresh builtin list to Node's exact names (node:-only
+  // modules listed prefixed; plain "test" is not a builtin).
+  function refreshBuiltinNames() {
+    var names = Object.keys(nodeBuiltins).filter(function (n) {
+      return ["test","sea","sqlite","test/reporters"].indexOf(n) < 0;
+    });
+    ["node:sea","node:sqlite","node:test",
+     "node:test/reporters"].forEach(function (n) {
+       if (names.indexOf(n) < 0) names.push(n);
+     });
+    names.sort();
+    builtinNames.length = 0;
+    names.forEach(function (n) { builtinNames.push(n); });
+    Module.builtinModules = builtinNames.slice();
+    moduleModule.builtinModules = builtinNames.slice();
+    ModuleExport.builtinModules = builtinNames.slice();
+  }
+  refreshBuiltinNames();

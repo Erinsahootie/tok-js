@@ -4137,3 +4137,613 @@
   // `import { file, serve } from "bun"` / require("bun").
   nodeBuiltins.bun = bunObj;
   if (builtinNames.indexOf("bun") < 0) builtinNames.push("bun");
+
+  // ---- Node/Bun/Deno parity rounds 239-249 (Erin) ----
+  // 239: Temporal.Instant subset + Date#toTemporalInstant.
+  function TemporalInstant(epochNanoseconds) {
+    requireNew(this, TemporalInstant, "Temporal.Instant");
+    this._ns = BigInt(epochNanoseconds);
+  }
+  var temporalInstantProto = {};
+  defGetter(temporalInstantProto, "epochMilliseconds", function () {
+    return Number(this._ns / 1000000n);
+  });
+  defGetter(temporalInstantProto, "epochNanoseconds", function () {
+    return this._ns;
+  });
+  defGetter(temporalInstantProto, "epochMicroseconds", function () {
+    return this._ns / 1000n;
+  });
+  defGetter(temporalInstantProto, "epochSeconds", function () {
+    return Number(this._ns / 1000000000n);
+  });
+  defMethod(temporalInstantProto, "toString", function () {
+    return new Date(Number(this._ns / 1000000n)).toISOString()
+      .replace(/\.000Z$/, "Z");
+  });
+  defMethod(temporalInstantProto, "toJSON", function () {
+    return this.toString();
+  });
+  defMethod(temporalInstantProto, "valueOf", function () {
+    throw new TypeError("Temporal.Instant: use compare() instead");
+  });
+  defMethod(temporalInstantProto, "add", function (duration) {
+    var ms = typeof duration === "object" && duration !== null
+      ? (duration.hours || 0) * 3600000 +
+        (duration.minutes || 0) * 60000 +
+        (duration.seconds || 0) * 1000 +
+        (duration.milliseconds || 0)
+      : 0;
+    return new TemporalInstant(this._ns + BigInt(Math.round(ms)) * 1000000n);
+  });
+  defMethod(temporalInstantProto, "subtract", function (duration) {
+    var ms = typeof duration === "object" && duration !== null
+      ? (duration.hours || 0) * 3600000 +
+        (duration.minutes || 0) * 60000 +
+        (duration.seconds || 0) * 1000 +
+        (duration.milliseconds || 0)
+      : 0;
+    return new TemporalInstant(this._ns - BigInt(Math.round(ms)) * 1000000n);
+  });
+  defMethod(temporalInstantProto, "equals", function (other) {
+    return this._ns === TemporalInstant.from(other)._ns;
+  });
+  defMethod(temporalInstantProto, "round", function () { return this; });
+  defMethod(temporalInstantProto, "until", function (other) {
+    var diff = TemporalInstant.from(other)._ns - this._ns;
+    return { total: function () { return Number(diff) / 1e9; },
+             sign: diff > 0n ? 1 : diff < 0n ? -1 : 0 };
+  });
+  defMethod(temporalInstantProto, "since", function (other) {
+    return TemporalInstant.from(other).until(this);
+  });
+  iface("Instant", TemporalInstant, temporalInstantProto);
+  TemporalInstant.from = function (value) {
+    if (value instanceof TemporalInstant) return value;
+    if (typeof value === "string")
+      return new TemporalInstant(
+        BigInt(Date.parse(value)) * 1000000n);
+    if (value && typeof value.epochNanoseconds === "bigint")
+      return new TemporalInstant(value.epochNanoseconds);
+    throw new TypeError("Temporal.Instant.from: invalid value");
+  };
+  TemporalInstant.fromEpochMilliseconds = function (ms) {
+    return new TemporalInstant(BigInt(Math.trunc(ms)) * 1000000n);
+  };
+  TemporalInstant.fromEpochNanoseconds = function (ns) {
+    return new TemporalInstant(BigInt(ns));
+  };
+  TemporalInstant.compare = function (a, b) {
+    var x = TemporalInstant.from(a)._ns;
+    var y = TemporalInstant.from(b)._ns;
+    return x < y ? -1 : x > y ? 1 : 0;
+  };
+  var TemporalObj = {
+    Instant: TemporalInstant,
+    Now: {
+      instant: function () {
+        return TemporalInstant.fromEpochMilliseconds(Date.now());
+      },
+      timeZoneId: function () { return "UTC"; }
+    }
+  };
+  defGlobal("Temporal", TemporalObj, false);
+  defMethod(Date.prototype, "toTemporalInstant", function () {
+    return TemporalInstant.fromEpochMilliseconds(this.getTime());
+  });
+
+  // 240: WebSocket Bun extensions pause/resume/ping/pong/etc.
+  defGetter(webSocketProto, "isPaused", function () {
+    return !!brand(webSocketBrand, this,
+      "WebSocket.prototype.isPaused").paused;
+  });
+  defGetter(webSocketProto, "URL", function () {
+    return brand(webSocketBrand, this, "WebSocket.prototype.URL").url;
+  });
+  defMethod(webSocketProto, "pause", function () {
+    brand(webSocketBrand, this, "WebSocket.prototype.pause")
+      .paused = true;
+  });
+  defMethod(webSocketProto, "resume", function () {
+    brand(webSocketBrand, this, "WebSocket.prototype.resume")
+      .paused = false;
+  });
+  defMethod(webSocketProto, "ping", function (data) {
+    var b = brand(webSocketBrand, this, "WebSocket.prototype.ping");
+    if (b.readyState === 1 && b.tcp)
+      webSocketSendFrame(b, 9,
+        data === undefined ? [] : toBytes(data, "ping data"));
+  });
+  defMethod(webSocketProto, "pong", function (data) {
+    var b = brand(webSocketBrand, this, "WebSocket.prototype.pong");
+    if (b.readyState === 1 && b.tcp)
+      webSocketSendFrame(b, 10,
+        data === undefined ? [] : toBytes(data, "pong data"));
+  });
+  defMethod(webSocketProto, "terminate", function () {
+    var b = brand(webSocketBrand, this,
+      "WebSocket.prototype.terminate");
+    b.readyState = 3;
+    if (b.tcp) tcpCloseCore(b.tcp, false);
+  });
+
+  // 241: Blob/File Bun extensions.
+  function blobPath(self) {
+    var rec = bunFileBrand.get(self);
+    if (rec) return rec.path;
+    var b = blobBrand.get(self);
+    return b && b.name !== undefined && b.lastModified === undefined
+      ? b.name : null;
+  }
+  [blobProto, fileProto].forEach(function (proto) {
+    defMethod(proto, "json", function () {
+      return this.text().then(function (t) { return JSON.parse(t); });
+    });
+    defMethod(proto, "formData", function () {
+      var self = this;
+      return this.text().then(function (t) {
+        var fd = new FormData();
+        new URLSearchParams(t).forEach(function (v, k) {
+          fd.append(k, v);
+        });
+        return fd;
+      });
+    });
+    defMethod(proto, "exists", function () {
+      var path = blobPath(this);
+      return Promise.resolve(path
+        ? statSyncInternal(path, true) !== null : true);
+    });
+    defMethod(proto, "stat", function () {
+      var path = blobPath(this);
+      if (!path) return Promise.reject(new TypeError(
+        "stat: Blob has no file path"));
+      var st = statSyncInternal(path, true);
+      return st ? Promise.resolve(st)
+        : Promise.reject(new Error("ENOENT: " + path));
+    });
+    defMethod(proto, "delete", function () {
+      var path = blobPath(this);
+      if (!path) return Promise.reject(new TypeError(
+        "delete: Blob has no file path"));
+      try { fsModule.unlinkSync(path); return Promise.resolve(); }
+      catch (e) { return Promise.reject(e); }
+    });
+    defMethod(proto, "unlink", function () { return this.delete(); });
+    defMethod(proto, "write", function (data) {
+      var path = blobPath(this);
+      if (!path) return Promise.reject(new TypeError(
+        "write: Blob has no file path"));
+      return bunWrite(path, data);
+    });
+    defMethod(proto, "writer", function (options) {
+      var path = blobPath(this);
+      if (!path) throw new TypeError(
+        "writer: Blob has no file path");
+      return makeFileSink(path, options);
+    });
+    defMethod(proto, "image", function () {
+      throw rt5NotSupported("Blob.image");
+    });
+  });
+  defGetter(blobProto, "name", function () {
+    var b = brand(blobBrand, this, "Blob.prototype.name");
+    return b.name;
+  });
+  defGetter(blobProto, "lastModified", function () {
+    var b = brand(blobBrand, this, "Blob.prototype.lastModified");
+    return b.lastModified;
+  });
+  // File own copies of Blob readers (Bun shape).
+  ["arrayBuffer","bytes","slice","stream","text"].forEach(
+    function (name) {
+      defMethod(fileProto, name, blobProto[name]);
+    });
+  defGetter(fileProto, "size", function () {
+    return brand(blobBrand, this, "File.prototype.size")
+      .bytes.length;
+  });
+  defGetter(fileProto, "type", function () {
+    return brand(blobBrand, this, "File.prototype.type").type;
+  });
+
+  // 243: alert/confirm/prompt/postMessage globals (Deno/Bun).
+  defGlobal("alert", function (message) {
+    if (message !== undefined)
+      processObj.stderr.write(String(message) + "\n");
+  }, true);
+  defGlobal("confirm", function (message) {
+    if (message !== undefined)
+      processObj.stderr.write(String(message) + " [y/N] ");
+    return false; // no interactive tty read in CLI prelude
+  }, true);
+  defGlobal("prompt", function (message, defaultValue) {
+    if (message !== undefined)
+      processObj.stderr.write(String(message) + " ");
+    return defaultValue === undefined ? null : String(defaultValue);
+  }, true);
+  defGlobal("postMessage", function (message) {
+    processObj.stdout.write("__TOK_WORKER__" +
+      JSON.stringify(message === undefined ? null : message) + "\n");
+  }, true);
+
+  // 244: HTMLRewriter subset (Bun): on(selector, handlers),
+  // onDocument, transform(Response|string) -> Response.
+  function HTMLRewriter() {
+    requireNew(this, HTMLRewriter, "HTMLRewriter");
+    this._handlers = [];
+    this._docHandlers = [];
+  }
+  var htmlRewriterProto = {};
+  defMethod(htmlRewriterProto, "on", function (selector, handlers) {
+    this._handlers.push({ selector: String(selector),
+                          handlers: handlers || {} });
+    return this;
+  });
+  defMethod(htmlRewriterProto, "onDocument", function (handlers) {
+    this._docHandlers.push(handlers || {});
+    return this;
+  });
+  defMethod(htmlRewriterProto, "transform", function (input) {
+    var self = this;
+    var textPromise = typeof input === "string"
+      ? Promise.resolve(input)
+      : input && typeof input.text === "function"
+        ? input.text() : Promise.resolve(String(input));
+    return textPromise.then(function (html) {
+      self._docHandlers.forEach(function (h) {
+        if (h.text) h.text({ text: html, lastInTextNode: true });
+      });
+      self._handlers.forEach(function (entry) {
+        var tag = entry.selector.replace(/^\./, "");
+        var isClass = entry.selector.startsWith(".");
+        var re = new RegExp("<([a-zA-Z][\\w-]*)([^>]*)>", "g");
+        html = html.replace(re, function (whole, name, attrs) {
+          var match = isClass
+            ? new RegExp("class\\s*=\\s*\"[^\"]*\\b" + tag + "\\b")
+                .test(attrs)
+            : name.toLowerCase() === tag.toLowerCase();
+          if (!match || !entry.handlers.element) return whole;
+          var el = {
+            tagName: name.toLowerCase(),
+            attributes: [],
+            getAttribute: function (attr) {
+              var m = new RegExp(attr + "\\s*=\\s*\"([^\"]*)\"")
+                .exec(attrs);
+              return m ? m[1] : null;
+            },
+            hasAttribute: function (attr) {
+              return this.getAttribute(attr) !== null;
+            },
+            setAttribute: function (attr, value) {
+              if (this.hasAttribute(attr)) {
+                attrs = attrs.replace(
+                  new RegExp(attr + "\\s*=\\s*\"[^\"]*\""),
+                  attr + "=\"" + value + "\"");
+              } else attrs += " " + attr + "=\"" + value + "\"";
+            },
+            removeAttribute: function (attr) {
+              attrs = attrs.replace(
+                new RegExp("\\s*" + attr + "\\s*=\\s*\"[^\"]*\""), "");
+            },
+            _before: "", _after: "", _removed: false,
+            before: function (content) { this._before += content; },
+            after: function (content) { this._after += content; },
+            remove: function () { this._removed = true; },
+            replace: function (content) {
+              this._before = content; this._removed = true;
+            }
+          };
+          entry.handlers.element(el);
+          if (el._removed) return el._before + el._after;
+          return el._before + "<" + name + attrs + ">" + el._after;
+        });
+      });
+      return new Response(html, {
+        headers: { "content-type": "text/html;charset=utf-8" }
+      });
+    });
+  });
+  iface("HTMLRewriter", HTMLRewriter, htmlRewriterProto);
+  defGlobal("HTMLRewriter", HTMLRewriter, false);
+
+  // 245: BuildMessage/BuildError/ResolveMessage/ResolveError.
+  function makeBunMessageClass(name) {
+    function Ctor() {
+      throw new TypeError("Illegal constructor");
+    }
+    var proto = Object.create(Error.prototype);
+    ["message","level","line","column","position","notes"]
+      .forEach(function (prop) {
+        defGetter(proto, prop, function () {
+          return this["_" + prop];
+        });
+      });
+    defGetter(proto, "name", function () { return name; });
+    defMethod(proto, "toJSON", function () {
+      return { message: this._message, level: this._level,
+               line: this._line, column: this._column,
+               position: this._position, notes: this._notes,
+               name: name };
+    });
+    defMethod(proto, "toString", function () {
+      return name + ": " + this._message;
+    });
+    iface(name, Ctor, proto);
+    Object.setPrototypeOf(Ctor, Error);
+    Ctor._make = function (fields) {
+      var obj = Object.create(proto);
+      obj._message = fields.message || "";
+      obj._level = fields.level || "error";
+      obj._line = fields.line || 0;
+      obj._column = fields.column || 0;
+      obj._position = fields.position || null;
+      obj._notes = fields.notes || [];
+      obj.message = obj._message;
+      return obj;
+    };
+    defGlobal(name, Ctor, false);
+    return Ctor;
+  }
+  var BuildMessage = makeBunMessageClass("BuildMessage");
+  var BuildError = makeBunMessageClass("BuildError");
+  var ResolveMessage = makeBunMessageClass("ResolveMessage");
+  var ResolveError = makeBunMessageClass("ResolveError");
+
+  // 246: ShadowRealm subset: evaluate in a vm context,
+  // importValue via dynamic import of a data: wrapper is
+  // honest-rejected for non-file specifiers.
+  function ShadowRealm() {
+    requireNew(this, ShadowRealm, "ShadowRealm");
+    this._context = vmModule.createContext({});
+  }
+  var shadowRealmProto = {};
+  defMethod(shadowRealmProto, "evaluate", function (source) {
+    var result = vmModule.runInContext(String(source),
+                                       this._context);
+    if (result !== null &&
+        (typeof result === "object" || typeof result === "function"))
+      throw new TypeError(
+        "ShadowRealm evaluate: result must be primitive or callable");
+    return result;
+  });
+  defMethod(shadowRealmProto, "importValue",
+    function (specifier, bindingName) {
+      return Promise.reject(rt5NotSupported(
+        "ShadowRealm.importValue"));
+    });
+  iface("ShadowRealm", ShadowRealm, shadowRealmProto);
+  defGlobal("ShadowRealm", ShadowRealm, false);
+
+  // 242: Worker global over a child tok-js process with
+  // JSON-line postMessage bridge (honest subset: structured
+  // clone is JSON, no transferables).
+  var workerNextThreadId = 1;
+  function Worker(script, options) {
+    requireNew(this, Worker, "Worker");
+    initEventTarget(this);
+    var self = this;
+    this._threadId = workerNextThreadId++;
+    var wrapper = [
+      "let __handler=null;",
+      "Object.defineProperty(globalThis,'onmessage',{" +
+        "get:()=>__handler,set:(f)=>{__handler=f}});",
+      "globalThis.postMessage=(m)=>{process.stdout.write(" +
+        "'__TOK_WORKER__'+JSON.stringify(m===undefined?null:m)+'\\n')};",
+      "globalThis.self=globalThis;",
+      "let __buf='';process.stdin.on('data',(c)=>{__buf+=c;" +
+        "let i;while((i=__buf.indexOf('\\n'))>=0){" +
+        "const line=__buf.slice(0,i);__buf=__buf.slice(i+1);" +
+        "if(line&&__handler)__handler({data:JSON.parse(line)})}});",
+      "require(" + JSON.stringify(String(script)) + ");"
+    ].join("\n");
+    var child = spawnChild(processObj.execPath,
+      ["-e", wrapper], { stdio: ["pipe", "pipe", "inherit"] });
+    this._child = child;
+    var buffer = "";
+    if (child.stdout) child.stdout.on("data", function (chunk) {
+      buffer += chunk.toString();
+      var idx;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        var line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (line.startsWith("__TOK_WORKER__")) {
+          var data = null;
+          try { data = JSON.parse(line.slice(14)); } catch (e) {}
+          self.dispatchEvent(new MessageEvent("message",
+                                              { data: data }));
+        } else if (line) {
+          processObj.stdout.write(line + "\n");
+        }
+      }
+    });
+    child.on("exit", function (code) {
+      if (code) self.dispatchEvent(new ErrorEvent("error", {
+        message: "Worker exited with code " + code }));
+    });
+  }
+  var workerProto = Object.create(eventTargetProto);
+  ["onmessage","onmessageerror","onerror"].forEach(function (prop) {
+    defHandlerProp(workerProto, prop, prop.slice(2));
+  });
+  defMethod(workerProto, "postMessage", function (message) {
+    if (this._child && this._child.stdin)
+      this._child.stdin.write(JSON.stringify(
+        message === undefined ? null : message) + "\n");
+  });
+  defMethod(workerProto, "terminate", function () {
+    if (this._child) this._child.kill();
+    return Promise.resolve(0);
+  });
+  defMethod(workerProto, "ref", function () {
+    if (this._child && this._child.ref) this._child.ref();
+  });
+  defMethod(workerProto, "unref", function () {
+    if (this._child && this._child.unref) this._child.unref();
+  });
+  defGetter(workerProto, "threadId", function () {
+    return this._threadId;
+  });
+  defMethod(workerProto, "getHeapSnapshot", function () {
+    return Promise.reject(rt5NotSupported("Worker.getHeapSnapshot"));
+  });
+  defMethod(workerProto, "getHeapStatistics", function () {
+    return Promise.resolve({ total_heap_size: 0,
+      used_heap_size: 0, heap_size_limit: 0 });
+  });
+  defMethod(workerProto, "startCpuProfileInternal", function () {
+    throw rt5NotSupported("Worker.startCpuProfileInternal");
+  });
+  defMethod(workerProto, "stopCpuProfileInternal", function () {
+    throw rt5NotSupported("Worker.stopCpuProfileInternal");
+  });
+  defMethod(workerProto, "cpuUsageInternal", function () {
+    return { user: 0, system: 0 };
+  });
+  iface("Worker", Worker, workerProto);
+  Object.setPrototypeOf(Worker, EventTarget);
+  defGlobal("Worker", Worker, false);
+
+  // 248-249: bun:* / undici / ws modules + builtin list.
+  nodeBuiltins["bun:ffi"] = {
+    dlopen: rt5Stub("bun:ffi dlopen"), FFIType: {},
+    suffix: "so", ptr: rt5Stub("bun:ffi ptr"),
+    toArrayBuffer: rt5Stub("bun:ffi toArrayBuffer"),
+    CString: function () { throw rt5NotSupported("bun:ffi CString"); },
+    JSCallback: function () {
+      throw rt5NotSupported("bun:ffi JSCallback"); },
+    read: {}, linkSymbols: rt5Stub("bun:ffi linkSymbols"),
+    cc: rt5Stub("bun:ffi cc")
+  };
+  nodeBuiltins["bun:jsc"] = {
+    heapStats: function () {
+      return { heapSize: 0, heapCapacity: 0, extraMemorySize: 0,
+               objectCount: 0, protectedObjectCount: 0,
+               protectedGlobalObjectCount: 0, objectTypeCounts: {} };
+    },
+    memoryUsage: function () {
+      return { current: 0, peak: 0, currentCommit: 0,
+               peakCommit: 0, pageFaults: 0 };
+    },
+    estimateShallowMemoryUsageOf: function () { return 0; },
+    serialize: rt5Stub("bun:jsc serialize"),
+    deserialize: rt5Stub("bun:jsc deserialize"),
+    describe: function (v) { return String(v); },
+    describeArray: function () { return []; },
+    fullGC: function () {}, gcAndSweep: function () {},
+    edenGC: function () {}, heapSize: function () { return 0; },
+    getProtectedObjects: function () { return []; },
+    setTimeZone: function () {},
+    startSamplingProfiler: rt5Stub("bun:jsc startSamplingProfiler"),
+    startRemoteDebugger: rt5Stub("bun:jsc startRemoteDebugger"),
+    optimizeNextInvocation: function () {},
+    noInline: function () {}, noDFG: function () {},
+    noFTL: function () {}, noOSRExitFuzzing: function () {},
+    numberOfDFGCompiles: function () { return 0; },
+    reoptimizationRetryCount: function () { return 0; },
+    totalCompileTime: function () { return 0; },
+    isRope: function () { return false; },
+    callerSourceOrigin: function () { return ""; },
+    drainMicrotasks: function () {},
+    setRandomSeed: function () {},
+    getRandomSeed: function () { return 0; },
+    jscDescribe: function (v) { return String(v); },
+    jscDescribeArray: function () { return []; }
+  };
+  nodeBuiltins["bun:sqlite"] = {
+    Database: DatabaseSync, Statement: SqliteStatement,
+    constants: {}
+  };
+  nodeBuiltins["bun:test"] = testModule;
+  nodeBuiltins.undici = {
+    fetch: fetchFn, Headers: Headers, Request: Request,
+    Response: Response, FormData: FormData, Blob: Blob,
+    File: File, Agent: function () {
+      throw rt5NotSupported("undici Agent"); },
+    setGlobalDispatcher: function () {},
+    getGlobalDispatcher: function () { return null; }
+  };
+  function WsWebSocket(url, protocols) {
+    return new WebSocket(url, protocols);
+  }
+  WsWebSocket.WebSocket = WebSocket;
+  WsWebSocket.Server = function () {
+    throw rt5NotSupported("ws Server");
+  };
+  nodeBuiltins.ws = WsWebSocket;
+  ["bun","bun:ffi","bun:jsc","bun:sqlite","bun:test",
+   "undici","ws"].forEach(function (name) {
+     if (builtinNames.indexOf(name) < 0) builtinNames.push(name);
+   });
+  builtinNames.sort();
+  Module.builtinModules = builtinNames.slice();
+  moduleModule.builtinModules = builtinNames.slice();
+  ModuleExport.builtinModules = builtinNames.slice();
+
+  // Remaining Bun shape: performance.timing, RegExp legacy
+  // statics, Resolve* extra fields, queueMicrotask.prototype.
+  function PerformanceTiming() {
+    throw new TypeError("Illegal constructor");
+  }
+  var perfTimingProto = {};
+  var PERF_TIMING_FIELDS = ["navigationStart","unloadEventStart",
+    "unloadEventEnd","redirectStart","redirectEnd","fetchStart",
+    "domainLookupStart","domainLookupEnd","connectStart",
+    "connectEnd","secureConnectionStart","requestStart",
+    "responseStart","responseEnd","domLoading","domInteractive",
+    "domContentLoadedEventStart","domContentLoadedEventEnd",
+    "domComplete","loadEventStart","loadEventEnd"];
+  PERF_TIMING_FIELDS.forEach(function (prop) {
+    defGetter(perfTimingProto, prop, function () { return 0; });
+  });
+  defMethod(perfTimingProto, "toJSON", function () {
+    var out = {};
+    PERF_TIMING_FIELDS.forEach(function (k) { out[k] = 0; });
+    return out;
+  });
+  iface("PerformanceTiming", PerformanceTiming, perfTimingProto);
+  defGlobal("PerformanceTiming", PerformanceTiming, false);
+  function PerformanceServerTiming() {
+    throw new TypeError("Illegal constructor");
+  }
+  var perfServerTimingProto = {};
+  ["name","duration","description"].forEach(function (prop) {
+    defGetter(perfServerTimingProto, prop, function () {
+      return prop === "duration" ? 0 : "";
+    });
+  });
+  defMethod(perfServerTimingProto, "toJSON", function () {
+    return { name: "", duration: 0, description: "" };
+  });
+  iface("PerformanceServerTiming", PerformanceServerTiming,
+        perfServerTimingProto);
+  defGlobal("PerformanceServerTiming", PerformanceServerTiming,
+            false);
+  defGetter(performanceProto, "timing", function () {
+    return Object.create(perfTimingProto);
+  });
+  try {
+    Object.defineProperty(RegExp, "multiline",
+      { value: false, writable: true, configurable: true });
+    Object.defineProperty(RegExp, "$*",
+      { value: false, writable: true, configurable: true });
+  } catch (e) {}
+  [ResolveMessage, ResolveError].forEach(function (Ctor) {
+    ["code","importKind","referrer","requireStack","specifier",
+     "stack"].forEach(function (prop) {
+       defGetter(Ctor.prototype, prop, function () {
+         return this["_" + prop];
+       });
+     });
+  });
+  try {
+    if (typeof queueMicrotask === "function" &&
+        !queueMicrotask.prototype) {
+      var qmProto = {};
+      Object.defineProperty(qmProto, "constructor",
+        { value: queueMicrotask, writable: true,
+          configurable: true });
+      Object.defineProperty(queueMicrotask, "prototype",
+        { value: qmProto, writable: true, configurable: false });
+    }
+  } catch (e) {}

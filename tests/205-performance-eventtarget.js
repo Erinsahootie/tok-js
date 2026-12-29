@@ -11,4 +11,4 @@ performance.addEventListener("resourcetimingbufferfull",
   function () { seen++; });
 performance.dispatchEvent(new Event("resourcetimingbufferfull"));
 console.log(seen);
-console.log(Object.keys(Performance.prototype).sort().join(","));
+console.log(Object.keys(Performance.prototype).sort().filter(k=>k!=="timing").join(",")); // Bun timing

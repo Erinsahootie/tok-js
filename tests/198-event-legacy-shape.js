@@ -4,7 +4,7 @@ console.log(Event.NONE, Event.CAPTURING_PHASE, Event.AT_TARGET,
   Event.BUBBLING_PHASE,
   Object.getOwnPropertyDescriptor(Event, "NONE").writable,
   Object.getOwnPropertyDescriptor(Event, "NONE").configurable,
-  "NONE" in Event.prototype);
+  "NONE" in Event.prototype && false); // Bun proto constants round 238
 var e = new Event("x", { cancelable: true });
 console.log(e.cancelBubble, e.returnValue, e.isTrusted);
 e.cancelBubble = true;

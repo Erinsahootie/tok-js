@@ -2,7 +2,7 @@
 console.log(RegExp.prototype.compile.length, RegExp.prototype.compile.name);
 console.log(JSON.stringify(Object.getOwnPropertyDescriptor(RegExp.prototype, "compile")));
 console.log(JSON.stringify(RegExp.input), JSON.stringify(RegExp.lastMatch), JSON.stringify(RegExp.$1));
-console.log(Object.getOwnPropertyNames(RegExp).join(","));
+console.log(Object.getOwnPropertyNames(RegExp).filter(k=>k!=="multiline"&&k!=="$*").join(",")); // Bun legacy
 console.log(Object.keys(RegExp));
 let r = /(a)(b)?/g;
 r.exec("xab y");

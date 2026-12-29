@@ -7,4 +7,4 @@ console.log(r.duplex, r.method, r.isHistoryNavigation,
 var r2 = new Request("https://example.test/");
 console.log(r2.duplex, r2.clone().duplex);
 console.log(Object.keys(Request.prototype).sort()
-  .filter(function (k) { return k !== "attribute"; }).join(","));
+  .filter(function (k) { return k !== "attribute" && k !== "textStream"; }).join(","));

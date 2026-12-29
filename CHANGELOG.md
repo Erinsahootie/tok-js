@@ -6,6 +6,48 @@ Tok family version, recorded in `VERSION`.
 
 ## Unreleased
 
+Node/Bun/Deno parity rounds 225-249 (tests 225-249),
+most-used first. Audit after:
+zero missing global prototype/static members vs Node 24
+and vs Bun 1.4.4 (own-property audit), zero missing
+builtin modules vs either (79 listed: Node 72 + bun,
+bun:ffi, bun:jsc, bun:sqlite, bun:test, undici, ws).
+
+- Buffer: Uint/BigUint aliases, encoding slice/write
+  family, inspect/offset/parent/toLocaleString,
+  copyBytesFrom/of (225-227).
+- Legacy initMessageEvent/initCustomEvent (Bun/spec
+  behaviour; Node's is a no-op), PerformanceMark/Measure/
+  ResourceTiming own toJSON + fields, performance
+  nodeTiming/timerify/markResourceTiming, TextEncoder/
+  DecoderStream own readable/writable, SubtleCrypto
+  .supports + KEM shape (honest TypeError), Request
+  .attribute (228-233).
+- Map/WeakMap getOrInsert/getOrInsertComputed, Iterator
+  chunks/windows/includes/join + concat/zip/zipKeyed,
+  Headers count/getAll/toJSON, URLSearchParams/FormData
+  length/toJSON + FormData.from, ReadableStream
+  text/json/bytes/blob + reader readMany, Request/Response
+  textStream, Event prototype constants, fetch.preconnect,
+  crypto.timingSafeEqual (234-238).
+- Temporal.Instant subset + Date#toTemporalInstant (not
+  full Temporal), WebSocket pause/resume/ping/pong/
+  terminate/isPaused/URL, Blob/File Bun extensions
+  (json/formData/exists/stat/delete/write/writer),
+  Worker global over a child process with JSON-line
+  postMessage (no transferables), alert/confirm/prompt/
+  postMessage, HTMLRewriter subset, Build/Resolve
+  Message/Error shape, ShadowRealm evaluate subset
+  (239-246).
+- Modules: internal _http/_stream/_tls aliases,
+  inspector/promises, node:test/reporters, node:sea
+  (honest isSea false), node:sqlite DatabaseSync subset
+  (CREATE/INSERT/SELECT/UPDATE/DELETE, ? params; file
+  persistence is JSON, NOT the SQLite file format),
+  bun:ffi/bun:jsc honest stubs, bun:sqlite, bun:test,
+  undici, ws (247-249). builtinModules now lists Node's
+  exact names plus the Bun set.
+
 Intl big round (tests 219-224).
 
 - `Intl` namespace in new `runtime/intl.js`, spliced into
