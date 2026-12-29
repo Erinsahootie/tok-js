@@ -6476,6 +6476,7 @@ kwExport := 0
 kwFrom := 0
 kwAs := 0
 kwMeta := 0
+kwUsing := 0
 fn initKw() !io {
   kwVar = internLit("var"); kwLet = internLit("let"); kwConst = internLit("const")
   kwFunction = internLit("function"); kwReturn = internLit("return")
@@ -6494,7 +6495,7 @@ fn initKw() !io {
   kwFinally = internLit("finally")
   kwImport = internLit("import"); kwExport = internLit("export")
   kwFrom = internLit("from"); kwAs = internLit("as")
-  kwMeta = internLit("meta")
+  kwMeta = internLit("meta"); kwUsing = internLit("using")
 }
 fn cur() -> i64 { ret tKind[tp] }
 fn curVal() -> i64 { ret tVal[tp] }
@@ -6672,6 +6673,7 @@ fn fnKindOf(code:i64) -> i64 {
 // Property names stay legal everywhere (not checked here).
 patLexical := 0
 pSingleStmt := 0
+pNoUsing := 0 // direct switch-case statements ban using decls
 fn isAlwaysReserved(name:i64) -> bool !io {
   ret name == kwBreak || name == kwCase || name == kwCatch ||
     name == kwClass || name == kwConst || name == kwContinue ||
@@ -7943,7 +7945,12 @@ fn parseClassExpr() -> i64 !io {
       if superE >= 0 {
         pSuperName = superName; pSuperStatic = 1
       } else { pSuperName = 0 }
+      // A static block is neither async nor a generator,
+      // whatever encloses the class: await/yield (and so
+      // `await using`) inside it are syntax errors.
+      pPushCtx(0, 0)
       blk := parseBlock()
+      pPopCtx()
       pSuperName = saveSuper; pSuperStatic = saveStatic
       f := node(19); nB[f] = blk
       mem := node(15); nA[mem] = f; nStr[mem] = internLit("call")
@@ -8359,18 +8366,59 @@ fn mkCall2(fname:i64, a:i64, b:i64) -> i64 !io {
 
 fn parseBlock() -> i64 !io {
   expect(123, "{")
+  saveNoUsing := pNoUsing; pNoUsing = 0
   head := -1
   for cur() != 125 && cur() != 0 {
     s := parseStmt()
     if s >= 0 { head = listAppend(head, s) }
   }
+  pNoUsing = saveNoUsing
   expect(125, "}")
   nd := node(30); nA[nd] = head;
   ret nd
 }
+// `using` / `await using` declaration lookahead: the keyword
+// is not reserved, so a declaration is only recognised when a
+// binding identifier follows on the same line (no
+// LineTerminator after `using`, nor between `await` and
+// `using`). `using = 5`, `using()`, `using.x`, a label, and
+// `using` at end of line stay ordinary identifier uses.
+// atUsingDeclAt(off): tokens at tp+off are `using` <ident>.
+// atAwaitUsingDecl(): `await using <ident>`, all same line.
+fn atUsingDeclAt(off:i64) -> bool {
+  ret tKind[tp + off] == 3 && tVal[tp + off] == kwUsing &&
+    tKind[tp + off + 1] == 3 && tVal[tp + off + 1] != kwIn &&
+    tLine[tp + off + 1] == tLine[tp + off]
+}
+fn atUsingDecl() -> bool { ret atUsingDeclAt(0) }
+fn atAwaitUsingDecl() -> bool {
+  ret tKind[tp] == 3 && tVal[tp] == kwAwait &&
+    tLine[tp + 1] == tLine[tp] && atUsingDeclAt(1)
+}
+fn errUnexpectedIdent(name:i64) !io {
+  st := bufStart(); bufLit("Unexpected identifier '")
+  bufStr(name); bufLit("'")
+  parseErr2(bufDone(st, 0))
+}
+fn errUsingInit(kind:i64) !io {
+  if kind == 4 {
+    parseErr("Missing initializer in await using declaration")
+  } else {
+    parseErr("Missing initializer in using declaration")
+  }
+}
+// kind: 0 var 1 let 2 const 3 using 4 await using.
+// Using bindings are lexical and immutable like const, take
+// no destructuring pattern, and require an initializer.
 fn parseVarDecls(kind:i64) -> i64 !io {
   head := -1
   for true {
+    if kind >= 3 && (cur() == 123 || cur() == 91) {
+      // V8: Unexpected token '{' / '['
+      if cur() == 123 { parseErr("Unexpected token '{'") }
+      else { parseErr("Unexpected token '['") }
+      ret -1
+    }
     if cur() == 123 || cur() == 91 {
       // destructuring: expand to temp + member decls
       savePatLex := patLexical
@@ -8393,6 +8441,8 @@ fn parseVarDecls(kind:i64) -> i64 !io {
         setInferredName(nC[d], nStr[d])
       } else if kind == 2 {
         parseErr("Missing initializer in const declaration")
+      } else if kind >= 3 {
+        errUsingInit(kind)
       }
       head = listAppend(head, d)
     }
@@ -8790,6 +8840,10 @@ fn exportDeclNames(stmt:i64, ctrBefore:i64) !io {
 }
 fn parseExportDecl() -> i64 !io {
   tp += 1
+  if atUsingDecl() || atAwaitUsingDecl() {
+    // using bindings cannot be exported
+    parseErr("Unexpected token 'export'"); ret -1
+  }
   if atKw(kwDefault) {
     tp += 1
     defName := internLit("default")
@@ -8940,6 +8994,12 @@ fn parseStmt() -> i64 !io {
       parseErr("Unexpected token 'class'")
       ret -1
     }
+    if atUsingDecl() {
+      errUnexpectedIdent(tVal[tp + 1]); ret -1
+    }
+    if atAwaitUsingDecl() && pIsAsync() {
+      errUnexpectedIdent(tVal[tp + 2]); ret -1
+    }
     if atKw(kwFunction) && pStrict != 0 {
       parseErr("In strict mode code, functions can only be declared at top level or inside a block.")
       ret -1
@@ -8981,6 +9041,24 @@ fn parseStmt() -> i64 !io {
     parseErr("Unexpected strict mode reserved word"); ret -1
   }
   if atKw(kwConst) { tp += 1; s := parseVarDecls(2); eat(59); ret s }
+  if atAwaitUsingDecl() {
+    if !pIsAsync() || pInParams() {
+      parseErr("await is only valid in async functions and the top level bodies of modules")
+      ret -1
+    }
+    if pNoUsing != 0 {
+      errUnexpectedIdent(tVal[tp + 2]); ret -1
+    }
+    tp += 2; s := parseVarDecls(4); eat(59); ret s
+  }
+  if atUsingDecl() ||
+     (atKw(kwUsing) && tKind[tp + 1] == 123 &&
+      tLine[tp + 1] == tLine[tp]) {
+    if pNoUsing != 0 && atUsingDecl() {
+      errUnexpectedIdent(tVal[tp + 1]); ret -1
+    }
+    tp += 1; s := parseVarDecls(3); eat(59); ret s
+  }
   if atKw(kwAsync) && tKind[tp + 1] == 3 &&
      tVal[tp + 1] == kwFunction && tLine[tp + 1] == tLine[tp] {
     tp += 1
@@ -9149,10 +9227,14 @@ fn parseSwitch() -> i64 !io {
     else if eatKw(kwDefault) { expect(58, ":") }
     else { parseErr("case/default expected") }
     stmts := -1
+    // Direct case statements may not be using declarations
+    // (V8: Unexpected identifier); a nested block may.
+    saveNoUsing := pNoUsing; pNoUsing = 1
     for cur() != 125 && cur() != 0 && !atKw(kwCase) && !atKw(kwDefault) {
       s := parseStmt()
       if s >= 0 { stmts = listAppend(stmts, s) }
     }
+    pNoUsing = saveNoUsing
     c := node(55); nB[c] = test; nC[c] = stmts;
     cases = listAppend(cases, c)
   }
@@ -9172,7 +9254,71 @@ fn parseFor() -> i64 !io {
   }
   tp += 1; expect(40, "(");
   init := -1; declKind := -1
-  if atKw(kwVar) || atKw(kwLet) || atKw(kwConst) {
+  // using / await using for-head. `for (using of xs)` and
+  // `for (using in o)` keep `using` as an ordinary target
+  // identifier (so `using of of xs` is target `using` with
+  // iterable `of...`); `using of = r` declares a binding
+  // named `of`, as does `await using of of xs`.
+  usingHead := atAwaitUsingDecl() ||
+    (atKw(kwUsing) && tKind[tp + 1] == 123 &&
+     tLine[tp + 1] == tLine[tp]) ||
+    (atUsingDecl() && tVal[tp + 1] != kwIn &&
+     !(tVal[tp + 1] == kwOf && tKind[tp + 2] != 61 &&
+       tKind[tp + 2] != 44 && tKind[tp + 2] != 59))
+  if usingHead {
+    declKind = 3
+    if atAwaitUsingDecl() {
+      declKind = 4
+      if !pIsAsync() || pInParams() {
+        parseErr("Unexpected token 'using'"); ret -1
+      }
+      tp += 2
+    } else { tp += 1 }
+    if cur() == 123 || cur() == 91 {
+      parseVarDecls(declKind); ret -1
+    }
+    if cur() != 3 { parseErr("for variable") }
+    checkLexicalBinding(curVal())
+    name := curVal(); tp += 1;
+    if atKw(kwOf) || atKw(kwIn) {
+      if atKw(kwIn) {
+        parseErr("Invalid 'using' in for-in loop"); ret -1
+      }
+      tp += 1
+      iter := parseExpr(); expect(41, ")");
+      pSingleStmt = 1
+      body := parseStmt()
+      tgt := node(3); nStr[tgt] = name;
+      nd := node(37); nA[nd] = declKind; nB[nd] = tgt;
+      nC[nd] = iter; nD[nd] = body;
+      if isAwait { nE[nd] = 1 }
+      ret nd
+    }
+    d := node(52); nStr[d] = name;
+    if eat(61) {
+      nC[d] = parseAssign()
+      setInferredName(nC[d], name)
+    } else {
+      errUsingInit(declKind)
+    }
+    decls := d
+    for eat(44) {
+      if cur() != 3 { parseErr("for variable") }
+      checkLexicalBinding(curVal())
+      d2 := node(52); nStr[d2] = curVal(); tp += 1;
+      if eat(61) {
+        nC[d2] = parseAssign()
+        setInferredName(nC[d2], nStr[d2])
+      } else {
+        errUsingInit(declKind)
+      }
+      decls = listAppend(decls, d2)
+    }
+    if atKw(kwOf) {
+      parseErr("for-of loop variable declaration may not have an initializer.")
+    }
+    init = node(32); nA[init] = declKind; nB[init] = decls;
+  } else if atKw(kwVar) || atKw(kwLet) || atKw(kwConst) {
     declKind = 0
     if atKw(kwLet) { declKind = 1 }
     if atKw(kwConst) { declKind = 2 }
@@ -9332,7 +9478,8 @@ scName := alloc(i64, 131072)
 scSlot := alloc(i64, 131072)
 // binding mutability per scope entry: 0 mutable, 1 const
 // (assignment always TypeError), 2 immutable (named function
-// expression / class inner name: strict throws, sloppy ignores)
+// expression / class inner name: strict throws, sloppy
+// ignores), 3 using (assignment TypeError, using wording)
 scConst := alloc(u8, 131072)
 scN := 0
 upName := alloc(i64, 131072)
@@ -9380,7 +9527,9 @@ finKind := alloc(i64, 4096)
 // finKind: 0 try-finally body 1 for-of iterator close (body is
 // the close-call block) 2 destructuring guard close by name
 // 3 destructuring-assignment close by slot 4 for-await close
-// by slot (awaited). finDepth[i] = runtime handler depth of
+// by slot (awaited) 5 using-stack dispose by slot 6 await
+// using-stack dispose by slot (awaited). finDepth[i] =
+// runtime handler depth of
 // this frame outside that construct; compileFinallys truncates
 // handlers to it before running the finally/close, so a throw
 // from the finally is not caught by its own catch (and catch
@@ -9573,6 +9722,7 @@ fn emitLoadName(name:i64) !io {
 fn emitLoadHelper(name:i64) { emit(10, name) }
 fn emitStoreName(name:i64) {
   ck := resolveConstKind(name)
+  if ck == 3 { emit(123, name); ret }
   if ck == 1 || (ck == 2 && ctxStrict[ctxDepth - 1] != 0) {
     emit(109, name); ret
   }
@@ -11298,11 +11448,13 @@ fn compileUnary(nd:i64) !io {
   if inc { incArg = 1 }
   if nKind[e] == 3 {
     ck2 := resolveConstKind(nStr[e])
-    if ck2 == 1 || (ck2 == 2 && ctxStrict[ctxDepth - 1] != 0) {
+    if ck2 == 1 || ck2 == 3 ||
+       (ck2 == 2 && ctxStrict[ctxDepth - 1] != 0) {
       // load first so TDZ / undeclared errors win, then throw;
       // postfix result is the old value but the throw discards it
       emitLoadName(nStr[e])
-      emit(109, nStr[e])
+      if ck2 == 3 { emit(123, nStr[e]) }
+      else { emit(109, nStr[e]) }
       ret
     }
     if ck2 == 2 {
@@ -11758,13 +11910,123 @@ fn assignToTarget(tgt:i64) !io {
 
 declOp95 := 0
 inlineClassName := 0
+// ---- using / await using disposal scopes ----
+// A scope with direct using declarations gets a hidden
+// resource stack (prelude __tokUsing* helpers), a runtime
+// handler that disposes on throw (wrapping in
+// SuppressedError), and a finally entry (kind 5/6) so
+// break/continue/return and generator return() injection
+// dispose through compileFinallys. curUsingSlot is the stack
+// slot declaration initialisers register into; every scope
+// compiler saves/restores it, so nested blocks, loops and
+// nested functions each register into their own stack.
+curUsingSlot := -1
+fn emitUsingStackNew() -> i64 !io {
+  slot := declareHidden()
+  emitLoadHelper(internLit("__tokUsingStack"))
+  emit(38, 0)
+  emit(7, slot); emit(13, 0)
+  ret slot
+}
+// value on stack -> value, registered on the stack slot.
+// Registration (dispose-method lookup) runs before the
+// binding store, so a dispose getter sees TDZ.
+fn emitUsingAdd(slot:i64, isAsync:bool) !io {
+  tmp := declareHidden()
+  emit(7, tmp); emit(13, 0)
+  emitLoadHelper(internLit("__tokUsingAdd"))
+  emit(6, slot)
+  emit(6, tmp)
+  if isAsync { emit(4, 0) } else { emit(5, 0) }
+  emit(38, 3)
+}
+// Dispose the stack at normal/abrupt exit. The async helper
+// returns undefined for an empty stack; only await a real
+// disposal promise, so `await using x = null` and breaks
+// before any registration add no microtask.
+fn emitUsingDispose(slot:i64, isAsync:bool) !io {
+  if !isAsync {
+    emitLoadHelper(internLit("__tokUsingDispose"))
+    emit(6, slot)
+    emit(38, 1); emit(13, 0)
+    ret
+  }
+  tmp := declareHidden()
+  emitLoadHelper(internLit("__tokUsingDisposeAsync"))
+  emit(6, slot)
+  emit(38, 1)
+  emit(7, tmp); emit(13, 0)
+  emit(6, tmp); emit(2, 0); emit(27, 0)
+  jt := emit(35, 0)
+  emit(6, tmp); emit(102, 0); emit(13, 0)
+  patchJump(jt)
+}
+// Handler entry: exception value on stack. Dispose, then
+// throw the original or the SuppressedError chain. The
+// async helper resolves to the error to throw, or returns
+// undefined for an empty stack (throw the original at once,
+// no await).
+fn emitUsingCaught(slot:i64, isAsync:bool) !io {
+  excSlot := declareHidden()
+  emit(7, excSlot); emit(13, 0)
+  if !isAsync {
+    emitLoadHelper(internLit("__tokUsingCaught"))
+    emit(6, slot)
+    emit(6, excSlot)
+    emit(38, 2); emit(13, 0)
+    ret
+  }
+  tmp := declareHidden()
+  emitLoadHelper(internLit("__tokUsingCaughtAsync"))
+  emit(6, slot)
+  emit(6, excSlot)
+  emit(38, 2)
+  emit(7, tmp); emit(13, 0)
+  emit(6, tmp); emit(2, 0); emit(27, 0)
+  jt := emit(35, 0)
+  emit(6, tmp); emit(102, 0); emit(63, 0)
+  patchJump(jt)
+  emit(6, excSlot); emit(63, 0)
+}
 fn compileBlockBody(body:i64) !io {
   compileBlockHoist(body)
   compileBlockStmts(body)
 }
 fn compileBlockStmts(body:i64) !io {
+  hasUsing := false
+  hasAsync := false
+  s0 := nA[body]
+  for s0 >= 0 {
+    if nKind[s0] == 32 && nA[s0] >= 3 {
+      hasUsing = true
+      if nA[s0] == 4 { hasAsync = true }
+    }
+    s0 = nNext[s0]
+  }
+  if !hasUsing {
+    s := nA[body]
+    for s >= 0 { compileStmt(s); s = nNext[s] }
+    ret
+  }
+  slot := emitUsingStackNew()
+  saveUsing := curUsingSlot; curUsingSlot = slot
+  finBody[finN] = -1
+  if hasAsync { finKind[finN] = 6 } else { finKind[finN] = 5 }
+  finDepth[finN] = ctxHDepth(); finName[finN] = slot
+  finN += 1
+  tryPos := emit(64, 0)
+  ctxSetHDepth(ctxHDepth() + 1)
   s := nA[body]
   for s >= 0 { compileStmt(s); s = nNext[s] }
+  ctxSetHDepth(ctxHDepth() - 1)
+  finN -= 1
+  curUsingSlot = saveUsing
+  emit(65, 0)
+  emitUsingDispose(slot, hasAsync)
+  jEnd := emit(33, 0)
+  patchJump(tryPos)
+  emitUsingCaught(slot, hasAsync)
+  patchJump(jEnd)
 }
 fn compileBlockHoist(body:i64) !io {
   // body is BLOCK node; compile its statements in current scope,
@@ -11824,6 +12086,7 @@ fn compileBlockHoist(body:i64) !io {
       for d >= 0 {
         slot := declareLocal(nStr[d])
         if nA[s] == 2 { markScConst(nStr[d], 1) }
+        if nA[s] >= 3 { markScConst(nStr[d], 3) }
         // fresh TDZ binding per block entry, before hoisted
         // function declarations capture these slots
         emitTdz(slot, nStr[d])
@@ -11907,6 +12170,10 @@ fn compileFinallys(fromDepth:i64) !io {
       emit(13, 0)
     } else if finKind[i] == 4 {
       compileAsyncClose(finName[i], false)
+    } else if finKind[i] == 5 {
+      emitUsingDispose(finName[i], false)
+    } else if finKind[i] == 6 {
+      emitUsingDispose(finName[i], true)
     }
     i -= 1
   }
@@ -11929,6 +12196,7 @@ fn compileStmt(nd:i64) !io {
       if nA[nd] != 0 {
         slot := declareLocal(nStr[d])
         if nA[nd] == 2 { markScConst(nStr[d], 1) }
+        if nA[nd] >= 3 { markScConst(nStr[d], 3) }
         // block-entry fresh binding is emitted by compileBlockBody;
         // for-init declarations emit it here (declOp95)
         if declOp95 != 0 { emitTdz(slot, nStr[d]) }
@@ -11938,6 +12206,13 @@ fn compileStmt(nd:i64) !io {
       }
       if nC[d] >= 0 {
         compileExpr(nC[d])
+        if nA[nd] >= 3 {
+          if curUsingSlot < 0 {
+            compileSyntaxErr("using declaration outside a disposal scope")
+          } else {
+            emitUsingAdd(curUsingSlot, nA[nd] == 4)
+          }
+        }
         if nA[nd] == 0 && (ctxGlobal[ctxDepth - 1] != 0 ||
            ctxDepth == evalVarGlobalDepth) {
           emit(11, nStr[d])
@@ -12127,6 +12402,18 @@ fn pushLoop(contTgt:i64) {
   lpBreakFin[lpN] = finN; lpContFin[lpN] = finN;
   lpN += 1;
 }
+// Point the whole loop group (main entry plus pending-label
+// alias entries under it) at a break-finally depth, so a
+// labelled break disposes/closes like an unlabelled one.
+fn setLoopBreakFin(finIdx:i64) {
+  i := lpN - 1
+  lpBreakFin[i] = finIdx
+  i -= 1
+  for i >= 0 && lpContTgt[i] == -3 {
+    lpBreakFin[i] = finIdx
+    i -= 1
+  }
+}
 fn applyContPatches(tgt:i64) {
   p := lpCont[lpN - 1]
   for p >= 0 { bufArg[patchPos[p]] = tgt; p = patchNext[p] }
@@ -12153,6 +12440,28 @@ fn compileCondJumpFalse(cond:i64) -> i64 !io {
 }
 fn compileFor(nd:i64) !io {
   pushScope()
+  // Classic-for using head: one disposal scope for the whole
+  // loop (initialiser, condition, body, update), disposed on
+  // normal exit, break, return and throw -- not on continue.
+  usingKind := -1
+  if nA[nd] >= 0 && nKind[nA[nd]] == 32 && nA[nA[nd]] >= 3 {
+    usingKind = nA[nA[nd]]
+  }
+  usingSlot := -1
+  usingFin := -1
+  tryPos := -1
+  saveUsing := curUsingSlot
+  if usingKind >= 0 {
+    usingSlot = emitUsingStackNew()
+    curUsingSlot = usingSlot
+    finBody[finN] = -1
+    if usingKind == 4 { finKind[finN] = 6 }
+    else { finKind[finN] = 5 }
+    finDepth[finN] = ctxHDepth(); finName[finN] = usingSlot
+    usingFin = finN; finN += 1
+    tryPos = emit(64, 0)
+    ctxSetHDepth(ctxHDepth() + 1)
+  }
   if nA[nd] >= 0 {
     declOp95 = 1
     compileStmt(nA[nd])
@@ -12164,6 +12473,11 @@ fn compileFor(nd:i64) !io {
     jf = compileCondJumpFalse(nB[nd])
   }
   pushLoop(-1)
+  if usingKind >= 0 {
+    // break disposes; continue does not
+    setLoopBreakFin(usingFin)
+    lpContFin[lpN - 1] = finN
+  }
   compileStmt(nD[nd])
   applyContPatches(bufN)
   // per-iteration bindings: copy let/const loop vars to fresh cells
@@ -12193,6 +12507,17 @@ fn compileFor(nd:i64) !io {
     emit(33, start)
   }
   if jf >= 0 { patchJump(jf) }
+  if usingKind >= 0 {
+    ctxSetHDepth(ctxHDepth() - 1)
+    finN -= 1
+    curUsingSlot = saveUsing
+    emit(65, 0)
+    emitUsingDispose(usingSlot, usingKind == 4)
+    jEnd := emit(33, 0)
+    patchJump(tryPos)
+    emitUsingCaught(usingSlot, usingKind == 4)
+    patchJump(jEnd)
+  }
   popLoop()
   popScope()
 }
@@ -12219,9 +12544,11 @@ fn compileForOf(nd:i64) !io {
   if nE[nd] == 1 { compileForAwait(nd); ret }
   pushScope()
   // target declaration
+  targetSlot := -1
   if nA[nd] >= 0 && nKind[nB[nd]] == 3 && nA[nd] != 0 {
-    declareLocal(nStr[nB[nd]])
+    targetSlot = declareLocal(nStr[nB[nd]])
     if nA[nd] == 2 { markScConst(nStr[nB[nd]], 1) }
+    if nA[nd] >= 3 { markScConst(nStr[nB[nd]], 3) }
   }
   compileExpr(nC[nd])
   if nStr[nd] == 1 {
@@ -12276,6 +12603,14 @@ fn compileForOf(nd:i64) !io {
   emit(7, itSlot); emit(13, 0)
   flagSlot := declareHidden()
   emitConstNum(0.0); emit(7, flagSlot); emit(13, 0)
+  // Per-iteration using scope inside the iterator-close
+  // scope: disposal runs before IteratorClose on every
+  // abrupt path, and at each iteration end / continue.
+  usingKind := -1
+  if nA[nd] >= 3 { usingKind = nA[nd] }
+  usingSlot := -1
+  if usingKind >= 0 { usingSlot = emitUsingStackNew() }
+  saveFin := finN
   tryPos := emit(64, 0)
   // synthetic finally: { __tokIterClose(__tN); }
   closeCall := mkCall1(internLit("__tokIterClose"),
@@ -12285,21 +12620,51 @@ fn compileForOf(nd:i64) !io {
   finBlk := node(30); nA[finBlk] = es;
   finBody[finN] = finBlk; finKind[finN] = 1;
   finDepth[finN] = ctxHDepth(); finN += 1;
+  iterFin := finN - 1
   ctxSetHDepth(ctxHDepth() + 1)
+  usingFin := -1
+  if usingKind >= 0 {
+    finBody[finN] = -1
+    if usingKind == 4 { finKind[finN] = 6 }
+    else { finKind[finN] = 5 }
+    finDepth[finN] = ctxHDepth(); finName[finN] = usingSlot
+    usingFin = finN; finN += 1
+  }
   pushLoop(-1)
-  lpBreakFin[lpN - 1] = finN - 1
-  lpContFin[lpN - 1] = finN
+  setLoopBreakFin(iterFin)
+  if usingKind >= 0 { lpContFin[lpN - 1] = usingFin }
+  else { lpContFin[lpN - 1] = finN }
   start := bufN
   emitConstNum(0.0); emit(7, flagSlot); emit(13, 0)
   emit(6, itSlot); emit(91, 0)
   emit(29, 0)
   jf := emit(34, 0)
   emitConstNum(1.0); emit(7, flagSlot); emit(13, 0)
+  tryPosUsing := -1
+  if usingKind >= 0 {
+    tryPosUsing = emit(64, 0)
+    ctxSetHDepth(ctxHDepth() + 1)
+    // fresh TDZ binding for this iteration, before the
+    // dispose-method lookup in registration
+    emitTdz(targetSlot, nStr[nB[nd]])
+    emitUsingAdd(usingSlot, usingKind == 4)
+  }
   compileForOfTarget(nd)
   compileStmt(nD[nd])
+  if usingKind >= 0 {
+    ctxSetHDepth(ctxHDepth() - 1)
+    emit(65, 0)
+  }
   applyContPatches(bufN)
   emitFreshForOfTarget(nd)
+  if usingKind >= 0 {
+    emitUsingDispose(usingSlot, usingKind == 4)
+  }
   emit(33, start)
+  if usingKind >= 0 {
+    patchJump(tryPosUsing)
+    emitUsingCaught(usingSlot, usingKind == 4)
+  }
   patchJump(jf)
   emit(13, 0)
   emit(65, 0)
@@ -12318,7 +12683,7 @@ fn compileForOf(nd:i64) !io {
   patchJump(jf2)
   emit(6, excSlot)
   emit(63, 0)
-  finN -= 1
+  finN = saveFin
   // break lands here; compileFinallys already truncated the
   // for-of handler before the close call
   popLoop()
@@ -12334,9 +12699,11 @@ fn compileForOf(nd:i64) !io {
 // its awaited rejection) does not close (flagSlot).
 fn compileForAwait(nd:i64) !io {
   pushScope()
+  targetSlot := -1
   if nA[nd] >= 0 && nKind[nB[nd]] == 3 && nA[nd] != 0 {
-    declareLocal(nStr[nB[nd]])
+    targetSlot = declareLocal(nStr[nB[nd]])
     if nA[nd] == 2 { markScConst(nStr[nB[nd]], 1) }
+    if nA[nd] >= 3 { markScConst(nStr[nB[nd]], 3) }
   }
   compileExpr(nC[nd])
   slot := declareHidden()
@@ -12349,14 +12716,29 @@ fn compileForAwait(nd:i64) !io {
   flagSlot := declareHidden()
   emitConstNum(0.0); emit(7, flagSlot); emit(13, 0)
   resSlot := declareHidden()
+  usingKind := -1
+  if nA[nd] >= 3 { usingKind = nA[nd] }
+  usingSlot := -1
+  if usingKind >= 0 { usingSlot = emitUsingStackNew() }
+  saveFin := finN
   tryPos := emit(64, 0)
   finBody[finN] = -1; finKind[finN] = 4;
   finDepth[finN] = ctxHDepth(); finName[finN] = itSlot;
   finN += 1
+  iterFin := finN - 1
   ctxSetHDepth(ctxHDepth() + 1)
+  usingFin := -1
+  if usingKind >= 0 {
+    finBody[finN] = -1
+    if usingKind == 4 { finKind[finN] = 6 }
+    else { finKind[finN] = 5 }
+    finDepth[finN] = ctxHDepth(); finName[finN] = usingSlot
+    usingFin = finN; finN += 1
+  }
   pushLoop(-1)
-  lpBreakFin[lpN - 1] = finN - 1
-  lpContFin[lpN - 1] = finN
+  setLoopBreakFin(iterFin)
+  if usingKind >= 0 { lpContFin[lpN - 1] = usingFin }
+  else { lpContFin[lpN - 1] = finN }
   start := bufN
   emitConstNum(0.0); emit(7, flagSlot); emit(13, 0)
   emit(6, itSlot)
@@ -12367,11 +12749,29 @@ fn compileForAwait(nd:i64) !io {
   jf := emit(35, 0)
   emitConstNum(1.0); emit(7, flagSlot); emit(13, 0)
   emit(6, resSlot); emit(40, internLit("value"))
+  tryPosUsing := -1
+  if usingKind >= 0 {
+    tryPosUsing = emit(64, 0)
+    ctxSetHDepth(ctxHDepth() + 1)
+    emitTdz(targetSlot, nStr[nB[nd]])
+    emitUsingAdd(usingSlot, usingKind == 4)
+  }
   compileForOfTarget(nd)
   compileStmt(nD[nd])
+  if usingKind >= 0 {
+    ctxSetHDepth(ctxHDepth() - 1)
+    emit(65, 0)
+  }
   applyContPatches(bufN)
   emitFreshForOfTarget(nd)
+  if usingKind >= 0 {
+    emitUsingDispose(usingSlot, usingKind == 4)
+  }
   emit(33, start)
+  if usingKind >= 0 {
+    patchJump(tryPosUsing)
+    emitUsingCaught(usingSlot, usingKind == 4)
+  }
   patchJump(jf)
   emit(65, 0)
   jEnd := emit(33, 0)
@@ -12385,7 +12785,7 @@ fn compileForAwait(nd:i64) !io {
   patchJump(jf2)
   emit(6, excSlot)
   emit(63, 0)
-  finN -= 1
+  finN = saveFin
   popLoop()
   patchJump(jEnd)
   popScope()
@@ -20583,6 +20983,12 @@ fn vmSlow(op:i64, arg:i64, pc:i64, base:i64) -> i64 !io {
     throwType("Assignment to constant variable.")
     ret -2
   }
+  if op == 123 {
+    // assignment to a using binding
+    sp -= 1
+    throwType("Assignment to using variable.")
+    ret -2
+  }
   if op == 49 {
     o := newObj(0); oProto[o] = protoObj;
     pushObj(T_OBJ, o)
@@ -28106,7 +28512,11 @@ fn evalCompileRun(srcId:i64, mode:i64, resultPos:i64) -> bool !io {
     }
   }
   prog := -1
+  // eval top level bans using declarations (block/for-head
+  // using inside eval is fine; parseBlock clears the flag)
+  pNoUsing = 1
   if jsParseErr == 0 { prog = parseProgram() }
+  pNoUsing = 0
   if jsParseErr != 0 {
     msgId = evalSyntaxMsg()
   } else {
