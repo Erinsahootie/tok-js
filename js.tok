@@ -12899,9 +12899,7 @@ fn biIntrinsicAttr(bid:i64, key:i64) -> bool !io {
   if key == idPrototype {
     getPropTriple(T_BUILTIN, 0.0, bid, key)
     if gpT == T_UNDEF { ret false }
-    biIntrAttr = 4
-    if bid == idbGenFnCtor || bid == idbAsyncFnCtor ||
-       bid == idbAsyncGenFnCtor { biIntrAttr = 0 }
+    biIntrAttr = 0
     ret true
   }
   if bid == idbSymbol && key < CAP_STR && wellKnownSym(key) >= 0 {
@@ -12948,7 +12946,9 @@ fn biOwnKeyList(bid:i64, buf:[]i64, cap:i64) -> i64 !io {
     if cnt >= cap { ret cnt }
     if descObjFor(T_BUILTIN, 0.0, bid, extra[q]) < 0 { continue }
     buf[cnt] = extra[q]; buf[cap + cnt] = -1
-    if q == 2 { buf[2 * cap + cnt] = 4 }
+    if q == 2 {
+      buf[2 * cap + cnt] = 0
+    }
     else { buf[2 * cap + cnt] = 2 }
     cnt += 1
   }
@@ -13300,6 +13300,18 @@ fn chainGet(o:i64, key:i64, rt:i64, rn:f64, ro:i64) -> bool !io {
         ret true
       }
     }
+    if oKind[cur] == 1 && key < CAP_STR {
+      aidx := nameToIndex(key)
+      if aidx >= 0 && aidx < oELen[cur] && !arrIsHole(cur, aidx) {
+        if arrIsDbl(cur) {
+          gpSet(T_NUM, dv[oEOff[cur] + aidx], 0)
+        } else {
+          evv := ev[oEOff[cur] + aidx]
+          gpSet(vTag[evv], vNum[evv], vObj[evv])
+        }
+        ret true
+      }
+    }
     if oKind[cur] == 18 {
       // builtin-as-prototype wrapper: statics/name/length/
       // prototype of the builtin are inherited
@@ -13421,7 +13433,7 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
       }
     }
     if key == idPrototype {
-      if o == idbArray { gpSet(T_OBJ, 0.0, protoArray) }
+      if o == idbArray { gpSet(T_ARR, 0.0, protoArray) }
       else if o == idbString { gpSet(T_OBJ, 0.0, protoStr) }
       else if o == idbNumber { gpSet(T_OBJ, 0.0, protoNum) }
       else if o == idbBoolean { gpSet(T_OBJ, 0.0, protoBool) }
@@ -13658,6 +13670,28 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
       }
     }
   }
+  // iterator exotic: per-kind Symbol.toStringTag lives on the
+  // kind prototype in spec; tok-js shares one iterator
+  // prototype, so answer per-kind here unless own property.
+  if t == T_OBJ && oKind[o] == 8 && symToStringTag >= 0 &&
+     key == symKey(symToStringTag) && ownSlot(o, key) < 0 {
+    src := oName[o]
+    if oEnv[o] == 4 {
+      gpSet(T_STR, 0.0, internLit("RegExp String Iterator")); ret
+    }
+    if vTag[src] == T_ARR {
+      gpSet(T_STR, 0.0, internLit("Array Iterator")); ret
+    }
+    if vTag[src] == T_STR {
+      gpSet(T_STR, 0.0, internLit("String Iterator")); ret
+    }
+    if isObjTag(vTag[src]) && oKind[vObj[src]] == 5 {
+      gpSet(T_STR, 0.0, internLit("Map Iterator")); ret
+    }
+    if isObjTag(vTag[src]) && oKind[vObj[src]] == 6 {
+      gpSet(T_STR, 0.0, internLit("Set Iterator")); ret
+    }
+  }
   // __proto__ accessor (Object.prototype): own data/accessor wins
   if key == internLit("__proto__") && ownSlot(o, key) < 0 {
     // a user-defined __proto__ on the chain (not via Object.prototype
@@ -13732,7 +13766,9 @@ fn getPropTriple(t:i64, n:f64, o:i64, key:i64) !io {
       if ck == 2 { oProto[po] = protoAsyncGen }
       nv := newVal(); tmpPush(nv);
       vTag[nv] = T_OBJ; vObj[nv] = po;
-      defineOwn(o, key, 4, nv)
+      pattr2 := 4
+      if fnIsClass(o) { pattr2 = 0 }
+      defineOwn(o, key, pattr2, nv)
       tmpPop()
       if ck < 0 {
         cv := newVal(); tmpPush(cv);
@@ -13795,6 +13831,12 @@ fn chainHas(o:i64, key:i64) -> bool !io {
     slot := shapeSlot(oShape[cur], key)
     if slot >= 0 && vTag[pv[oPOff[cur] + slot]] != 0 - 4 {
       ret true
+    }
+    if oKind[cur] == 1 && key < CAP_STR {
+      aidx := nameToIndex(key)
+      if aidx >= 0 && aidx < oELen[cur] && !arrIsHole(cur, aidx) {
+        ret true
+      }
     }
     if oKind[cur] == 18 && hasPropTriple(T_BUILTIN, oName[cur], key) {
       ret true
@@ -13991,7 +14033,7 @@ fn setPropAt(i:i64, key:i64, j:i64) !io {
     // ordinary [[Set]] on a builtin function: wrapper own slot
     // wins, intrinsic statics are writable (attr 6), name/length
     // and Symbol/Number constants are not, prototype is
-    // writable non-enumerable; a fresh property is created
+    // non-writable non-enumerable; a fresh property is created
     // enumerable unless a proto-chain accessor setter fires
     // (Function.prototype arguments/caller thrower).
     bid := stO[i]
@@ -14276,6 +14318,24 @@ fn setPropAt(i:i64, key:i64, j:i64) !io {
           oProto[o] = want
         }
       }
+      ret
+    }
+  }
+  // function intrinsics not yet materialised as own slots:
+  // name/length are non-writable; prototype is writable
+  // (attr 4) for ordinary/generator functions, non-writable
+  // for classes. Assigning before first read must not create
+  // an enumerable/configurable own property (prelude iface()
+  // in strict mode hit exactly this).
+  if t == T_FN && ownSlot(o, key) < 0 &&
+     shapeSlot(oShape[o], key) < 0 {
+    if key == internLit("name") || key == idLength {
+      strictSetFail(key); ret
+    }
+    if key == idPrototype && fnHasPrototype(o) {
+      if fnIsClass(o) { strictSetFail(key); ret }
+      v := newVal(); tmpPush(v); setValFromStack(v, j)
+      defineOwn(o, key, 4, v); tmpPop()
       ret
     }
   }
@@ -20357,7 +20417,9 @@ fn vmSlow(op:i64, arg:i64, pc:i64, base:i64) -> i64 !io {
     stT[base] = T_OBJ; stN[base] = 0.0; stO[base] = globalObj;
     stT[base + 1] = stT[sp - 1]; stN[base + 1] = stN[sp - 1];
     stO[base + 1] = stO[sp - 1]; sp = base + 2;
+    jsStrictSet = (fFlags[frFunc[fp - 1]] / 128) % 2
     setPropAt(base, arg, base + 1)
+    jsStrictSet = 0
     sp = base
     ret -2
   }
@@ -20509,7 +20571,9 @@ fn vmSlow(op:i64, arg:i64, pc:i64, base:i64) -> i64 !io {
     stT[base] = T_OBJ; stN[base] = 0.0; stO[base] = globalObj;
     stT[base + 1] = stT[sp - 1]; stN[base + 1] = stN[sp - 1];
     stO[base + 1] = stO[sp - 1]; sp = base + 2;
+    jsStrictSet = 1
     setPropAt(base, arg, base + 1)
+    jsStrictSet = 0
     sp = base
     ret -2
   }
@@ -20963,9 +21027,46 @@ fn vmSlow(op:i64, arg:i64, pc:i64, base:i64) -> i64 !io {
 }
 fn setPropAtGlobal(name:i64, j:i64) !io {
   existing := shapeSlot(oShape[globalObj], name)
-  if existing >= 0 {
-    setValFromStack(pv[oPOff[globalObj] + existing], j)
+  if existing >= 0 &&
+     vTag[pv[oPOff[globalObj] + existing]] != 0 - 4 {
+    gv := pv[oPOff[globalObj] + existing]
+    if vTag[gv] == T_ACCESSOR {
+      if !invokeSetter(vObj[gv], T_OBJ, 0.0, globalObj, j) {
+        strictSetFailKind(name, 1, 0)
+      }
+      ret
+    }
+    // locked globals (undefined/NaN/Infinity, compiler
+    // helpers): identifier assignment must not bypass the
+    // non-writable attribute the way a direct slot write did
+    if shapeAttrAt(oShape[globalObj], existing) % 8 < 4 {
+      strictSetFail(name); ret
+    }
+    setValFromStack(gv, j)
     ret
+  }
+  // prototype-chain accessor / non-writable data governs
+  // creation, as in ordinary [[Set]] on the global object
+  cur := oProto[globalObj]
+  for cur >= 0 {
+    pslot := shapeSlot(oShape[cur], name)
+    if pslot >= 0 && vTag[pv[oPOff[cur] + pslot]] != 0 - 4 {
+      pv2 := pv[oPOff[cur] + pslot]
+      if vTag[pv2] == T_ACCESSOR {
+        if !invokeSetter(vObj[pv2], T_OBJ, 0.0, globalObj, j) {
+          strictSetFailKind(name, 1, 0)
+        }
+        ret
+      }
+      if shapeAttrAt(oShape[cur], pslot) % 8 < 4 {
+        strictSetFail(name); ret
+      }
+      break
+    }
+    cur = oProto[cur]
+  }
+  if oFlags[globalObj] % 4 >= 1 {
+    strictSetFailKind(name, 2, 0); ret
   }
   v := newVal(); tmpPush(v); setValFromStack(v, j);
   objSetVal(globalObj, name, v); tmpPop();
@@ -24325,6 +24426,21 @@ fn asyncGenResume(o:i64, mode:i64, val:i64) !io {
 // SameValueZero scan: O(n) per op, honest for now (no hash index pool
 // in the arena budget). -0 keys are canonicalised to +0 on insert.
 fn objTagStr(o:i64) -> i64 !io {
+  if oKind[o] == 8 && symToStringTag >= 0 &&
+     ownSlot(o, symKey(symToStringTag)) < 0 {
+    src0 := oName[o]
+    if oEnv[o] == 4 {
+      ret internLit("[object RegExp String Iterator]")
+    }
+    if vTag[src0] == T_ARR { ret internLit("[object Array Iterator]") }
+    if vTag[src0] == T_STR { ret internLit("[object String Iterator]") }
+    if isObjTag(vTag[src0]) && oKind[vObj[src0]] == 5 {
+      ret internLit("[object Map Iterator]")
+    }
+    if isObjTag(vTag[src0]) && oKind[vObj[src0]] == 6 {
+      ret internLit("[object Set Iterator]")
+    }
+  }
   // Symbol.toStringTag (own or inherited, getter invoked) wins
   if symToStringTag >= 0 {
     if chainGet(o, symKey(symToStringTag), T_OBJ, 0.0, o) {
@@ -31213,6 +31329,8 @@ fn arrElemTriple(arr:i64, k:i64) -> bool !io {
   cur := oProto[arr]
   for cur >= 0 {
     if ownSlot(cur, internStr(numToStr(f64(k)))) >= 0 { ret true }
+    if oKind[cur] == 1 && k < oELen[cur] &&
+       !arrIsHole(cur, k) { ret true }
     cur = oProto[cur]
   }
   gpUndef()
@@ -35552,6 +35670,7 @@ fn descObjFor(t:i64, n:f64, o:i64, key:i64) -> i64 !io {
       if gpT == T_UNDEF { ret -1 }
       v := valOfTriple(gpT, gpN, gpO)
       pattr := 4
+      if t == T_BUILTIN { pattr = 0 }
       if t == T_BUILTIN && (o == idbGenFnCtor ||
          o == idbAsyncFnCtor || o == idbAsyncGenFnCtor) {
         pattr = 0
@@ -42242,7 +42361,7 @@ fn jsInit() !io {
   descModeSuppress = 1
   // prototypes
   protoObj = newObj(0)
-  protoArray = newObj(0); oProto[protoArray] = protoObj;
+  protoArray = newObj(1); oProto[protoArray] = protoObj;
   protoFn = newObj(0); oProto[protoFn] = protoObj;
   // String/Number/Boolean.prototype are themselves wrapper
   // objects ("" / +0 / false) carrying the internal slot, so
@@ -42653,54 +42772,54 @@ fn jsInit() !io {
   objSetVal(consoleObj, internLit("error"), makeBuiltinVal(idbConsoleError))
   objSetVal(consoleObj, internLit("warn"), makeBuiltinVal(idbConsoleWarn))
   mathObj = newObj(0); oProto[mathObj] = protoObj;
-  objSetVal(mathObj, internLit("floor"), makeBuiltinVal(idbFloor))
-  objSetVal(mathObj, internLit("ceil"), makeBuiltinVal(idbCeil))
-  objSetVal(mathObj, internLit("abs"), makeBuiltinVal(idbAbs))
-  objSetVal(mathObj, internLit("sqrt"), makeBuiltinVal(idbSqrt))
-  objSetVal(mathObj, internLit("pow"), makeBuiltinVal(idbPow))
-  objSetVal(mathObj, internLit("max"), makeBuiltinVal(idbMax))
-  objSetVal(mathObj, internLit("min"), makeBuiltinVal(idbMin))
-  objSetVal(mathObj, internLit("random"), makeBuiltinVal(idbRandom))
-  objSetVal(mathObj, internLit("round"), makeBuiltinVal(idbRound))
-  objSetVal(mathObj, internLit("trunc"), makeBuiltinVal(idbTrunc))
-  objSetVal(mathObj, internLit("sign"), makeBuiltinVal(idbSign))
-  objSetVal(mathObj, internLit("exp"), makeBuiltinVal(idbExp))
-  objSetVal(mathObj, internLit("sin"), makeBuiltinVal(idbSin))
-  objSetVal(mathObj, internLit("cos"), makeBuiltinVal(idbCos))
-  objSetVal(mathObj, internLit("tan"), makeBuiltinVal(idbTan))
-  objSetVal(mathObj, internLit("asin"), makeBuiltinVal(idbAsin))
-  objSetVal(mathObj, internLit("acos"), makeBuiltinVal(idbAcos))
-  objSetVal(mathObj, internLit("atan"), makeBuiltinVal(idbAtan))
-  objSetVal(mathObj, internLit("atan2"), makeBuiltinVal(idbAtan2))
-  objSetVal(mathObj, internLit("log"), makeBuiltinVal(idbLogFn))
-  objSetVal(mathObj, internLit("imul"), makeBuiltinVal(idbImul))
-  objSetVal(mathObj, internLit("clz32"), makeBuiltinVal(idbClz32))
-  objSetVal(mathObj, internLit("hypot"), makeBuiltinVal(idbHypot))
-  objSetVal(mathObj, internLit("log2"), makeBuiltinVal(idbLog2))
-  objSetVal(mathObj, internLit("log10"), makeBuiltinVal(idbLog10))
-  objSetVal(mathObj, internLit("log1p"), makeBuiltinVal(idbLog1p))
-  objSetVal(mathObj, internLit("expm1"), makeBuiltinVal(idbExpm1))
-  objSetVal(mathObj, internLit("cbrt"), makeBuiltinVal(idbCbrt))
-  objSetVal(mathObj, internLit("sinh"), makeBuiltinVal(idbSinh))
-  objSetVal(mathObj, internLit("cosh"), makeBuiltinVal(idbCosh))
-  objSetVal(mathObj, internLit("tanh"), makeBuiltinVal(idbTanh))
-  objSetVal(mathObj, internLit("asinh"), makeBuiltinVal(idbAsinh))
-  objSetVal(mathObj, internLit("acosh"), makeBuiltinVal(idbAcosh))
-  objSetVal(mathObj, internLit("atanh"), makeBuiltinVal(idbAtanh))
-  objSetVal(mathObj, internLit("fround"), makeBuiltinVal(idbFround))
-  objSetVal(mathObj, internLit("f16round"), makeBuiltinVal(idbF16round))
-  setPropNum(mathObj, "PI", 3.141592653589793)
-  setPropNum(mathObj, "E", 2.718281828459045)
-  setPropNum(mathObj, "LN2", 0.6931471805599453)
-  setPropNum(mathObj, "LN10", 2.302585092994046)
-  setPropNum(mathObj, "LOG2E", 1.4426950408889634)
-  setPropNum(mathObj, "LOG10E", 0.4342944819032518)
-  setPropNum(mathObj, "SQRT1_2", 0.7071067811865476)
-  setPropNum(mathObj, "SQRT2", 1.4142135623730951)
+  defineOwn(mathObj, internLit("floor"), 6, makeBuiltinVal(idbFloor))
+  defineOwn(mathObj, internLit("ceil"), 6, makeBuiltinVal(idbCeil))
+  defineOwn(mathObj, internLit("abs"), 6, makeBuiltinVal(idbAbs))
+  defineOwn(mathObj, internLit("sqrt"), 6, makeBuiltinVal(idbSqrt))
+  defineOwn(mathObj, internLit("pow"), 6, makeBuiltinVal(idbPow))
+  defineOwn(mathObj, internLit("max"), 6, makeBuiltinVal(idbMax))
+  defineOwn(mathObj, internLit("min"), 6, makeBuiltinVal(idbMin))
+  defineOwn(mathObj, internLit("random"), 6, makeBuiltinVal(idbRandom))
+  defineOwn(mathObj, internLit("round"), 6, makeBuiltinVal(idbRound))
+  defineOwn(mathObj, internLit("trunc"), 6, makeBuiltinVal(idbTrunc))
+  defineOwn(mathObj, internLit("sign"), 6, makeBuiltinVal(idbSign))
+  defineOwn(mathObj, internLit("exp"), 6, makeBuiltinVal(idbExp))
+  defineOwn(mathObj, internLit("sin"), 6, makeBuiltinVal(idbSin))
+  defineOwn(mathObj, internLit("cos"), 6, makeBuiltinVal(idbCos))
+  defineOwn(mathObj, internLit("tan"), 6, makeBuiltinVal(idbTan))
+  defineOwn(mathObj, internLit("asin"), 6, makeBuiltinVal(idbAsin))
+  defineOwn(mathObj, internLit("acos"), 6, makeBuiltinVal(idbAcos))
+  defineOwn(mathObj, internLit("atan"), 6, makeBuiltinVal(idbAtan))
+  defineOwn(mathObj, internLit("atan2"), 6, makeBuiltinVal(idbAtan2))
+  defineOwn(mathObj, internLit("log"), 6, makeBuiltinVal(idbLogFn))
+  defineOwn(mathObj, internLit("imul"), 6, makeBuiltinVal(idbImul))
+  defineOwn(mathObj, internLit("clz32"), 6, makeBuiltinVal(idbClz32))
+  defineOwn(mathObj, internLit("hypot"), 6, makeBuiltinVal(idbHypot))
+  defineOwn(mathObj, internLit("log2"), 6, makeBuiltinVal(idbLog2))
+  defineOwn(mathObj, internLit("log10"), 6, makeBuiltinVal(idbLog10))
+  defineOwn(mathObj, internLit("log1p"), 6, makeBuiltinVal(idbLog1p))
+  defineOwn(mathObj, internLit("expm1"), 6, makeBuiltinVal(idbExpm1))
+  defineOwn(mathObj, internLit("cbrt"), 6, makeBuiltinVal(idbCbrt))
+  defineOwn(mathObj, internLit("sinh"), 6, makeBuiltinVal(idbSinh))
+  defineOwn(mathObj, internLit("cosh"), 6, makeBuiltinVal(idbCosh))
+  defineOwn(mathObj, internLit("tanh"), 6, makeBuiltinVal(idbTanh))
+  defineOwn(mathObj, internLit("asinh"), 6, makeBuiltinVal(idbAsinh))
+  defineOwn(mathObj, internLit("acosh"), 6, makeBuiltinVal(idbAcosh))
+  defineOwn(mathObj, internLit("atanh"), 6, makeBuiltinVal(idbAtanh))
+  defineOwn(mathObj, internLit("fround"), 6, makeBuiltinVal(idbFround))
+  defineOwn(mathObj, internLit("f16round"), 6, makeBuiltinVal(idbF16round))
+  defineOwn(mathObj, internLit("PI"), 0, valOfTriple(T_NUM, 3.141592653589793, 0))
+  defineOwn(mathObj, internLit("E"), 0, valOfTriple(T_NUM, 2.718281828459045, 0))
+  defineOwn(mathObj, internLit("LN2"), 0, valOfTriple(T_NUM, 0.6931471805599453, 0))
+  defineOwn(mathObj, internLit("LN10"), 0, valOfTriple(T_NUM, 2.302585092994046, 0))
+  defineOwn(mathObj, internLit("LOG2E"), 0, valOfTriple(T_NUM, 1.4426950408889634, 0))
+  defineOwn(mathObj, internLit("LOG10E"), 0, valOfTriple(T_NUM, 0.4342944819032518, 0))
+  defineOwn(mathObj, internLit("SQRT1_2"), 0, valOfTriple(T_NUM, 0.7071067811865476, 0))
+  defineOwn(mathObj, internLit("SQRT2"), 0, valOfTriple(T_NUM, 1.4142135623730951, 0))
   mathFastInit()
   jsonObj = newObj(0); oProto[jsonObj] = protoObj;
-  objSetVal(jsonObj, internLit("stringify"), makeBuiltinVal(idbStringify))
-  objSetVal(jsonObj, internLit("parse"), makeBuiltinVal(idbParse))
+  defineOwn(jsonObj, internLit("stringify"), 6, makeBuiltinVal(idbStringify))
+  defineOwn(jsonObj, internLit("parse"), 6, makeBuiltinVal(idbParse))
   defineOwn(jsonObj, internLit("rawJSON"), 6, makeBuiltinVal(idbJsonRaw))
   defineOwn(jsonObj, internLit("isRawJSON"), 6, makeBuiltinVal(idbJsonIsRaw))
   defineOwn(mathObj, symKey(symToStringTag), 2, strVal(internLit("Math")))
@@ -42717,19 +42836,19 @@ fn jsInit() !io {
   objSetVal(globalObj, internLit("BigInt"), makeBuiltinVal(idbBigInt))
   objSetVal(globalObj, internLit("Proxy"), makeBuiltinVal(idbProxy))
   reflectObj = newObj(0); oProto[reflectObj] = protoObj
-  objSetVal(reflectObj, internLit("get"), makeBuiltinVal(idbReflectGet))
-  objSetVal(reflectObj, internLit("set"), makeBuiltinVal(idbReflectSet))
-  objSetVal(reflectObj, internLit("has"), makeBuiltinVal(idbReflectHas))
-  objSetVal(reflectObj, internLit("deleteProperty"), makeBuiltinVal(idbReflectDelete))
-  objSetVal(reflectObj, internLit("ownKeys"), makeBuiltinVal(idbReflectOwnKeys))
-  objSetVal(reflectObj, internLit("apply"), makeBuiltinVal(idbReflectApply))
-  objSetVal(reflectObj, internLit("construct"), makeBuiltinVal(idbReflectConstruct))
-  objSetVal(reflectObj, internLit("getOwnPropertyDescriptor"), makeBuiltinVal(idbReflectGetDesc))
-  objSetVal(reflectObj, internLit("defineProperty"), makeBuiltinVal(idbReflectDefine))
-  objSetVal(reflectObj, internLit("getPrototypeOf"), makeBuiltinVal(idbReflectGetProto))
-  objSetVal(reflectObj, internLit("setPrototypeOf"), makeBuiltinVal(idbReflectSetProto))
-  objSetVal(reflectObj, internLit("isExtensible"), makeBuiltinVal(idbReflectIsExt))
-  objSetVal(reflectObj, internLit("preventExtensions"), makeBuiltinVal(idbReflectPreventExt))
+  defineOwn(reflectObj, internLit("get"), 6, makeBuiltinVal(idbReflectGet))
+  defineOwn(reflectObj, internLit("set"), 6, makeBuiltinVal(idbReflectSet))
+  defineOwn(reflectObj, internLit("has"), 6, makeBuiltinVal(idbReflectHas))
+  defineOwn(reflectObj, internLit("deleteProperty"), 6, makeBuiltinVal(idbReflectDelete))
+  defineOwn(reflectObj, internLit("ownKeys"), 6, makeBuiltinVal(idbReflectOwnKeys))
+  defineOwn(reflectObj, internLit("apply"), 6, makeBuiltinVal(idbReflectApply))
+  defineOwn(reflectObj, internLit("construct"), 6, makeBuiltinVal(idbReflectConstruct))
+  defineOwn(reflectObj, internLit("getOwnPropertyDescriptor"), 6, makeBuiltinVal(idbReflectGetDesc))
+  defineOwn(reflectObj, internLit("defineProperty"), 6, makeBuiltinVal(idbReflectDefine))
+  defineOwn(reflectObj, internLit("getPrototypeOf"), 6, makeBuiltinVal(idbReflectGetProto))
+  defineOwn(reflectObj, internLit("setPrototypeOf"), 6, makeBuiltinVal(idbReflectSetProto))
+  defineOwn(reflectObj, internLit("isExtensible"), 6, makeBuiltinVal(idbReflectIsExt))
+  defineOwn(reflectObj, internLit("preventExtensions"), 6, makeBuiltinVal(idbReflectPreventExt))
   defineOwn(reflectObj, symKey(symToStringTag), 2,
             strVal(internLit("Reflect")))
   objSetVal(globalObj, internLit("Reflect"),
