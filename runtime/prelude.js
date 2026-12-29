@@ -9026,8 +9026,120 @@
   defGlobal("Iterator", Iterator, false);
 
 
+  // ---- Explicit resource management ----
+  // `using` / `await using` declarations compile to a hidden
+  // resource stack per scope: __tokUsingAdd validates the
+  // value and captures its dispose method at registration
+  // (before the binding is initialised, so a dispose getter
+  // still sees the binding in TDZ), and the dispose helpers
+  // run the stack in reverse order at scope exit, aggregating
+  // errors into SuppressedError chains exactly as
+  // DisposeResources does. Async disposal yields a microtask
+  // iff an `await using` registration actually executed
+  // (even for null, which adds no entry); a scope where only
+  // plain `using` resources registered -- or none did, e.g.
+  // break before the declaration -- disposes synchronously
+  // and the async helpers return undefined so the compiler
+  // skips the await. Registration that throws does not set
+  // the flag.
+  // Entries are [method, value, awaitResult]: awaitResult is
+  // true for `await using` resources (including the sync
+  // Symbol.dispose fallback, whose result is awaited) and
+  // false for plain `using` resources in a mixed block.
+  function usingGetMethod(value, isAsync) {
+    if (value === null || value === undefined) return null;
+    if (typeof value !== "object" &&
+        typeof value !== "function")
+      throw new TypeError(
+        "An object is expected with `using` declarations");
+    var method;
+    if (isAsync) {
+      method = value[Symbol.asyncDispose];
+      if (method === undefined || method === null) {
+        method = value[Symbol.dispose];
+        if (typeof method !== "function")
+          throw new TypeError(
+            "Symbol(Symbol.dispose) is not a function");
+        return [method, value, true];
+      }
+      if (typeof method !== "function")
+        throw new TypeError(
+          "Symbol(Symbol.asyncDispose) is not a function");
+      return [method, value, true];
+    }
+    method = value[Symbol.dispose];
+    if (typeof method !== "function")
+      throw new TypeError(
+        "Symbol(Symbol.dispose) is not a function");
+    return [method, value, false];
+  }
+  function usingDisposeSync(stack, hasExc, exc) {
+    var list = stack.list;
+    stack.list = [];
+    stack.asyncSeen = false;
+    var thrown = exc, hasThrown = hasExc;
+    for (var i = list.length - 1; i >= 0; i--) {
+      try { list[i][0].call(list[i][1]); }
+      catch (e) {
+        thrown = hasThrown
+          ? new SuppressedError(e, thrown) : e;
+        hasThrown = true;
+      }
+    }
+    if (hasThrown) throw thrown;
+    return undefined;
+  }
+  function usingDisposeAsync(stack, hasExc, exc) {
+    var needAsync = stack.asyncSeen;
+    stack.asyncSeen = false;
+    if (!needAsync) return usingDisposeSync(stack, hasExc, exc);
+    var list = stack.list;
+    stack.list = [];
+    return (async function () {
+      var thrown = exc, hasThrown = hasExc;
+      for (var i = list.length - 1; i >= 0; i--) {
+        try {
+          var r = list[i][0].call(list[i][1]);
+          if (list[i][2]) await r;
+        } catch (e) {
+          thrown = hasThrown
+            ? new SuppressedError(e, thrown) : e;
+          hasThrown = true;
+        }
+      }
+      // Caught path: resolve to the error the compiler must
+      // throw (the original, or the SuppressedError chain).
+      if (hasExc) return thrown;
+      if (hasThrown) throw thrown;
+      return undefined;
+    })();
+  }
+  [["__tokUsingStack", function () { return { list: [], asyncSeen: false }; }],
+   ["__tokUsingAdd", function (stack, value, isAsync) {
+      var entry = usingGetMethod(value, isAsync);
+      if (isAsync) stack.asyncSeen = true;
+      if (entry) stack.list.push(entry);
+      return value;
+    }],
+   ["__tokUsingDispose", function (stack) {
+      return usingDisposeSync(stack, false, undefined);
+    }],
+   ["__tokUsingCaught", function (stack, exc) {
+      return usingDisposeSync(stack, true, exc);
+    }],
+   ["__tokUsingDisposeAsync", function (stack) {
+      return usingDisposeAsync(stack, false, undefined);
+    }],
+   ["__tokUsingCaughtAsync", function (stack, exc) {
+      return usingDisposeAsync(stack, true, exc);
+    }]].forEach(function (pair) {
+    Object.defineProperty(globalThis, pair[0], {
+      value: pair[1], writable: false, configurable: false,
+      enumerable: false
+    });
+  });
+
   // ---- DisposableStack / AsyncDisposableStack ----
-  // (The `using` declaration syntax is parser work, not here.)
   function makeDisposableStack(async) {
     var state = new WeakMap();
     var name = async ? "AsyncDisposableStack" : "DisposableStack";
@@ -9054,44 +9166,14 @@
     }
     defMethod(Stack.prototype, "use", function (value) {
       var v = live(this, "use");
-      if (value === null || value === undefined) return value;
-      if (typeof value !== "object" &&
-          typeof value !== "function")
-        throw new TypeError(
-          "An object is expected with `using` declarations");
-      var method = async
-        ? (value[Symbol.asyncDispose] || value[Symbol.dispose])
-        : value[Symbol.dispose];
-      if (typeof method !== "function")
-        throw new TypeError(
-          "An object is expected with `using` declarations");
-      v.stack.push(function () { return method.call(value); });
+      var entry = usingGetMethod(value, async);
+      if (entry) {
+        var method = entry[0];
+        v.stack.push(function () {
+          return method.call(value);
+        });
+      }
       return value;
-    });
-    defMethod(Stack.prototype, "adopt", function (value, fn) {
-      var v = live(this, "adopt");
-      if (typeof fn !== "function")
-        throw new TypeError(String(fn) + " is not a function");
-      v.stack.push(function () { return fn(value); });
-      return value;
-    });
-    defMethod(Stack.prototype, "defer", function (fn) {
-      var v = live(this, "defer");
-      if (typeof fn !== "function")
-        throw new TypeError(String(fn) + " is not a function");
-      v.stack.push(function () { return fn(); });
-      return undefined;
-    });
-    defMethod(Stack.prototype, "move", function () {
-      var v = live(this, "move");
-      var out = new Stack();
-      state.get(out).stack = v.stack;
-      v.stack = [];
-      v.disposed = true;
-      return out;
-    });
-    defGetter(Stack.prototype, "disposed", function () {
-      return st(this, "disposed").disposed;
     });
     if (async) {
       defMethod(Stack.prototype, "disposeAsync", function () {
@@ -9102,24 +9184,21 @@
         v.disposed = true;
         var stack = v.stack;
         v.stack = [];
-        var i = stack.length - 1;
-        var thrown, hasThrown = false;
-        function step() {
-          if (i < 0) {
-            if (hasThrown) throw thrown;
-            return undefined;
-          }
-          var fn = stack[i--];
-          return Promise.resolve()
-            .then(fn)
-            .then(step, function (e) {
+        if (!stack.length)
+          return Promise.resolve(undefined);
+        return (async function () {
+          var thrown, hasThrown = false;
+          for (var i = stack.length - 1; i >= 0; i--) {
+            try { await stack[i](); }
+            catch (e) {
               thrown = hasThrown
                 ? new SuppressedError(e, thrown) : e;
               hasThrown = true;
-              return step();
-            });
-        }
-        return Promise.resolve().then(step);
+            }
+          }
+          if (hasThrown) throw thrown;
+          return undefined;
+        })();
       });
       defMethod(Stack.prototype, Symbol.asyncDispose, function () {
         return this.disposeAsync();
@@ -9147,6 +9226,31 @@
         return this.dispose();
       });
     }
+    defMethod(Stack.prototype, "adopt", function (value, fn) {
+      var v = live(this, "adopt");
+      if (typeof fn !== "function")
+        throw new TypeError(String(fn) + " is not a function");
+      v.stack.push(function () { return fn(value); });
+      return value;
+    });
+    defMethod(Stack.prototype, "defer", function (fn) {
+      var v = live(this, "defer");
+      if (typeof fn !== "function")
+        throw new TypeError(String(fn) + " is not a function");
+      v.stack.push(function () { return fn(); });
+      return undefined;
+    });
+    defMethod(Stack.prototype, "move", function () {
+      var v = live(this, "move");
+      var out = new Stack();
+      state.get(out).stack = v.stack;
+      v.stack = [];
+      v.disposed = true;
+      return out;
+    });
+    defGetter(Stack.prototype, "disposed", function () {
+      return st(this, "disposed").disposed;
+    });
     try {
       Object.defineProperty(Stack.prototype, Symbol.toStringTag, {
         value: name, writable: false, configurable: true,

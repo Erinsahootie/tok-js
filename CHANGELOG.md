@@ -6,10 +6,42 @@ Tok family version, recorded in `VERSION`.
 
 ## Unreleased
 
+`using` / `await using` big round (tests 212-218 + module
+212), local only — push-ready, awaiting Erin's word + Dr
+lane headsync/lock. (Tests 187-211 pushed 2026-12-29 at
+0524fd25; 183-186 at 060d02d4.)
+
+- Explicit resource management declarations: `using` and
+  `await using` in blocks, function/module/script top level,
+  classic-for and for-of/for-await heads, generators and
+  async generators, class static blocks. Reverse-order
+  disposal, null/undefined skipped, method captured at
+  registration (before binding initialisation, so a dispose
+  getter sees TDZ), assignment to a using binding is a
+  TypeError, SuppressedError aggregation on abrupt exits.
+  `await using` prefers `Symbol.asyncDispose`, falls back to
+  `Symbol.dispose` and awaits its result; async disposal
+  yields a microtask iff an await-using registration
+  executed. `using` stays an ordinary identifier outside
+  declaration position. Eval top level and direct switch
+  cases reject using declarations, as in V8.
+- DisposableStack/AsyncDisposableStack integration: stacks
+  dispose at block exit under `using`/`await using`;
+  `use()` error messages and prototype member order match
+  Node; empty `disposeAsync()` resolves immediately.
+- Differential tests run Node with
+  `--js-explicit-resource-management` (Node 24 gates the
+  syntax behind that V8 flag; tok-js implements it
+  unconditionally). Known Node flag bugs not copied:
+  classic-for double disposal in some shapes, segfault on
+  `await using` in a classic-for head (tok-js implements
+  it), rejected sync-fallback promise escaping try/catch.
+- Caveat: disposal helpers live in the CLI runtime prelude
+  (`__tokUsing*`, locked globals). Pluto's page realm needs
+  the same helpers before page code can use `using` there.
+
 25 WPT/Test262 rounds (tests 187-211), most-used first,
-differential vs Node, local only — push-ready, awaiting
-Erin's word + Dr lane headsync/lock. (Tests 183-186 below
-pushed 2026-12-29 at 060d02d4.)
+differential vs Node. Pushed 2026-12-29 at 0524fd25.
 
 - Builtin constructor `prototype` descriptors locked
   (non-writable/non-enumerable/non-configurable); ordinary
