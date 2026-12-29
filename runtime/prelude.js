@@ -7160,6 +7160,38 @@
       "mark", "measure", "net", "quic", "resource"]),
     enumerable: true, configurable: true
   });
+  // Spec name for the observer callback list; the shorter
+  // PerformanceEntryList name stays as an alias.
+  var PerformanceObserverEntryList = PerformanceEntryList;
+  defGlobal("PerformanceObserverEntryList",
+    PerformanceObserverEntryList, false);
+  function PerformanceResourceTiming() {
+    throw new TypeError("Illegal constructor");
+  }
+  var perfResourceTimingProto =
+    Object.create(performanceEntryProto);
+  ["initiatorType", "nextHopProtocol", "workerStart",
+   "redirectStart", "redirectEnd", "fetchStart",
+   "domainLookupStart", "domainLookupEnd", "connectStart",
+   "connectEnd", "secureConnectionStart", "requestStart",
+   "responseStart", "responseEnd", "transferSize",
+   "encodedBodySize", "decodedBodySize", "responseStatus",
+   "serverTiming"].forEach(function (prop) {
+    defGetter(perfResourceTimingProto, prop, function () {
+      var b = perfEntryBrand.get(this);
+      if (!b)
+        throw new TypeError(
+          "PerformanceResourceTiming: illegal invocation");
+      if (prop === "serverTiming") return Object.freeze([]);
+      if (prop === "initiatorType" || prop === "nextHopProtocol")
+        return b[prop] || "";
+      return b[prop] || 0;
+    });
+  });
+  iface("PerformanceResourceTiming", PerformanceResourceTiming,
+    perfResourceTimingProto);
+  Object.setPrototypeOf(PerformanceResourceTiming,
+    PerformanceEntry);
 
   // ---- Web Locks + Scheduler (round 147) ----
   // Same-realm LockManager: exclusive/shared, ifAvailable,
@@ -7375,6 +7407,19 @@
   });
   Object.defineProperty(navigatorObj, Symbol.toStringTag,
     { value: "Navigator", configurable: true });
+  function Navigator() {
+    throw new TypeError("Illegal constructor");
+  }
+  var navigatorProto = {};
+  ["userAgent", "language", "languages", "onLine",
+   "hardwareConcurrency", "platform", "locks"]
+    .forEach(function (prop) {
+      defGetter(navigatorProto, prop, function () {
+        return navigatorObj[prop];
+      });
+    });
+  iface("Navigator", Navigator, navigatorProto);
+  Object.setPrototypeOf(navigatorObj, navigatorProto);
 
   // ---- MessageChannel / MessagePort / BroadcastChannel ----
   var messagePortBrand = new WeakMap();
@@ -8482,6 +8527,521 @@
   iface("TextDecoderStream", TextDecoderStream, textDecoderStreamProto);
   Object.setPrototypeOf(TextDecoderStream, TransformStream);
 
+
+  // ---- Iterator helpers (ES2025) ----
+  // All engine iterators share one prototype (Array/Map/Set/
+  // String/RegExp/generator chains pass through it), so the
+  // helpers live there once, as %IteratorPrototype% does.
+  var iteratorProto = Object.getPrototypeOf([].values());
+  function Iterator() {
+    if (!new.target)
+      throw new TypeError(
+        "Constructor Iterator requires 'new'");
+    if (new.target === Iterator)
+      throw new TypeError(
+        "Abstract class Iterator not directly constructable");
+  }
+  function iterCheck(self, name) {
+    if (!self || (typeof self !== "object" &&
+        typeof self !== "function") ||
+        typeof self.next !== "function")
+      throw new TypeError(
+        "Iterator.prototype." + name +
+        " called on incompatible receiver");
+  }
+  function iterClose(it) {
+    try {
+      if (it && typeof it.return === "function") it.return();
+    } catch (e) {}
+  }
+  function wrapIterator(nextFn, closeFn) {
+    var o = Object.create(iteratorProto);
+    var done = false;
+    o.next = function () {
+      if (done) return { value: undefined, done: true };
+      var r = nextFn();
+      if (r.done) done = true;
+      return r;
+    };
+    o.return = function (v) {
+      if (!done) { done = true; if (closeFn) closeFn(); }
+      return { value: v, done: true };
+    };
+    return o;
+  }
+  function helperFn(self, fn, name) {
+    iterCheck(self, name);
+    if (typeof fn !== "function")
+      throw new TypeError(
+        (typeof fn === "number" ? "number " : "") +
+        String(fn) + " is not a function");
+  }
+  defMethod(iteratorProto, "map", function (fn) {
+    helperFn(this, fn, "map");
+    var it = this, i = 0;
+    return wrapIterator(function () {
+      var r = it.next();
+      if (r.done) return r;
+      return { value: fn(r.value, i++), done: false };
+    }, function () { iterClose(it); });
+  });
+  defMethod(iteratorProto, "filter", function (fn) {
+    helperFn(this, fn, "filter");
+    var it = this, i = 0;
+    return wrapIterator(function () {
+      for (;;) {
+        var r = it.next();
+        if (r.done) return r;
+        if (fn(r.value, i++)) return r;
+      }
+    }, function () { iterClose(it); });
+  });
+  defMethod(iteratorProto, "take", function (limit) {
+    iterCheck(this, "take");
+    var n = Number(limit);
+    if (Number.isNaN(n))
+      throw new RangeError("NaN must be positive");
+    n = Math.trunc(n);
+    if (n < 0) throw new RangeError(n + " must be positive");
+    var it = this, left = n;
+    return wrapIterator(function () {
+      if (left <= 0) { iterClose(it);
+        return { value: undefined, done: true }; }
+      left--;
+      var r = it.next();
+      if (r.done) left = 0;
+      return r;
+    }, function () { iterClose(it); });
+  });
+  defMethod(iteratorProto, "drop", function (limit) {
+    iterCheck(this, "drop");
+    var n = Number(limit);
+    if (Number.isNaN(n))
+      throw new RangeError("NaN must be positive");
+    n = Math.trunc(n);
+    if (n < 0) throw new RangeError(n + " must be positive");
+    var it = this, skipped = false;
+    return wrapIterator(function () {
+      if (!skipped) {
+        skipped = true;
+        for (var i = 0; i < n; i++) {
+          if (it.next().done)
+            return { value: undefined, done: true };
+        }
+      }
+      return it.next();
+    }, function () { iterClose(it); });
+  });
+  defMethod(iteratorProto, "flatMap", function (fn) {
+    helperFn(this, fn, "flatMap");
+    var it = this, i = 0, inner = null;
+    return wrapIterator(function () {
+      for (;;) {
+        if (inner) {
+          var r = inner.next();
+          if (!r.done) return r;
+          inner = null;
+        }
+        var outer = it.next();
+        if (outer.done) return outer;
+        var mapped = fn(outer.value, i++);
+        if (!mapped || (typeof mapped !== "object" &&
+            typeof mapped !== "function"))
+          throw new TypeError(
+            "Iterator.prototype.flatMap: mapped value " +
+            "is not an object");
+        inner = typeof mapped.next === "function" ? mapped
+          : mapped[Symbol.iterator]();
+      }
+    }, function () { iterClose(inner); iterClose(it); });
+  });
+  defMethod(iteratorProto, "toArray", function () {
+    iterCheck(this, "toArray");
+    var out = [];
+    for (;;) {
+      var r = this.next();
+      if (r.done) return out;
+      out.push(r.value);
+    }
+  });
+  defMethod(iteratorProto, "forEach", function (fn) {
+    helperFn(this, fn, "forEach");
+    var i = 0;
+    for (;;) {
+      var r = this.next();
+      if (r.done) return undefined;
+      fn(r.value, i++);
+    }
+  });
+  defMethod(iteratorProto, "some", function (fn) {
+    helperFn(this, fn, "some");
+    var i = 0;
+    for (;;) {
+      var r = this.next();
+      if (r.done) return false;
+      if (fn(r.value, i++)) { iterClose(this); return true; }
+    }
+  });
+  defMethod(iteratorProto, "every", function (fn) {
+    helperFn(this, fn, "every");
+    var i = 0;
+    for (;;) {
+      var r = this.next();
+      if (r.done) return true;
+      if (!fn(r.value, i++)) { iterClose(this); return false; }
+    }
+  });
+  defMethod(iteratorProto, "find", function (fn) {
+    helperFn(this, fn, "find");
+    var i = 0;
+    for (;;) {
+      var r = this.next();
+      if (r.done) return undefined;
+      if (fn(r.value, i++)) { iterClose(this); return r.value; }
+    }
+  });
+  defMethod(iteratorProto, "reduce", function (fn) {
+    helperFn(this, fn, "reduce");
+    var i = 0, acc;
+    if (arguments.length > 1) {
+      acc = arguments[1];
+    } else {
+      var first = this.next();
+      if (first.done)
+        throw new TypeError(
+          "Reduce of a done iterator with no initial value");
+      acc = first.value;
+      i = 1;
+    }
+    for (;;) {
+      var r = this.next();
+      if (r.done) return acc;
+      acc = fn(acc, r.value, i++);
+    }
+  });
+  if (!iteratorProto[Symbol.iterator]) {
+    defMethod(iteratorProto, Symbol.iterator, function () {
+      return this;
+    });
+  }
+  // No Symbol.toStringTag here: this shared prototype is
+  // also the Array/Map/Set iterator prototype in tok-js,
+  // whose tags the engine supplies per iterator kind.
+  Iterator.prototype = iteratorProto;
+  try {
+    Object.defineProperty(iteratorProto, "constructor", {
+      value: Iterator, writable: true, configurable: true,
+      enumerable: false
+    });
+  } catch (e) {}
+  defMethod(Iterator, "from", function (obj) {
+    if (!obj || (typeof obj !== "object" &&
+        typeof obj !== "function"))
+      throw new TypeError(
+        "Iterator.from called on non-object");
+    var it;
+    if (typeof obj.next === "function") {
+      it = obj;
+    } else if (typeof obj[Symbol.iterator] === "function") {
+      it = obj[Symbol.iterator]();
+    } else {
+      throw new TypeError(
+        "Iterator.from called on non-iterable");
+    }
+    if (Object.getPrototypeOf(it) === iteratorProto ||
+        it instanceof Iterator)
+      return it;
+    // Wrap foreign iterators so helpers chain off them.
+    return wrapIterator(function () { return it.next(); },
+      function () { iterClose(it); });
+  });
+  defGlobal("Iterator", Iterator, false);
+
+
+  // ---- DisposableStack / AsyncDisposableStack ----
+  // (The `using` declaration syntax is parser work, not here.)
+  function makeDisposableStack(async) {
+    var state = new WeakMap();
+    var name = async ? "AsyncDisposableStack" : "DisposableStack";
+    function Stack() {
+      if (!new.target)
+        throw new TypeError(
+          "Constructor " + name + " requires 'new'");
+      state.set(this, { disposed: false, stack: [] });
+    }
+    function st(self, method) {
+      var v = state.get(self);
+      if (!v)
+        throw new TypeError(name + ".prototype." + method +
+          " called on incompatible receiver");
+      return v;
+    }
+    function live(self, method) {
+      var v = st(self, method);
+      if (v.disposed)
+        throw new ReferenceError("Cannot call " + name +
+          ".prototype." + method +
+          " on an already-disposed " + name);
+      return v;
+    }
+    defMethod(Stack.prototype, "use", function (value) {
+      var v = live(this, "use");
+      if (value === null || value === undefined) return value;
+      if (typeof value !== "object" &&
+          typeof value !== "function")
+        throw new TypeError(
+          "An object is expected with `using` declarations");
+      var method = async
+        ? (value[Symbol.asyncDispose] || value[Symbol.dispose])
+        : value[Symbol.dispose];
+      if (typeof method !== "function")
+        throw new TypeError(
+          "An object is expected with `using` declarations");
+      v.stack.push(function () { return method.call(value); });
+      return value;
+    });
+    defMethod(Stack.prototype, "adopt", function (value, fn) {
+      var v = live(this, "adopt");
+      if (typeof fn !== "function")
+        throw new TypeError(String(fn) + " is not a function");
+      v.stack.push(function () { return fn(value); });
+      return value;
+    });
+    defMethod(Stack.prototype, "defer", function (fn) {
+      var v = live(this, "defer");
+      if (typeof fn !== "function")
+        throw new TypeError(String(fn) + " is not a function");
+      v.stack.push(function () { return fn(); });
+      return undefined;
+    });
+    defMethod(Stack.prototype, "move", function () {
+      var v = live(this, "move");
+      var out = new Stack();
+      state.get(out).stack = v.stack;
+      v.stack = [];
+      v.disposed = true;
+      return out;
+    });
+    defGetter(Stack.prototype, "disposed", function () {
+      return st(this, "disposed").disposed;
+    });
+    if (async) {
+      defMethod(Stack.prototype, "disposeAsync", function () {
+        var v;
+        try { v = st(this, "disposeAsync"); }
+        catch (e) { return Promise.reject(e); }
+        if (v.disposed) return Promise.resolve(undefined);
+        v.disposed = true;
+        var stack = v.stack;
+        v.stack = [];
+        var i = stack.length - 1;
+        var thrown, hasThrown = false;
+        function step() {
+          if (i < 0) {
+            if (hasThrown) throw thrown;
+            return undefined;
+          }
+          var fn = stack[i--];
+          return Promise.resolve()
+            .then(fn)
+            .then(step, function (e) {
+              thrown = hasThrown
+                ? new SuppressedError(e, thrown) : e;
+              hasThrown = true;
+              return step();
+            });
+        }
+        return Promise.resolve().then(step);
+      });
+      defMethod(Stack.prototype, Symbol.asyncDispose, function () {
+        return this.disposeAsync();
+      });
+    } else {
+      defMethod(Stack.prototype, "dispose", function () {
+        var v = st(this, "dispose");
+        if (v.disposed) return undefined;
+        v.disposed = true;
+        var stack = v.stack;
+        v.stack = [];
+        var thrown, hasThrown = false;
+        for (var i = stack.length - 1; i >= 0; i--) {
+          try { stack[i](); }
+          catch (e) {
+            thrown = hasThrown
+              ? new SuppressedError(e, thrown) : e;
+            hasThrown = true;
+          }
+        }
+        if (hasThrown) throw thrown;
+        return undefined;
+      });
+      defMethod(Stack.prototype, Symbol.dispose, function () {
+        return this.dispose();
+      });
+    }
+    try {
+      Object.defineProperty(Stack.prototype, Symbol.toStringTag, {
+        value: name, writable: false, configurable: true,
+        enumerable: false
+      });
+    } catch (e) {}
+    try {
+      Object.defineProperty(Stack, "name",
+        { value: name, configurable: true });
+    } catch (e) {}
+    defGlobal(name, Stack, false);
+    return Stack;
+  }
+  makeDisposableStack(false);
+  makeDisposableStack(true);
+
+
+  // ---- SharedArrayBuffer + Atomics (single-realm) ----
+  // Honest limit: tok-js realms do not share memory across
+  // workers and crossOriginIsolated is false, so this SAB is
+  // an ArrayBuffer that typed arrays/atomics accept; the
+  // atomic operations themselves are exact single-threaded.
+  function SharedArrayBuffer(length, options) {
+    if (!new.target)
+      throw new TypeError(
+        "Constructor SharedArrayBuffer requires 'new'");
+    var max = options && options.maxByteLength !== undefined
+      ? Number(options.maxByteLength) : undefined;
+    var buf = max !== undefined
+      ? new ArrayBuffer(length, { maxByteLength: max })
+      : new ArrayBuffer(length);
+    Object.setPrototypeOf(buf, SharedArrayBuffer.prototype);
+    return buf;
+  }
+  // SAB is NOT an ArrayBuffer subclass in spec, so its
+  // prototype delegates to the ArrayBuffer accessors by hand.
+  SharedArrayBuffer.prototype = Object.create(Object.prototype);
+  ["byteLength", "maxByteLength"].forEach(function (prop) {
+    var desc = Object.getOwnPropertyDescriptor(
+      ArrayBuffer.prototype, prop);
+    if (desc && desc.get)
+      defGetter(SharedArrayBuffer.prototype, prop, desc.get);
+  });
+  defGetter(SharedArrayBuffer.prototype, "growable", function () {
+    var desc = Object.getOwnPropertyDescriptor(
+      ArrayBuffer.prototype, "resizable");
+    return desc && desc.get ? desc.get.call(this) : false;
+  });
+  defMethod(SharedArrayBuffer.prototype, "grow", function (n) {
+    return ArrayBuffer.prototype.resize.call(this, n);
+  });
+  defMethod(SharedArrayBuffer.prototype, "slice",
+    function (begin, end) {
+      var out = ArrayBuffer.prototype.slice.call(this, begin, end);
+      Object.setPrototypeOf(out, SharedArrayBuffer.prototype);
+      return out;
+    });
+  try {
+    Object.defineProperty(SharedArrayBuffer.prototype,
+      Symbol.toStringTag, {
+        value: "SharedArrayBuffer", writable: false,
+        configurable: true, enumerable: false
+      });
+  } catch (e) {}
+  defGlobal("SharedArrayBuffer", SharedArrayBuffer, false);
+
+  var Atomics = {};
+  var atomicKinds = ["Int8Array", "Uint8Array", "Int16Array",
+    "Uint16Array", "Int32Array", "Uint32Array",
+    "BigInt64Array", "BigUint64Array"];
+  function atomicCheck(ta, index, waitable) {
+    var kind = ta && ta.constructor && ta.constructor.name;
+    if (atomicKinds.indexOf(kind) < 0)
+      throw new TypeError(Object.prototype.toString.call(ta) +
+        " is not an integer typed array.");
+    if (waitable && kind !== "Int32Array" &&
+        kind !== "BigInt64Array")
+      throw new TypeError(Object.prototype.toString.call(ta) +
+        " is not an Int32Array or BigInt64Array.");
+    var i = Number(index);
+    i = Number.isNaN(i) ? 0 : Math.trunc(i);
+    if (i < 0 || i >= ta.length)
+      throw new RangeError("Invalid atomic access index");
+    return i;
+  }
+  function atomicOp(name, fn) {
+    defMethod(Atomics, name, function (ta, index, value) {
+      var i = atomicCheck(ta, index, false);
+      var old = ta[i];
+      if (fn) ta[i] = fn(old, value);
+      return name === "store" ? ta[i] : old;
+    });
+  }
+  atomicOp("load", null);
+  atomicOp("store", function (o, v) { return v; });
+  atomicOp("add", function (o, v) { return o + v; });
+  atomicOp("sub", function (o, v) { return o - v; });
+  atomicOp("and", function (o, v) { return o & v; });
+  atomicOp("or", function (o, v) { return o | v; });
+  atomicOp("xor", function (o, v) { return o ^ v; });
+  atomicOp("exchange", function (o, v) { return v; });
+  defMethod(Atomics, "compareExchange",
+    function (ta, index, expected, replacement) {
+      var i = atomicCheck(ta, index, false);
+      var old = ta[i];
+      // Typed-array store normalises expected for compare.
+      var probe = new ta.constructor(1);
+      probe[0] = expected;
+      if (old === probe[0]) ta[i] = replacement;
+      return old;
+    });
+  defMethod(Atomics, "isLockFree", function (size) {
+    return [1, 2, 4, 8].indexOf(Number(size)) >= 0;
+  });
+  defMethod(Atomics, "notify", function (ta, index) {
+    atomicCheck(ta, index, true);
+    return 0;
+  });
+  function atomicWait(ta, index, value, timeout) {
+    var i = atomicCheck(ta, index, true);
+    var probe = new ta.constructor(1);
+    probe[0] = value;
+    if (ta[i] !== probe[0]) return "not-equal";
+    var t = timeout === undefined ? Infinity : Number(timeout);
+    if (!(t > 0)) return "timed-out";
+    // No other realm can notify us (single-realm SAB), so a
+    // finite wait can only time out; spin briefly for short
+    // timeouts, refuse to block the realm indefinitely.
+    if (t === Infinity)
+      throw new TypeError(
+        "Atomics.wait would block: no shared realm can notify");
+    var end = Date.now() + Math.min(t, 1000);
+    while (Date.now() < end) { /* bounded spin */ }
+    return "timed-out";
+  }
+  defMethod(Atomics, "wait", atomicWait);
+  defMethod(Atomics, "waitAsync",
+    function (ta, index, value, timeout) {
+      var i = atomicCheck(ta, index, true);
+      var probe = new ta.constructor(1);
+      probe[0] = value;
+      if (ta[i] !== probe[0])
+        return { async: false, value: "not-equal" };
+      var t = timeout === undefined ? Infinity : Number(timeout);
+      if (!(t > 0))
+        return { async: false, value: "timed-out" };
+      return {
+        async: true,
+        value: new Promise(function (resolve) {
+          setTimeout(function () { resolve("timed-out"); },
+            Math.min(t, 2147483647));
+        })
+      };
+    });
+  defMethod(Atomics, "pause", function () { return undefined; });
+  try {
+    Object.defineProperty(Atomics, Symbol.toStringTag, {
+      value: "Atomics", writable: false, configurable: true,
+      enumerable: false
+    });
+  } catch (e) {}
+  defGlobal("Atomics", Atomics, false);
+
   // __TOK_NODE_COMPAT_SECTION__
 
   // ---- install globals ----
@@ -8508,6 +9068,8 @@
    ArrayBuffer, DataView, Crypto, SubtleCrypto, CryptoKey,
    Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure,
    PerformanceObserver, PerformanceEntryList,
+   PerformanceObserverEntryList, PerformanceResourceTiming,
+   Navigator,
    MessageChannel, MessagePort, BroadcastChannel,
    ReadableStream, ReadableStreamDefaultReader,
    ReadableStreamDefaultController, ReadableByteStreamController,
