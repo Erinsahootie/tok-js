@@ -4139,97 +4139,3521 @@
   if (builtinNames.indexOf("bun") < 0) builtinNames.push("bun");
 
   // ---- Node/Bun/Deno parity rounds 239-249 (Erin) ----
-  // 239: Temporal.Instant subset + Date#toTemporalInstant.
+  // ---- Temporal depth (tests 250-258) ----
+  // Replaces the 239 Instant-only subset with PlainDate,
+  // PlainTime, PlainDateTime, ZonedDateTime, Duration, Now
+  // (plus PlainYearMonth/PlainMonthDay and legacy
+  // Calendar/TimeZone objects), compare/add/subtract/
+  // until/since/round/with/equals/toString throughout.
+  // Honest bounds: iso8601 calendar only (other calendars
+  // throw RangeError, same as runtime/intl.js); named time
+  // zones are the Intl rule table (~50 zones, shared via
+  // INTL_ZONES/intlZoneOffset) plus offset zones and
+  // Etc/GMT+-n -- an unknown IANA name throws RangeError
+  // rather than guessing an offset. Both modern spellings
+  // (calendarId/timeZoneId, Now.timeZoneId()) and the older
+  // draft spellings Node 24 --harmony-temporal exposes
+  // (calendar/timeZone objects, Now.timeZone()) are present.
+  function tRange(msg) { throw new RangeError(msg); }
+  function tType(msg) { throw new TypeError(msg); }
+  function tBrand(self, ctor, what) {
+    if (!(self instanceof ctor))
+      tType(what + ": incompatible receiver");
+    return self;
+  }
+  function tPad(n, w) {
+    var s = String(Math.abs(n));
+    while (s.length < w) s = "0" + s;
+    return s;
+  }
+  function tFloorDiv(a, b) { return Math.floor(a / b); }
+  function tIsLeap(y) {
+    return y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  }
+  var T_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31,
+    30, 31];
+  function tDaysInMonth(y, mo) {
+    return mo === 2 && tIsLeap(y) ? 29 : T_MONTH_DAYS[mo - 1];
+  }
+  // Howard Hinnant's civil <-> epoch-day algorithms; epoch
+  // day 0 is 1970-01-01 (a Thursday).
+  function tDaysFromCivil(y, mo, d) {
+    var yy = mo <= 2 ? y - 1 : y;
+    var era = tFloorDiv(yy, 400);
+    var yoe = yy - era * 400;
+    var mp = mo > 2 ? mo - 3 : mo + 9;
+    var doy = tFloorDiv(153 * mp + 2, 5) + d - 1;
+    var doe = yoe * 365 + tFloorDiv(yoe, 4) -
+      tFloorDiv(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
+  }
+  function tCivilFromDays(z) {
+    var zz = z + 719468;
+    var era = tFloorDiv(zz, 146097);
+    var doe = zz - era * 146097;
+    var yoe = tFloorDiv(doe - tFloorDiv(doe, 1460) +
+      tFloorDiv(doe, 36524) - tFloorDiv(doe, 146096), 365);
+    var y = yoe + era * 400;
+    var doy = doe - (365 * yoe + tFloorDiv(yoe, 4) -
+      tFloorDiv(yoe, 100));
+    var mp = tFloorDiv(5 * doy + 2, 153);
+    var d = doy - tFloorDiv(153 * mp + 2, 5) + 1;
+    var mo = mp < 10 ? mp + 3 : mp - 9;
+    return { y: mo <= 2 ? y + 1 : y, mo: mo, d: d };
+  }
+  var T_MIN_DAY = tDaysFromCivil(-271821, 4, 20);
+  var T_MAX_DAY = tDaysFromCivil(275760, 9, 13);
+  function tCheckDateRange(y, mo, d) {
+    var day = tDaysFromCivil(y, mo, d);
+    if (day < T_MIN_DAY || day > T_MAX_DAY)
+      tRange("Temporal: date out of range");
+  }
+  function tDayOfWeek(y, mo, d) {
+    var n = tDaysFromCivil(y, mo, d) + 3;
+    return ((n % 7) + 7) % 7 + 1;  // Monday=1 .. Sunday=7
+  }
+  function tDayOfYear(y, mo, d) {
+    return tDaysFromCivil(y, mo, d) - tDaysFromCivil(y, 1, 1) + 1;
+  }
+  function tWeekOfYear(y, mo, d) {
+    var epoch = tDaysFromCivil(y, mo, d);
+    var thursday = epoch + (4 - tDayOfWeek(y, mo, d));
+    var isoYear = tCivilFromDays(thursday).y;
+    return {
+      week: tFloorDiv(thursday - tDaysFromCivil(isoYear, 1, 1),
+        7) + 1,
+      year: isoYear
+    };
+  }
+  function tFmtYear(y) {
+    if (y >= 0 && y <= 9999) return tPad(y, 4);
+    return (y < 0 ? "-" : "+") + tPad(y, 6);
+  }
+  function tFmtDate(y, mo, d) {
+    return tFmtYear(y) + "-" + tPad(mo, 2) + "-" + tPad(d, 2);
+  }
+  function tFracDigits(fracNs, digits) {
+    // fracNs: nanoseconds within the second (0..999999999).
+    if (digits === undefined || digits === "auto") {
+      if (fracNs === 0) return "";
+      var s = tPad(fracNs, 9).replace(/0+$/, "");
+      return "." + s;
+    }
+    if (digits === 0) return "";
+    return "." + tPad(fracNs, 9).slice(0, digits);
+  }
+  function tFmtTime(h, mi, s, ms, us, ns, opts) {
+    // opts: {fractionalSecondDigits, smallestUnit} already
+    // validated/rounded by caller via tRoundTimeFields.
+    var out = tPad(h, 2) + ":" + tPad(mi, 2);
+    if (opts && opts.smallestUnit === "minute") return out;
+    out += ":" + tPad(s, 2);
+    var frac = ms * 1000000 + us * 1000 + ns;
+    var digits = opts ? opts.fractionalSecondDigits : undefined;
+    if (opts && opts.smallestUnit === "second" &&
+        digits === undefined)
+      digits = 0;
+    if (opts && opts.smallestUnit === "millisecond" &&
+        digits === undefined)
+      digits = 3;
+    if (opts && opts.smallestUnit === "microsecond" &&
+        digits === undefined)
+      digits = 6;
+    if (opts && opts.smallestUnit === "nanosecond" &&
+        digits === undefined)
+      digits = 9;
+    return out + tFracDigits(frac, digits);
+  }
+  function tFmtOffset(offsetNs) {
+    var sign = offsetNs < 0 ? "-" : "+";
+    var abs = Math.abs(offsetNs);
+    var totalSec = Math.floor(abs / 1000000000);
+    var h = Math.floor(totalSec / 3600);
+    var mi = Math.floor(totalSec % 3600 / 60);
+    var s = totalSec % 60;
+    var out = sign + tPad(h, 2) + ":" + tPad(mi, 2);
+    if (s !== 0 || abs % 1000000000 !== 0) {
+      out += ":" + tPad(s, 2);
+      out += tFracDigits(abs % 1000000000, undefined);
+    }
+    return out;
+  }
+  var T_UNITS = ["year", "month", "week", "day", "hour",
+    "minute", "second", "millisecond", "microsecond",
+    "nanosecond"];
+  function tUnitRank(u) { return T_UNITS.indexOf(u); }
+  function tNormUnit(v, what) {
+    if (v === undefined) return undefined;
+    var s = String(v);
+    if (s === "auto") return "auto";
+    if (s.length > 1 && s.charAt(s.length - 1) === "s")
+      s = s.slice(0, -1);
+    if (T_UNITS.indexOf(s) < 0)
+      tRange("Temporal: invalid " + (what || "unit") +
+        " '" + v + "'");
+    return s;
+  }
+  var T_UNIT_NS = {
+    day: 86400000000000n, hour: 3600000000000n,
+    minute: 60000000000n, second: 1000000000n,
+    millisecond: 1000000n, microsecond: 1000n, nanosecond: 1n
+  };
+  function tOpts(options) {
+    if (options === undefined) return {};
+    if (options === null ||
+        (typeof options !== "object" &&
+         typeof options !== "function"))
+      tType("Temporal: options must be an object");
+    return options;
+  }
+  function tEnumOpt(options, name, allowed, def) {
+    var v = options[name];
+    if (v === undefined) return def;
+    v = String(v);
+    if (allowed.indexOf(v) < 0)
+      tRange("Temporal: invalid " + name + " '" + v + "'");
+    return v;
+  }
+  function tOverflow(options) {
+    return tEnumOpt(tOpts(options), "overflow",
+      ["constrain", "reject"], "constrain");
+  }
+  function tRoundingMode(options, def) {
+    return tEnumOpt(tOpts(options), "roundingMode",
+      ["ceil", "floor", "expand", "trunc", "halfCeil",
+       "halfFloor", "halfExpand", "halfTrunc", "halfEven"],
+      def || "halfExpand");
+  }
+  function tRoundingIncrement(options) {
+    var v = tOpts(options).roundingIncrement;
+    if (v === undefined) return 1;
+    v = Number(v);
+    if (!isFinite(v) || Math.trunc(v) !== v || v < 1)
+      tRange("Temporal: invalid roundingIncrement");
+    return v;
+  }
+  function tCheckIncrement(unit, increment) {
+    if (increment === 1) return;
+    var max = { hour: 24, minute: 60, second: 60,
+      millisecond: 1000, microsecond: 1000,
+      nanosecond: 1000 }[unit];
+    if (max === undefined || increment >= max ||
+        max % increment !== 0)
+      tRange("Temporal: roundingIncrement does not divide " +
+        unit);
+  }
+  // Round the BigInt quotient num/den (den > 0) to an integer
+  // per a Temporal rounding mode. Returns BigInt.
+  function tRoundQuotient(num, den, mode) {
+    var q = num / den;
+    var r = num % den;
+    if (r === 0n) return q;
+    var sign = num < 0n ? -1n : 1n;
+    if (mode === "trunc") return q;
+    if (mode === "ceil") return num > 0n ? q + 1n : q;
+    if (mode === "floor") return num < 0n ? q - 1n : q;
+    if (mode === "expand") return q + sign;
+    var twice = (r < 0n ? -r : r) * 2n;
+    if (twice < den) return q;
+    if (twice > den) return q + sign;
+    // Exactly half.
+    if (mode === "halfExpand") return q + sign;
+    if (mode === "halfTrunc") return q;
+    if (mode === "halfCeil") return num > 0n ? q + 1n : q;
+    if (mode === "halfFloor") return num < 0n ? q - 1n : q;
+    // halfEven
+    return q % 2n === 0n ? q : q + sign;
+  }
+  function tRoundNumberTo(value, increment, mode) {
+    var q = value / increment;
+    var trunc = Math.trunc(q);
+    var frac = q - trunc;
+    var sign = q < 0 ? -1 : 1;
+    var out;
+    if (frac === 0) out = trunc;
+    else if (mode === "trunc") out = trunc;
+    else if (mode === "ceil") out = q > 0 ? trunc + 1 : trunc;
+    else if (mode === "floor") out = q < 0 ? trunc - 1 : trunc;
+    else if (mode === "expand") out = trunc + sign;
+    else if (Math.abs(frac) < 0.5) out = trunc;
+    else if (Math.abs(frac) > 0.5) out = trunc + sign;
+    else if (mode === "halfExpand") out = trunc + sign;
+    else if (mode === "halfTrunc") out = trunc;
+    else if (mode === "halfCeil") out = q > 0 ? trunc + 1 : trunc;
+    else if (mode === "halfFloor") out = q < 0 ? trunc - 1 : trunc;
+    else out = trunc % 2 === 0 ? trunc : trunc + sign;
+    return out * increment;
+  }
+  function tIntField(obj, name) {
+    var v = obj[name];
+    if (v === undefined) return undefined;
+    var n = Number(v);
+    if (!isFinite(n) || Math.trunc(n) !== n)
+      tRange("Temporal: field '" + name +
+        "' must be an integer");
+    return n === 0 ? 0 : n;
+  }
+  function tCalendarIdOf(value) {
+    if (value === undefined) return "iso8601";
+    if (typeof value === "string") {
+      if (value.toLowerCase() === "iso8601") return "iso8601";
+      tRange("Temporal: calendar '" + value +
+        "' is not supported (iso8601 only)");
+    }
+    if (value && typeof value === "object") {
+      if (typeof value.calendarId === "string")
+        return tCalendarIdOf(value.calendarId);
+      if (value.calendar !== undefined &&
+          typeof value.calendar !== "object")
+        return tCalendarIdOf(value.calendar);
+      if (value.calendar && typeof value.calendar.id === "string")
+        return tCalendarIdOf(value.calendar.id);
+      if (typeof value.id === "string")
+        return tCalendarIdOf(value.id);
+    }
+    tType("Temporal: invalid calendar");
+  }
+  function tCheckCalendarField(obj) {
+    if (obj.calendar !== undefined) tCalendarIdOf(obj.calendar);
+    if (obj.calendarId !== undefined)
+      tCalendarIdOf(obj.calendarId);
+  }
+  function tMonthFromFields(obj) {
+    var month = tIntField(obj, "month");
+    var code = obj.monthCode;
+    if (code !== undefined) {
+      var m = /^M(\d{2})(L)?$/.exec(String(code));
+      if (!m) tRange("Temporal: invalid monthCode '" + code + "'");
+      if (m[2]) tRange("Temporal: leap monthCode '" + code +
+        "' is not in the iso8601 calendar");
+      var fromCode = Number(m[1]);
+      if (fromCode < 1 || fromCode > 12)
+        tRange("Temporal: monthCode out of range");
+      if (month !== undefined && month !== fromCode)
+        tRange("Temporal: month and monthCode disagree");
+      month = fromCode;
+    }
+    return month;
+  }
+  function tRegulateDate(y, mo, d, overflow) {
+    if (overflow === "reject") {
+      if (mo < 1 || mo > 12)
+        tRange("Temporal: month out of range");
+      if (d < 1 || d > tDaysInMonth(y, mo))
+        tRange("Temporal: day out of range");
+    } else {
+      mo = Math.min(12, Math.max(1, mo));
+      d = Math.min(tDaysInMonth(y, mo), Math.max(1, d));
+    }
+    tCheckDateRange(y, mo, d);
+    return { y: y, mo: mo, d: d };
+  }
+  var T_TIME_LIMITS = [23, 59, 59, 999, 999, 999];
+  function tRegulateTime(f, overflow) {
+    var names = ["hour", "minute", "second", "millisecond",
+      "microsecond", "nanosecond"];
+    var out = [];
+    for (var i = 0; i < 6; i++) {
+      var v = f[i];
+      if (overflow === "reject") {
+        if (v < 0 || v > T_TIME_LIMITS[i])
+          tRange("Temporal: " + names[i] + " out of range");
+      } else {
+        v = Math.min(T_TIME_LIMITS[i], Math.max(0, v));
+      }
+      out.push(v);
+    }
+    return out;
+  }
+  function tTimeFieldsOf(obj) {
+    return [
+      tIntField(obj, "hour") || 0,
+      tIntField(obj, "minute") || 0,
+      tIntField(obj, "second") || 0,
+      tIntField(obj, "millisecond") || 0,
+      tIntField(obj, "microsecond") || 0,
+      tIntField(obj, "nanosecond") || 0
+    ];
+  }
+  function tTimeNsOfDay(f) {
+    // f: [h, mi, s, ms, us, ns]; result < 8.64e13, exact.
+    return (((f[0] * 60 + f[1]) * 60 + f[2]) * 1000 + f[3]) *
+      1000000 + f[4] * 1000 + f[5];
+  }
+  function tTimeFieldsFromNs(ns) {
+    var s = Math.floor(ns / 1000000000);
+    var frac = ns - s * 1000000000;
+    return [Math.floor(s / 3600), Math.floor(s % 3600 / 60),
+      s % 60, Math.floor(frac / 1000000),
+      Math.floor(frac % 1000000 / 1000), frac % 1000];
+  }
+  // ---- Duration field records ----
+  // Internal record: {y, mo, w, d, h, mi, s, ms, us, ns},
+  // all integers, all nonzero fields the same sign.
+  var T_DUR_KEYS = ["y", "mo", "w", "d", "h", "mi", "s", "ms",
+    "us", "ns"];
+  var T_DUR_NAMES = ["years", "months", "weeks", "days",
+    "hours", "minutes", "seconds", "milliseconds",
+    "microseconds", "nanoseconds"];
+  function tDurZero() {
+    return { y: 0, mo: 0, w: 0, d: 0, h: 0, mi: 0, s: 0,
+      ms: 0, us: 0, ns: 0 };
+  }
+  function tDurSign(f) {
+    for (var i = 0; i < 10; i++) {
+      var v = f[T_DUR_KEYS[i]];
+      if (v > 0) return 1;
+      if (v < 0) return -1;
+    }
+    return 0;
+  }
+  function tDurCheck(f) {
+    var sign = 0;
+    for (var i = 0; i < 10; i++) {
+      var v = f[T_DUR_KEYS[i]];
+      if (!isFinite(v) || Math.trunc(v) !== v)
+        tRange("Temporal.Duration: fields must be integers");
+      if (Math.abs(v) > 9007199254740991)
+        tRange("Temporal.Duration: field too large");
+      if (v !== 0) {
+        if (sign !== 0 && (v > 0) !== (sign > 0))
+          tRange("Temporal.Duration: mixed-sign fields");
+        sign = v > 0 ? 1 : -1;
+      }
+      if (v === 0) f[T_DUR_KEYS[i]] = 0;
+    }
+    return f;
+  }
+  function tDurTimeNs(f) {
+    return ((BigInt(f.h) * 60n + BigInt(f.mi)) * 60n +
+      BigInt(f.s)) * 1000000000n + BigInt(f.ms) * 1000000n +
+      BigInt(f.us) * 1000n + BigInt(f.ns);
+  }
+  function tDurLargestUnit(f) {
+    for (var i = 0; i < 10; i++)
+      if (f[T_DUR_KEYS[i]] !== 0) return T_UNITS[i];
+    return "nanosecond";
+  }
+  function tDurHasCalendar(f) {
+    return f.y !== 0 || f.mo !== 0 || f.w !== 0;
+  }
+  // Balance a signed nanosecond count into time fields with
+  // `largest` absorbing everything above it (largest is a
+  // time unit or "day", day = 24h here).
+  function tBalanceTimeNs(totalNs, largest) {
+    var f = tDurZero();
+    var sign = totalNs < 0n ? -1 : 1;
+    var abs = totalNs < 0n ? -totalNs : totalNs;
+    var units = ["day", "hour", "minute", "second",
+      "millisecond", "microsecond", "nanosecond"];
+    var keys = ["d", "h", "mi", "s", "ms", "us", "ns"];
+    var start = units.indexOf(largest);
+    if (start < 0) start = 1;
+    for (var i = start; i < units.length; i++) {
+      var per = T_UNIT_NS[units[i]];
+      var q = abs / per;
+      abs = abs - q * per;
+      f[keys[i]] = sign * Number(q);
+    }
+    return f;
+  }
+  // Balance sub-largest fields upward (ns -> us -> ... up to
+  // `largest`), leaving larger fields untouched.
+  function tBalanceDuration(f, largest) {
+    var out = tDurZero();
+    var i;
+    for (i = 0; i < 10; i++) out[T_DUR_KEYS[i]] = f[T_DUR_KEYS[i]];
+    var largestRank = tUnitRank(largest);
+    if (largestRank >= 3) {
+      // Day-or-smaller largest: fold days+time through ns.
+      var total = BigInt(out.d) * T_UNIT_NS.day +
+        tDurTimeNs(out);
+      var balanced = tBalanceTimeNs(total, largest);
+      out.d = balanced.d; out.h = balanced.h;
+      out.mi = balanced.mi; out.s = balanced.s;
+      out.ms = balanced.ms; out.us = balanced.us;
+      out.ns = balanced.ns;
+    }
+    return tDurCheck(out);
+  }
+  function tParseDurationString(str) {
+    var m = /^([+-])?P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+(?:[.,]\d+)?)H)?(?:(\d+(?:[.,]\d+)?)M)?(?:(\d+(?:[.,]\d+)?)S)?)?$/i
+      .exec(str);
+    if (!m) return null;
+    var hasDate = m[2] !== undefined || m[3] !== undefined ||
+      m[4] !== undefined || m[5] !== undefined;
+    var hasTime = m[6] !== undefined || m[7] !== undefined ||
+      m[8] !== undefined;
+    if (!hasDate && !hasTime) return null;
+    if (str.indexOf("T") >= 0 || str.indexOf("t") >= 0) {
+      if (!hasTime) return null;
+    }
+    var sign = m[1] === "-" ? -1 : 1;
+    var f = tDurZero();
+    f.y = sign * Number(m[2] || 0);
+    f.mo = sign * Number(m[3] || 0);
+    f.w = sign * Number(m[4] || 0);
+    f.d = sign * Number(m[5] || 0);
+    // A fraction is allowed only on the smallest time unit
+    // present; it cascades into the smaller units.
+    var parts = [
+      [m[6], "h", 3600000000000n, "mi"],
+      [m[7], "mi", 60000000000n, "s"],
+      [m[8], "s", 1000000000n, "ms"]
+    ];
+    var fracSeen = false;
+    for (var i = 0; i < 3; i++) {
+      var raw = parts[i][0];
+      if (raw === undefined) continue;
+      if (fracSeen) return null;
+      var dot = raw.search(/[.,]/);
+      if (dot >= 0) {
+        fracSeen = true;
+        var whole = raw.slice(0, dot);
+        var frac = raw.slice(dot + 1);
+        if (frac.length > 9) frac = frac.slice(0, 9);
+        f[parts[i][1]] = sign * Number(whole);
+        // The fraction cascades into smaller units only.
+        var fracNs = BigInt(frac) * parts[i][2] /
+          BigInt(Math.pow(10, frac.length));
+        var cascaded = tBalanceTimeNs(
+          BigInt(sign) * fracNs, parts[i][3]);
+        f.h += cascaded.h; f.mi += cascaded.mi;
+        f.s += cascaded.s; f.ms += cascaded.ms;
+        f.us += cascaded.us; f.ns += cascaded.ns;
+      } else {
+        f[parts[i][1]] = sign * Number(raw);
+      }
+    }
+    return tDurCheck(f);
+  }
+  function tDurFromValue(value) {
+    if (value instanceof TemporalDuration) return value._f;
+    if (typeof value === "string") {
+      var parsed = tParseDurationString(value);
+      if (!parsed)
+        tRange("Temporal.Duration: invalid duration string '" +
+          value + "'");
+      return parsed;
+    }
+    if (value && typeof value === "object") {
+      var f = tDurZero();
+      var any = false;
+      for (var i = 0; i < 10; i++) {
+        var v = tIntField(value, T_DUR_NAMES[i]);
+        if (v !== undefined) {
+          any = true;
+          f[T_DUR_KEYS[i]] = v;
+        }
+      }
+      if (!any)
+        tType("Temporal.Duration: object has no duration " +
+          "fields");
+      return tDurCheck(f);
+    }
+    tType("Temporal.Duration: invalid value");
+  }
+  function tFmtDuration(f, opts) {
+    var sign = tDurSign(f);
+    if (sign === 0) {
+      if (opts && opts.fractionalSecondDigits !== undefined &&
+          opts.fractionalSecondDigits !== "auto" &&
+          opts.fractionalSecondDigits > 0)
+        return "PT0." +
+          tPad(0, opts.fractionalSecondDigits) + "S";
+      return "PT0S";
+    }
+    var out = sign < 0 ? "-P" : "P";
+    if (f.y) out += Math.abs(f.y) + "Y";
+    if (f.mo) out += Math.abs(f.mo) + "M";
+    if (f.w) out += Math.abs(f.w) + "W";
+    if (f.d) out += Math.abs(f.d) + "D";
+    var time = "";
+    if (f.h) time += Math.abs(f.h) + "H";
+    if (f.mi) time += Math.abs(f.mi) + "M";
+    var fracNs = Math.abs(f.ms) * 1000000 +
+      Math.abs(f.us) * 1000 + Math.abs(f.ns);
+    var digits = opts ? opts.fractionalSecondDigits : undefined;
+    if (f.s || fracNs ||
+        (digits !== undefined && digits !== "auto")) {
+      time += Math.abs(f.s) + tFracDigits(fracNs, digits) + "S";
+    }
+    if (time) out += "T" + time;
+    return out;
+  }
+  // ---- ISO string parsing ----
+  // Returns {y,mo,d,hasDate,time:[6]|null,offsetNs (null if
+  // absent),z,zone (canonical id or null)} or null.
+  function tParseAnnotations(rest, out) {
+    while (rest.length > 0) {
+      var m = /^\[(!)?([^\]]+)\]/.exec(rest);
+      if (!m) return false;
+      rest = rest.slice(m[0].length);
+      var body = m[2];
+      var eq = body.indexOf("=");
+      if (eq >= 0) {
+        var key = body.slice(0, eq);
+        var val = body.slice(eq + 1);
+        if (key === "u-ca") {
+          if (val.toLowerCase() !== "iso8601") {
+            if (m[1])
+              tRange("Temporal: calendar '" + val +
+                "' is not supported (iso8601 only)");
+            tRange("Temporal: calendar '" + val +
+              "' is not supported (iso8601 only)");
+          }
+        } else if (m[1]) {
+          tRange("Temporal: unknown critical annotation '" +
+            body + "'");
+        }
+      } else {
+        if (out.zone !== null)
+          tRange("Temporal: multiple time zone annotations");
+        out.zone = tCanonicalZone(body);
+      }
+    }
+    return true;
+  }
+  function tParseOffsetString(str) {
+    var m = /^([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2})(?:[.,](\d{1,9}))?)?$/
+      .exec(str);
+    if (!m) return null;
+    var h = Number(m[2]);
+    var mi = Number(m[3] || 0);
+    var s = Number(m[4] || 0);
+    if (h > 23 || mi > 59 || s > 59) return null;
+    var frac = m[5] ? Number((m[5] + "000000000").slice(0, 9)) : 0;
+    var ns = ((h * 60 + mi) * 60 + s) * 1000000000 + frac;
+    return m[1] === "-" ? -ns : ns;
+  }
+  function tParseDateTimeString(str) {
+    var out = { y: 0, mo: 0, d: 0, hasDate: false, time: null,
+      offsetNs: null, z: false, zone: null };
+    var m = /^([+-]\d{6}|\d{4})(?:-(\d{2})-(\d{2})|(\d{2})(\d{2}))?(?:[Tt ](\d{2})(?::(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?|(\d{2})(?:(\d{2})(?:[.,](\d{1,9}))?)?)?)?([Zz]|[+-]\d{2}(?::?\d{2}(?::?\d{2}(?:[.,]\d{1,9})?)?)?)?((?:\[[^\]]+\])*)$/
+      .exec(str);
+    if (m) {
+      out.hasDate = true;
+      out.y = Number(m[1]);
+      var mo = m[2] !== undefined ? m[2] : m[4];
+      var d = m[3] !== undefined ? m[3] : m[5];
+      if (mo === undefined) {
+        // Year-only / year-month strings are not full dates;
+        // PlainYearMonth handles its own grammar.
+        return null;
+      }
+      out.mo = Number(mo);
+      out.d = Number(d);
+      if (out.mo < 1 || out.mo > 12 ||
+          out.d < 1 || out.d > tDaysInMonth(out.y, out.mo))
+        tRange("Temporal: invalid date '" + str + "'");
+      tCheckDateRange(out.y, out.mo, out.d);
+      if (m[6] !== undefined) {
+        var mi = m[7] !== undefined ? m[7] : m[10];
+        var s = m[8] !== undefined ? m[8] : m[11];
+        var frac = m[9] !== undefined ? m[9] : m[12];
+        out.time = tCheckedTime(Number(m[6]),
+          Number(mi || 0), Number(s || 0), frac, str);
+      }
+      if (m[13] !== undefined) {
+        if (m[13] === "Z" || m[13] === "z") {
+          out.z = true;
+          out.offsetNs = 0;
+        } else {
+          out.offsetNs = tParseOffsetString(m[13]);
+          if (out.offsetNs === null)
+            tRange("Temporal: invalid offset in '" + str + "'");
+        }
+      }
+      if (m[14] && !tParseAnnotations(m[14], out)) return null;
+      return out;
+    }
+    // Time-only string: [T]HH[:MM[:SS[.frac]]] [offset] [zone]
+    m = /^[Tt]?(\d{2})(?::(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?)?([Zz]|[+-]\d{2}(?::?\d{2}(?::?\d{2}(?:[.,]\d{1,9})?)?)?)?((?:\[[^\]]+\])*)$/
+      .exec(str);
+    if (m) {
+      out.time = tCheckedTime(Number(m[1]), Number(m[2] || 0),
+        Number(m[3] || 0), m[4], str);
+      if (m[5] !== undefined) {
+        if (m[5] === "Z" || m[5] === "z") {
+          out.z = true;
+          out.offsetNs = 0;
+        } else {
+          out.offsetNs = tParseOffsetString(m[5]);
+          if (out.offsetNs === null)
+            tRange("Temporal: invalid offset in '" + str + "'");
+        }
+      }
+      if (m[6] && !tParseAnnotations(m[6], out)) return null;
+      return out;
+    }
+    return null;
+  }
+  function tCheckedTime(h, mi, s, frac, str) {
+    if (h > 23 || mi > 59 || s > 60)
+      tRange("Temporal: invalid time in '" + str + "'");
+    if (s === 60) s = 59;  // leap second, regulated down
+    var fracNs = frac ?
+      Number((frac + "000000000").slice(0, 9)) : 0;
+    return [h, mi, s, Math.floor(fracNs / 1000000),
+      Math.floor(fracNs % 1000000 / 1000), fracNs % 1000];
+  }
+  // ---- Time zones ----
+  // Named zones resolve through the Intl rule table; a few
+  // common aliases point at a table entry's rules while
+  // keeping their own canonical id.
+  var T_ZONE_ALIASES = {
+    "America/Detroit": "America/New_York",
+    "America/Indiana/Indianapolis": "America/New_York",
+    "America/Kentucky/Louisville": "America/New_York",
+    "America/Winnipeg": "America/Chicago",
+    "America/Edmonton": "America/Denver",
+    "America/Boise": "America/Denver",
+    "America/Tijuana": "America/Los_Angeles",
+    "Europe/Busingen": "Europe/Berlin",
+    "Europe/Zurich": "Europe/Berlin",
+    "Europe/Vienna": "Europe/Berlin",
+    "Europe/Prague": "Europe/Berlin",
+    "Europe/Brussels": "Europe/Paris",
+    "Asia/Calcutta": "Asia/Kolkata",
+    "Asia/Chongqing": "Asia/Shanghai",
+    "Asia/Ulan_Bator": "Asia/Shanghai",
+    "Australia/Canberra": "Australia/Sydney",
+    "Australia/Hobart": "Australia/Sydney",
+    "Pacific/Chatham": null
+  };
+  function tCanonicalZone(value) {
+    if (value instanceof TemporalZonedDateTime)
+      return value._tz;
+    if (value && typeof value === "object") {
+      if (typeof value.timeZoneId === "string")
+        return tCanonicalZone(value.timeZoneId);
+      if (value.timeZone !== undefined &&
+          typeof value.timeZone !== "object")
+        return tCanonicalZone(value.timeZone);
+      if (value.timeZone &&
+          typeof value.timeZone.id === "string")
+        return tCanonicalZone(value.timeZone.id);
+      if (typeof value.id === "string")
+        return tCanonicalZone(value.id);
+      tType("Temporal: invalid time zone");
+    }
+    var str = String(value);
+    var offset = tParseOffsetString(str);
+    if (offset !== null) return tFmtOffset(offset);
+    var lower = str.toLowerCase();
+    if (lower === "utc" || lower === "etc/utc" ||
+        lower === "gmt" || lower === "etc/gmt" ||
+        lower === "etc/universal" || lower === "universal" ||
+        lower === "zulu" || lower === "etc/zulu" ||
+        lower === "etc/greenwich" || lower === "greenwich")
+      return "UTC";
+    var etc = /^etc\/gmt([+-])(\d{1,2})$/i.exec(str);
+    if (etc) {
+      var n = Number(etc[2]);
+      if (n > 14) tRange("Temporal: invalid time zone '" +
+        str + "'");
+      return "Etc/GMT" + etc[1] + n;
+    }
+    var key;
+    for (key in INTL_ZONES) {
+      if (key.toLowerCase() === lower)
+        return key === "Etc/UTC" ? "UTC" : key;
+    }
+    for (key in T_ZONE_ALIASES) {
+      if (key.toLowerCase() === lower &&
+          T_ZONE_ALIASES[key] !== null)
+        return key;
+    }
+    tRange("Temporal: unknown time zone '" + str +
+      "' (tok-js zone table covers ~50 IANA zones)");
+  }
+  function tZoneOffsetNs(zone, epochMs) {
+    var offset = tParseOffsetString(zone);
+    if (offset !== null) return offset;
+    var etc = /^Etc\/GMT([+-])(\d{1,2})$/.exec(zone);
+    if (etc)
+      return (etc[1] === "+" ? -1 : 1) * Number(etc[2]) *
+        3600000000000;
+    if (zone === "America/Santiago") {
+      // Chile: DST from the first Saturday of September at
+      // 24:00 (-04 -> -03) to the first Saturday of April at
+      // 24:00 (-03 -> -04). The Intl nth-Sunday table cannot
+      // express "Sunday after the first Saturday", so compute
+      // the transitions directly.
+      var year = new Date(epochMs).getUTCFullYear();
+      var start = tSantiagoTransition(year, 8, 4);
+      var end = tSantiagoTransition(year, 3, 3);
+      var dst = epochMs >= start || epochMs < end;
+      return (dst ? -180 : -240) * 60000000000;
+    }
+    var ruleZone = T_ZONE_ALIASES[zone] || zone;
+    var info = intlZoneOffset(ruleZone, epochMs);
+    if (!info)
+      tRange("Temporal: unknown time zone '" + zone + "'");
+    return info.offset * 60000000000;
+  }
+  function tSantiagoTransition(year, monthIndex, hourUtc) {
+    // Sunday after the first Saturday of the month, hourUtc.
+    var first = new Date(Date.UTC(year, monthIndex, 1));
+    var dow = first.getUTCDay();
+    var firstSaturday = 1 + ((6 - dow + 7) % 7);
+    return Date.UTC(year, monthIndex, firstSaturday + 1,
+      hourUtc);
+  }
+  function tLocalZoneId() {
+    return tCanonicalZone(intlLocalZoneName());
+  }
+  // Wall-clock fields -> epoch nanoseconds in `zone`, with
+  // Temporal disambiguation for DST gaps/folds. offsetNs is
+  // an offset carried by the input string/object (or null)
+  // and offsetOption says how to treat a mismatch.
+  function tWallToEpochNs(y, mo, d, time, zone,
+      disambiguation, offsetNs, offsetOption) {
+    var wallNs = BigInt(tDaysFromCivil(y, mo, d)) *
+      T_UNIT_NS.day + BigInt(tTimeNsOfDay(time));
+    if (offsetNs !== null && offsetNs !== undefined &&
+        offsetOption === "use")
+      return wallNs - BigInt(offsetNs);
+    // Candidate offsets around the wall time; a candidate is
+    // real if the zone actually has that offset at the
+    // resulting instant.
+    var dayMs = 86400000;
+    var wallMs = Number(wallNs / 1000000n);
+    var candidates = [];
+    var probes = [wallMs - 2 * dayMs, wallMs, wallMs + 2 * dayMs];
+    for (var i = 0; i < probes.length; i++) {
+      var off = tZoneOffsetNs(zone, probes[i]);
+      if (candidates.indexOf(off) < 0) candidates.push(off);
+    }
+    var valid = [];
+    for (i = 0; i < candidates.length; i++) {
+      var epoch = wallNs - BigInt(candidates[i]);
+      var actual = tZoneOffsetNs(zone,
+        Number(epoch / 1000000n));
+      if (actual === candidates[i]) valid.push(epoch);
+    }
+    valid.sort(function (a, b) { return a < b ? -1 : 1; });
+    if (offsetNs !== null && offsetNs !== undefined &&
+        offsetOption !== "ignore" && offsetOption !== "prefer") {
+      // "reject" (the default): the carried offset must be
+      // one of the real offsets for this wall time.
+      for (i = 0; i < valid.length; i++) {
+        if (wallNs - valid[i] === BigInt(offsetNs))
+          return valid[i];
+      }
+      tRange("Temporal: offset " + tFmtOffset(offsetNs) +
+        " does not match time zone " + zone +
+        " for this date/time");
+    }
+    if (offsetNs !== null && offsetNs !== undefined &&
+        offsetOption === "prefer") {
+      for (i = 0; i < valid.length; i++) {
+        if (wallNs - valid[i] === BigInt(offsetNs))
+          return valid[i];
+      }
+    }
+    if (valid.length === 1) return valid[0];
+    if (valid.length >= 2) {
+      // Fold: wall time happens twice.
+      if (disambiguation === "reject")
+        tRange("Temporal: ambiguous local time in " + zone);
+      return disambiguation === "later" ?
+        valid[valid.length - 1] : valid[0];
+    }
+    // Gap: wall time never happens. The offset increases
+    // across the gap; "later"/"compatible" shift the wall
+    // time forward past it, "earlier" shifts it back.
+    if (disambiguation === "reject")
+      tRange("Temporal: nonexistent local time in " + zone);
+    var offBefore = tZoneOffsetNs(zone, wallMs - 2 * dayMs);
+    var offAfter = tZoneOffsetNs(zone, wallMs + 2 * dayMs);
+    if (disambiguation === "earlier")
+      return wallNs - BigInt(offAfter);
+    return wallNs - BigInt(offBefore);
+  }
+  function tEpochToWall(epochNs, zone) {
+    var offsetNs = tZoneOffsetNs(zone,
+      Number(epochNs / 1000000n));
+    var wallNs = epochNs + BigInt(offsetNs);
+    var day = wallNs / T_UNIT_NS.day;
+    var rem = wallNs % T_UNIT_NS.day;
+    if (rem < 0n) { day -= 1n; rem += T_UNIT_NS.day; }
+    var date = tCivilFromDays(Number(day));
+    return { y: date.y, mo: date.mo, d: date.d,
+      time: tTimeFieldsFromNs(Number(rem)),
+      offsetNs: offsetNs };
+  }
+  // ---- Calendar arithmetic cores ----
+  function tAddDateFields(y, mo, d, dur, overflow) {
+    var totalMonths = y * 12 + (mo - 1) + dur.y * 12 + dur.mo;
+    var ny = tFloorDiv(totalMonths, 12);
+    var nmo = totalMonths - ny * 12 + 1;
+    var nd = d;
+    var dim = tDaysInMonth(ny, nmo);
+    if (nd > dim) {
+      if (overflow === "reject")
+        tRange("Temporal: day out of range after adding " +
+          "years/months");
+      nd = dim;
+    }
+    var epoch = tDaysFromCivil(ny, nmo, nd) + dur.w * 7 + dur.d;
+    var out = tCivilFromDays(epoch);
+    tCheckDateRange(out.y, out.mo, out.d);
+    return out;
+  }
+  function tCompareDate(a, b) {
+    var x = tDaysFromCivil(a.y, a.mo, a.d);
+    var y = tDaysFromCivil(b.y, b.mo, b.d);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  // Difference of two dates as a duration record with the
+  // given largest unit (year/month/week/day).
+  function tDateUntil(start, end, largest) {
+    var f = tDurZero();
+    var startDay = tDaysFromCivil(start.y, start.mo, start.d);
+    var endDay = tDaysFromCivil(end.y, end.mo, end.d);
+    if (startDay === endDay) return f;
+    var sign = endDay > startDay ? 1 : -1;
+    if (largest === "day" || largest === "week") {
+      var days = endDay - startDay;
+      if (largest === "week") {
+        f.w = Math.trunc(days / 7);
+        f.d = days - f.w * 7;
+      } else {
+        f.d = days;
+      }
+      return f;
+    }
+    var totalMonths = (end.y - start.y) * 12 +
+      (end.mo - start.mo);
+    var candidate = tAddDateFields(start.y, start.mo, start.d,
+      { y: 0, mo: totalMonths, w: 0, d: 0 }, "constrain");
+    if ((sign > 0 && tCompareDate(candidate, end) > 0) ||
+        (sign < 0 && tCompareDate(candidate, end) < 0)) {
+      totalMonths -= sign;
+      candidate = tAddDateFields(start.y, start.mo, start.d,
+        { y: 0, mo: totalMonths, w: 0, d: 0 }, "constrain");
+    }
+    f.d = endDay - tDaysFromCivil(candidate.y, candidate.mo,
+      candidate.d);
+    if (largest === "year") {
+      f.y = Math.trunc(totalMonths / 12);
+      f.mo = totalMonths - f.y * 12;
+    } else {
+      f.mo = totalMonths;
+    }
+    return tDurCheck(f);
+  }
+  function tSinceOptions(options) {
+    if (options === undefined) return undefined;
+    var opts = tOpts(options);
+    var out = {};
+    for (var key in opts) out[key] = opts[key];
+    var mirror = { ceil: "floor", floor: "ceil",
+      halfCeil: "halfFloor", halfFloor: "halfCeil" };
+    if (out.roundingMode !== undefined &&
+        mirror[out.roundingMode] !== undefined)
+      out.roundingMode = mirror[out.roundingMode];
+    return out;
+  }
+  function tNegateDuration(f) {
+    var out = tDurZero();
+    for (var i = 0; i < 10; i++)
+      out[T_DUR_KEYS[i]] = f[T_DUR_KEYS[i]] === 0 ? 0 :
+        -f[T_DUR_KEYS[i]];
+    return out;
+  }
+  // ---- Add/until cores on field records ----
+  function tAddToDateTimeFields(date, time, dur, overflow) {
+    var date2 = tAddDateFields(date.y, date.mo, date.d, dur,
+      overflow);
+    var total = BigInt(tTimeNsOfDay(time)) + tDurTimeNs(dur);
+    var carry = total / T_UNIT_NS.day;
+    var rem = total % T_UNIT_NS.day;
+    if (rem < 0n) { carry -= 1n; rem += T_UNIT_NS.day; }
+    var epoch = tDaysFromCivil(date2.y, date2.mo, date2.d) +
+      Number(carry);
+    var date3 = tCivilFromDays(epoch);
+    tCheckDateRange(date3.y, date3.mo, date3.d);
+    return { date: date3,
+      time: tTimeFieldsFromNs(Number(rem)) };
+  }
+  function tAddToPlainDateFields(date, dur, overflow) {
+    var carry = tDurTimeNs(dur) / T_UNIT_NS.day;
+    var withCarry = tDurZero();
+    var i;
+    for (i = 0; i < 10; i++)
+      withCarry[T_DUR_KEYS[i]] = dur[T_DUR_KEYS[i]];
+    withCarry.d += Number(carry);
+    withCarry.h = withCarry.mi = withCarry.s = 0;
+    withCarry.ms = withCarry.us = withCarry.ns = 0;
+    return tAddDateFields(date.y, date.mo, date.d, withCarry,
+      overflow);
+  }
+  function tZonedWall(zdt) {
+    return { y: zdt._y, mo: zdt._mo, d: zdt._d,
+      time: [zdt._h, zdt._mi, zdt._s, zdt._ms, zdt._us,
+        zdt._ns] };
+  }
+  function tAddToZonedEpoch(zdt, dur, overflow) {
+    if (dur.y !== 0 || dur.mo !== 0 || dur.w !== 0 ||
+        dur.d !== 0) {
+      // Calendar units move the wall clock; the time part
+      // then elapses exactly from the intermediate instant.
+      var wall = tZonedWall(zdt);
+      var date2 = tAddDateFields(wall.y, wall.mo, wall.d, dur,
+        overflow);
+      var intermediate = tWallToEpochNs(date2.y, date2.mo,
+        date2.d, wall.time, zdt._tz, "compatible", null, null);
+      return intermediate + tDurTimeNs(dur);
+    }
+    return zdt._epochNs + tDurTimeNs(dur);
+  }
+  function tUntilOptions(options, autoLargest, minRank,
+      maxRank, what) {
+    var opts = tOpts(options);
+    var largest = tNormUnit(opts.largestUnit, "largestUnit");
+    if (largest === undefined || largest === "auto")
+      largest = autoLargest;
+    if (tUnitRank(largest) < minRank ||
+        tUnitRank(largest) > maxRank)
+      tRange("Temporal." + what + ": largestUnit '" + largest +
+        "' is out of range");
+    var smallest = tNormUnit(opts.smallestUnit,
+      "smallestUnit");
+    if (smallest === "auto") smallest = undefined;
+    if (smallest !== undefined) {
+      if (tUnitRank(smallest) < tUnitRank(largest) ||
+          tUnitRank(smallest) < minRank ||
+          tUnitRank(smallest) > maxRank)
+        tRange("Temporal." + what + ": smallestUnit '" +
+          smallest + "' is out of range");
+    }
+    var increment = tRoundingIncrement(opts);
+    if (smallest !== undefined) {
+      if (smallest === "day" && increment !== 1 && maxRank > 3)
+        tRange("Temporal." + what +
+          ": roundingIncrement must be 1 for days");
+      if (smallest !== "day")
+        tCheckIncrement(smallest, increment);
+    }
+    return { largest: largest, smallest: smallest,
+      increment: increment,
+      mode: tRoundingMode(opts, "trunc") };
+  }
+  // A "point" is a relativeTo anchor: {kind, obj} with obj a
+  // PlainDate / PlainDateTime / ZonedDateTime / PlainYearMonth.
+  function tPointFromRelative(value) {
+    if (value instanceof TemporalPlainDate)
+      return { kind: "date", obj: value };
+    if (value instanceof TemporalPlainDateTime)
+      return { kind: "datetime", obj: value };
+    if (value instanceof TemporalZonedDateTime)
+      return { kind: "zoned", obj: value };
+    if (value instanceof TemporalPlainYearMonth)
+      return { kind: "yearmonth", obj: value };
+    if (typeof value === "string") {
+      var parsed = tParseDateTimeString(value);
+      if (!parsed)
+        tRange("Temporal: invalid relativeTo '" + value + "'");
+      if (parsed.zone !== null || parsed.offsetNs !== null)
+        return { kind: "zoned",
+          obj: TemporalZonedDateTime.from(value) };
+      if (parsed.time !== null)
+        return { kind: "datetime",
+          obj: TemporalPlainDateTime.from(value) };
+      return { kind: "date",
+        obj: TemporalPlainDate.from(value) };
+    }
+    if (value && typeof value === "object") {
+      if (value.timeZone !== undefined ||
+          value.timeZoneId !== undefined)
+        return { kind: "zoned",
+          obj: TemporalZonedDateTime.from(value) };
+      if (value.hour !== undefined ||
+          value.minute !== undefined ||
+          value.second !== undefined)
+        return { kind: "datetime",
+          obj: TemporalPlainDateTime.from(value) };
+      return { kind: "date",
+        obj: TemporalPlainDate.from(value) };
+    }
+    tType("Temporal: relativeTo must be a Temporal object, " +
+      "string, or fields object");
+  }
+  function tPointAdd(point, dur) {
+    var o = point.obj;
+    if (point.kind === "date") {
+      var d = tAddToPlainDateFields(
+        { y: o._y, mo: o._mo, d: o._d }, dur, "constrain");
+      return { kind: "date",
+        obj: new TemporalPlainDate(d.y, d.mo, d.d) };
+    }
+    if (point.kind === "datetime") {
+      var r = tAddToDateTimeFields(
+        { y: o._y, mo: o._mo, d: o._d },
+        [o._h, o._mi, o._s, o._ms, o._us, o._ns], dur,
+        "constrain");
+      return { kind: "datetime", obj: new TemporalPlainDateTime(
+        r.date.y, r.date.mo, r.date.d, r.time[0], r.time[1],
+        r.time[2], r.time[3], r.time[4], r.time[5]) };
+    }
+    if (point.kind === "zoned") {
+      return { kind: "zoned", obj: new TemporalZonedDateTime(
+        tAddToZonedEpoch(o, dur, "constrain"), o._tz) };
+    }
+    // yearmonth
+    var totalMonths = o._y * 12 + (o._mo - 1) + dur.y * 12 +
+      dur.mo;
+    var ny = tFloorDiv(totalMonths, 12);
+    return { kind: "yearmonth", obj: new TemporalPlainYearMonth(
+      ny, totalMonths - ny * 12 + 1, "iso8601", o._d) };
+  }
+  function tPointMeasure(point) {
+    var o = point.obj;
+    if (point.kind === "zoned") return o._epochNs;
+    var days = BigInt(tDaysFromCivil(o._y, o._mo,
+      point.kind === "yearmonth" ? 1 : o._d));
+    var ns = days * T_UNIT_NS.day;
+    if (point.kind === "datetime")
+      ns += BigInt(tTimeNsOfDay(
+        [o._h, o._mi, o._s, o._ms, o._us, o._ns]));
+    return ns;
+  }
+  function tPointUntilFields(point, other, largest) {
+    var a = point.obj;
+    var b = other.obj;
+    if (point.kind === "date" || point.kind === "yearmonth") {
+      return tDateUntil(
+        { y: a._y, mo: a._mo,
+          d: point.kind === "yearmonth" ? 1 : a._d },
+        { y: b._y, mo: b._mo,
+          d: point.kind === "yearmonth" ? 1 : b._d },
+        largest);
+    }
+    if (point.kind === "datetime") {
+      return tDateTimeUntilExact(
+        { y: a._y, mo: a._mo, d: a._d,
+          time: [a._h, a._mi, a._s, a._ms, a._us, a._ns] },
+        { y: b._y, mo: b._mo, d: b._d,
+          time: [b._h, b._mi, b._s, b._ms, b._us, b._ns] },
+        largest);
+    }
+    return tZonedUntilExact(a, b, largest);
+  }
+  function tDateTimeMeasureNs(f) {
+    return BigInt(tDaysFromCivil(f.y, f.mo, f.d)) *
+      T_UNIT_NS.day + BigInt(tTimeNsOfDay(f.time));
+  }
+  function tDateTimeUntilExact(start, end, largest) {
+    if (tUnitRank(largest) >= 4) {
+      return tBalanceTimeNs(
+        tDateTimeMeasureNs(end) - tDateTimeMeasureNs(start),
+        largest);
+    }
+    var startNs = tDateTimeMeasureNs(start);
+    var endNs = tDateTimeMeasureNs(end);
+    if (startNs === endNs) return tDurZero();
+    var sign = endNs > startNs ? 1 : -1;
+    var startTimeNs = tTimeNsOfDay(start.time);
+    var endTimeNs = tTimeNsOfDay(end.time);
+    var adj = { y: end.y, mo: end.mo, d: end.d };
+    if ((sign > 0 && endTimeNs < startTimeNs) ||
+        (sign < 0 && endTimeNs > startTimeNs)) {
+      adj = tCivilFromDays(
+        tDaysFromCivil(end.y, end.mo, end.d) - sign);
+    }
+    var f = tDateUntil(start, adj, largest);
+    var intermediateDate = tAddDateFields(start.y, start.mo,
+      start.d, f, "constrain");
+    var remainder = endNs - tDateTimeMeasureNs(
+      { y: intermediateDate.y, mo: intermediateDate.mo,
+        d: intermediateDate.d, time: start.time });
+    var time = tBalanceTimeNs(remainder, "hour");
+    f.h = time.h; f.mi = time.mi; f.s = time.s;
+    f.ms = time.ms; f.us = time.us; f.ns = time.ns;
+    return tDurCheck(f);
+  }
+  function tZonedUntilExact(start, end, largest) {
+    if (tUnitRank(largest) >= 4) {
+      return tBalanceTimeNs(end._epochNs - start._epochNs,
+        largest);
+    }
+    if (start._epochNs === end._epochNs) return tDurZero();
+    var sign = end._epochNs > start._epochNs ? 1 : -1;
+    var startWall = tZonedWall(start);
+    var endWall = tZonedWall(end);
+    var startTimeNs = tTimeNsOfDay(startWall.time);
+    var endTimeNs = tTimeNsOfDay(endWall.time);
+    var adj = { y: endWall.y, mo: endWall.mo, d: endWall.d };
+    if ((sign > 0 && endTimeNs < startTimeNs) ||
+        (sign < 0 && endTimeNs > startTimeNs)) {
+      adj = tCivilFromDays(tDaysFromCivil(endWall.y,
+        endWall.mo, endWall.d) - sign);
+    }
+    var f = tDateUntil(startWall, adj, largest);
+    var intermediate = new TemporalZonedDateTime(
+      tAddToZonedEpoch(start, f, "constrain"), start._tz);
+    var remainder = end._epochNs - intermediate._epochNs;
+    var time = tBalanceTimeNs(remainder, "hour");
+    f.h = time.h; f.mi = time.mi; f.s = time.s;
+    f.ms = time.ms; f.us = time.us; f.ns = time.ns;
+    return tDurCheck(f);
+  }
+  function tDurWithUnit(unit, value) {
+    var f = tDurZero();
+    f[T_DUR_KEYS[tUnitRank(unit)]] = value;
+    return f;
+  }
+  // Fractional total of a duration in `unit`, using
+  // relativePoint (a tPointFromRelative result or null) to
+  // price calendar units.
+  function tDurationTotal(f, unit, relativePoint) {
+    var sign = tDurSign(f);
+    if (sign === 0) return 0;
+    var rank = tUnitRank(unit);
+    if (rank <= 3) {
+      // Calendar-unit totals price the time part in whole
+      // days first (rounded halfExpand): PT36H is 2 days,
+      // P90DT11H is 90 days, however the total is then
+      // expressed. This matches Temporal's TotalDuration.
+      var dayCarry = tRoundQuotient(tDurTimeNs(f),
+        T_UNIT_NS.day, "halfExpand");
+      var f2 = tDurZero();
+      for (var i = 0; i < 10; i++)
+        f2[T_DUR_KEYS[i]] = f[T_DUR_KEYS[i]];
+      f2.d += Number(dayCarry);
+      f2.h = f2.mi = f2.s = f2.ms = f2.us = f2.ns = 0;
+      f = tDurCheck(f2);
+      if (unit === "day" && !tDurHasCalendar(f))
+        return f.d;
+      if (relativePoint === null)
+        tRange("Temporal.Duration: relativeTo is required " +
+          "to total in " + unit + "s");
+      var end = tPointAdd(relativePoint, f);
+      var wholeFields = tPointUntilFields(relativePoint, end,
+        unit);
+      var whole = wholeFields[T_DUR_KEYS[rank]];
+      var base = tPointAdd(relativePoint,
+        tDurWithUnit(unit, whole));
+      var next = tPointAdd(relativePoint,
+        tDurWithUnit(unit, whole + sign));
+      var denom = Number(tPointMeasure(next) -
+        tPointMeasure(base));
+      var numer = Number(tPointMeasure(end) -
+        tPointMeasure(base));
+      return whole + sign * (numer / denom);
+    }
+    // Time-unit total.
+    if (!tDurHasCalendar(f) &&
+        !(relativePoint !== null &&
+          relativePoint.kind === "zoned" && f.d !== 0)) {
+      var totalNs = BigInt(f.d) * T_UNIT_NS.day +
+        tDurTimeNs(f);
+      return Number(totalNs) / Number(T_UNIT_NS[unit]);
+    }
+    if (relativePoint === null)
+      tRange("Temporal.Duration: relativeTo is required " +
+        "to total in " + unit + "s");
+    var end2 = tPointAdd(relativePoint, f);
+    return Number(tPointMeasure(end2) -
+      tPointMeasure(relativePoint)) /
+      Number(T_UNIT_NS[unit]);
+  }
+  // Round/balance duration fields to largest/smallest.
+  function tRoundDurationFields(f, largest, smallest,
+      increment, mode, relativePoint) {
+    var largestRank = tUnitRank(largest);
+    var smallestRank = tUnitRank(smallest);
+    if (smallest === "nanosecond" && increment === 1 &&
+        largestRank >= 3 && !tDurHasCalendar(f) &&
+        !(relativePoint !== null &&
+          relativePoint.kind === "zoned" &&
+          largest === "day")) {
+      // Pure balancing of days+time (day = 24h).
+      var total0 = BigInt(f.d) * T_UNIT_NS.day +
+        tDurTimeNs(f);
+      return tBalanceTimeNs(total0, largest);
+    }
+    if (largestRank <= 2 || smallestRank <= 2 ||
+        (relativePoint !== null &&
+         relativePoint.kind === "zoned" && largest === "day")) {
+      if (relativePoint === null)
+        tRange("Temporal.Duration: relativeTo is required " +
+          "to round with calendar units");
+      if (smallest === "nanosecond" && increment === 1) {
+        var endExact = tPointAdd(relativePoint, f);
+        return tPointUntilFields(relativePoint, endExact,
+          largest);
+      }
+      if (smallestRank >= 4) {
+        // Round only the time remainder of the exact
+        // largest-balanced form, then re-balance through the
+        // endpoint so a carry lands in the calendar part.
+        var end1 = tPointAdd(relativePoint, f);
+        var exact = tPointUntilFields(relativePoint, end1,
+          largest);
+        var incNs = BigInt(increment) * T_UNIT_NS[smallest];
+        var roundedTime = tRoundQuotient(tDurTimeNs(exact),
+          incNs, mode) * incNs;
+        var candidate = tDurZero();
+        var i;
+        for (i = 0; i < 10; i++)
+          candidate[T_DUR_KEYS[i]] = exact[T_DUR_KEYS[i]];
+        var timePart = tBalanceTimeNs(roundedTime, "hour");
+        candidate.h = timePart.h; candidate.mi = timePart.mi;
+        candidate.s = timePart.s; candidate.ms = timePart.ms;
+        candidate.us = timePart.us; candidate.ns = timePart.ns;
+        if (tDurSign(candidate) !== 0 &&
+            tDurSign(f) !== 0 &&
+            tDurSign(candidate) !== tDurSign(f)) {
+          // Rounding crossed zero; the rounded duration is
+          // the time part alone.
+          return tBalanceTimeNs(roundedTime, largest);
+        }
+        var end2 = tPointAdd(relativePoint, candidate);
+        return tPointUntilFields(relativePoint, end2, largest);
+      }
+      // Calendar smallest unit: total, round, reconstruct.
+      var total = tDurationTotal(f, smallest, relativePoint);
+      var rounded = tRoundNumberTo(total, increment, mode);
+      var end3 = tPointAdd(relativePoint,
+        tDurWithUnit(smallest, rounded));
+      return tPointUntilFields(relativePoint, end3, largest);
+    }
+    // Largest is day-or-smaller, smallest is day-or-smaller,
+    // and no zoned day-length variation: day = 24h.
+    var fields = f;
+    if (tDurHasCalendar(f)) {
+      if (relativePoint === null)
+        tRange("Temporal.Duration: relativeTo is required " +
+          "to round calendar durations");
+      var end4 = tPointAdd(relativePoint, f);
+      fields = tPointUntilFields(relativePoint, end4, "day");
+    }
+    var totalNs = BigInt(fields.d) * T_UNIT_NS.day +
+      tDurTimeNs(fields);
+    var inc = BigInt(increment) * T_UNIT_NS[smallest];
+    var roundedNs = tRoundQuotient(totalNs, inc, mode) * inc;
+    return tBalanceTimeNs(roundedNs, largest);
+  }
+  function tDurationAddFields(a, b, relativePoint) {
+    if (relativePoint !== null ||
+        tDurHasCalendar(a) || tDurHasCalendar(b)) {
+      if (relativePoint === null)
+        tRange("Temporal.Duration: relativeTo is required " +
+          "to add calendar durations");
+      var largestA = tDurLargestUnit(a);
+      var largestB = tDurLargestUnit(b);
+      var largest = tUnitRank(largestA) <= tUnitRank(largestB) ?
+        largestA : largestB;
+      var end = tPointAdd(tPointAdd(relativePoint, a), b);
+      return tPointUntilFields(relativePoint, end, largest);
+    }
+    var sum = tDurZero();
+    for (var i = 0; i < 10; i++)
+      sum[T_DUR_KEYS[i]] = a[T_DUR_KEYS[i]] + b[T_DUR_KEYS[i]];
+    var la = tDurLargestUnit(a);
+    var lb = tDurLargestUnit(b);
+    var largest2 = tUnitRank(la) <= tUnitRank(lb) ? la : lb;
+    if (tUnitRank(largest2) < 3) largest2 = "day";
+    return tBalanceDuration(tDurCheck(sum), largest2);
+  }
+  // ---- Constructors and prototypes ----
+  function tSetup(ctor, name, length, proto) {
+    iface(name, ctor, proto);
+    Object.defineProperty(proto, Symbol.toStringTag,
+      { value: "Temporal." + name, configurable: true });
+    try {
+      Object.defineProperty(ctor, "length",
+        { value: length, configurable: true });
+    } catch (e) {}
+  }
+  function tG(name, fn) { return [name, fn, true, 0]; }
+  function tM(name, fn, length) {
+    return [name, fn, false,
+      length === undefined ? fn.length : length];
+  }
+  function tDefineMembers(ctor, proto, what, members) {
+    members.forEach(function (entry) {
+      var name = entry[0];
+      var fn = entry[1];
+      var wrapped = function (a, b, c, d) {
+        tBrand(this, ctor, what + ".prototype." + name);
+        return fn.call(this, a, b, c, d);
+      };
+      try {
+        Object.defineProperty(wrapped, "length",
+          { value: entry[3], configurable: true });
+      } catch (e) {}
+      if (entry[2]) defGetter(proto, name, wrapped);
+      else defMethod(proto, name, wrapped);
+    });
+  }
+  function tStatic(ctor, name, fn, length) {
+    try {
+      Object.defineProperty(fn, "length",
+        { value: length === undefined ? fn.length : length,
+          configurable: true });
+    } catch (e) {}
+    defMethod(ctor, name, fn);
+  }
+  function tValueOf(name) {
+    return function () {
+      tType("Do not use Temporal." + name +
+        ".prototype.valueOf; use Temporal." + name +
+        ".prototype.compare for comparison.");
+    };
+  }
+  function tCalendarGetter() { return tIsoCalendar; }
+  function tCalendarIdGetter() { return "iso8601"; }
+  function tEraGetter() { return undefined; }
+  function tToStringOpts(options) {
+    var opts = tOpts(options);
+    var out = {};
+    var digits = opts.fractionalSecondDigits;
+    if (digits !== undefined) {
+      if (digits === "auto") out.fractionalSecondDigits = "auto";
+      else {
+        digits = Number(digits);
+        if (!isFinite(digits) || Math.trunc(digits) !== digits ||
+            digits < 0 || digits > 9)
+          tRange("Temporal: fractionalSecondDigits out of " +
+            "range");
+        out.fractionalSecondDigits = digits;
+      }
+    }
+    var smallest = tNormUnit(opts.smallestUnit, "smallestUnit");
+    if (smallest !== undefined && smallest !== "auto") {
+      if (["minute", "second", "millisecond", "microsecond",
+           "nanosecond"].indexOf(smallest) < 0)
+        tRange("Temporal: smallestUnit '" + smallest +
+          "' is out of range for toString");
+      out.smallestUnit = smallest;
+    }
+    out.roundingMode = tRoundingMode(opts, "trunc");
+    out.calendarName = tEnumOpt(opts, "calendarName",
+      ["auto", "never", "always", "critical"], "auto");
+    out.timeZoneName = tEnumOpt(opts, "timeZoneName",
+      ["auto", "never", "critical"], "auto");
+    out.offset = tEnumOpt(opts, "offset",
+      ["auto", "never"], "auto");
+    if (opts.timeZone !== undefined)
+      out.timeZone = tCanonicalZone(opts.timeZone);
+    return out;
+  }
+  function tCalendarSuffix(opts) {
+    if (opts.calendarName === "always")
+      return "[u-ca=iso8601]";
+    if (opts.calendarName === "critical")
+      return "[!u-ca=iso8601]";
+    return "";
+  }
+  // Round a time-of-day to opts.smallestUnit for toString;
+  // returns {date, time} (date may carry, or be null).
+  function tRoundForToString(date, time, opts) {
+    if (!opts.smallestUnit) return { date: date, time: time };
+    var inc = T_UNIT_NS[opts.smallestUnit];
+    var total = BigInt(tTimeNsOfDay(time));
+    var rounded = tRoundQuotient(total, inc,
+      opts.roundingMode) * inc;
+    var carry = rounded / T_UNIT_NS.day;
+    var rem = rounded % T_UNIT_NS.day;
+    if (rem < 0n) { carry -= 1n; rem += T_UNIT_NS.day; }
+    var outDate = date;
+    if (date !== null && carry !== 0n) {
+      outDate = tCivilFromDays(tDaysFromCivil(date.y, date.mo,
+        date.d) + Number(carry));
+    }
+    return { date: outDate,
+      time: tTimeFieldsFromNs(Number(rem)) };
+  }
+  function tMakeUTCDate(y, mo, d, h, mi, s, ms) {
+    var date = new Date(0);
+    date.setUTCFullYear(y, mo - 1, d);
+    date.setUTCHours(h, mi, s, ms);
+    return date;
+  }
+  function tLocaleFormat(dateObj, locales, options, defaults,
+      timeZoneOverride) {
+    var opts = {};
+    var src = tOpts(options);
+    var key;
+    for (key in src) opts[key] = src[key];
+    var hasField = opts.dateStyle !== undefined ||
+      opts.timeStyle !== undefined;
+    var fields = ["weekday", "era", "year", "month", "day",
+      "dayPeriod", "hour", "minute", "second",
+      "fractionalSecondDigits"];
+    for (var i = 0; i < fields.length; i++)
+      if (opts[fields[i]] !== undefined) hasField = true;
+    if (!hasField) {
+      for (key in defaults) opts[key] = defaults[key];
+    }
+    if (timeZoneOverride !== undefined)
+      opts.timeZone = timeZoneOverride;
+    return new Intl.DateTimeFormat(locales, opts)
+      .format(dateObj);
+  }
+
+  // ---- Temporal.Duration ----
+  function TemporalDuration(years, months, weeks, days, hours,
+      minutes, seconds, milliseconds, microseconds,
+      nanoseconds) {
+    requireNew(this, TemporalDuration, "Temporal.Duration");
+    var values = [years, months, weeks, days, hours, minutes,
+      seconds, milliseconds, microseconds, nanoseconds];
+    var f = tDurZero();
+    for (var i = 0; i < 10; i++) {
+      var v = values[i] === undefined ? 0 : Number(values[i]);
+      f[T_DUR_KEYS[i]] = v === 0 ? 0 : v;
+    }
+    this._f = tDurCheck(f);
+  }
+  var temporalDurationProto = {};
+  tSetup(TemporalDuration, "Duration", 0,
+    temporalDurationProto);
+  var tDurationMembers = [];
+  T_DUR_NAMES.forEach(function (name, i) {
+    tDurationMembers.push(tG(name, function () {
+      return this._f[T_DUR_KEYS[i]];
+    }));
+  });
+  tDurationMembers.push(
+    tG("sign", function () { return tDurSign(this._f); }),
+    tG("blank", function () { return tDurSign(this._f) === 0; }),
+    tM("with", function (fields) {
+      if (!fields || typeof fields !== "object")
+        tType("Temporal.Duration.prototype.with: fields " +
+          "object required");
+      var f = tDurZero();
+      var any = false;
+      for (var i = 0; i < 10; i++) {
+        var v = tIntField(fields, T_DUR_NAMES[i]);
+        if (v === undefined) f[T_DUR_KEYS[i]] = this._f[T_DUR_KEYS[i]];
+        else { any = true; f[T_DUR_KEYS[i]] = v; }
+      }
+      if (!any)
+        tType("Temporal.Duration.prototype.with: no duration " +
+          "fields");
+      var out = new TemporalDuration();
+      out._f = tDurCheck(f);
+      return out;
+    }),
+    tM("negated", function () {
+      var out = new TemporalDuration();
+      out._f = tNegateDuration(this._f);
+      return out;
+    }, 0),
+    tM("abs", function () {
+      var out = new TemporalDuration();
+      out._f = tDurSign(this._f) < 0 ?
+        tNegateDuration(this._f) : this._f;
+      return out;
+    }, 0),
+    tM("add", function (other) {
+      var options = tOpts(arguments[1]);
+      var relative = options.relativeTo === undefined ? null :
+        tPointFromRelative(options.relativeTo);
+      var out = new TemporalDuration();
+      out._f = tDurationAddFields(this._f,
+        tDurFromValue(other), relative);
+      return out;
+    }, 1),
+    tM("subtract", function (other) {
+      var options = tOpts(arguments[1]);
+      var relative = options.relativeTo === undefined ? null :
+        tPointFromRelative(options.relativeTo);
+      var out = new TemporalDuration();
+      out._f = tDurationAddFields(this._f,
+        tNegateDuration(tDurFromValue(other)), relative);
+      return out;
+    }, 1),
+    tM("round", function (options) {
+      if (typeof options === "string")
+        options = { smallestUnit: options };
+      var opts = tOpts(options);
+      var largest = tNormUnit(opts.largestUnit, "largestUnit");
+      var smallest = tNormUnit(opts.smallestUnit,
+        "smallestUnit");
+      if ((largest === undefined || largest === "auto") &&
+          (smallest === undefined || smallest === "auto"))
+        tRange("Temporal.Duration.prototype.round: " +
+          "largestUnit or smallestUnit is required");
+      if (smallest === undefined || smallest === "auto")
+        smallest = "nanosecond";
+      if (largest === undefined || largest === "auto") {
+        var present = tDurLargestUnit(this._f);
+        largest = tUnitRank(present) <= tUnitRank(smallest) ?
+          present : smallest;
+      }
+      if (tUnitRank(smallest) < tUnitRank(largest))
+        tRange("Temporal.Duration.prototype.round: " +
+          "smallestUnit is larger than largestUnit");
+      var increment = tRoundingIncrement(opts);
+      if (smallest !== "day") tCheckIncrement(smallest,
+        increment);
+      var relative = opts.relativeTo === undefined ? null :
+        tPointFromRelative(opts.relativeTo);
+      var out = new TemporalDuration();
+      out._f = tRoundDurationFields(this._f, largest, smallest,
+        increment, tRoundingMode(opts, "halfExpand"), relative);
+      return out;
+    }, 1),
+    tM("total", function (options) {
+      if (typeof options === "string")
+        options = { unit: options };
+      var opts = tOpts(options);
+      var unit = tNormUnit(opts.unit, "unit");
+      if (unit === undefined || unit === "auto")
+        tRange("Temporal.Duration.prototype.total: unit is " +
+          "required");
+      var relative = opts.relativeTo === undefined ? null :
+        tPointFromRelative(opts.relativeTo);
+      return tDurationTotal(this._f, unit, relative);
+    }, 1),
+    tM("toLocaleString", function (locales) {
+      try {
+        if (typeof Intl !== "undefined" &&
+            Intl.DurationFormat) {
+          var fields = {};
+          for (var i = 0; i < 10; i++)
+            fields[T_DUR_NAMES[i]] = this._f[T_DUR_KEYS[i]];
+          return new Intl.DurationFormat(locales,
+            arguments[1]).format(fields);
+        }
+      } catch (e) {
+        if (e instanceof RangeError) throw e;
+      }
+      return tFmtDuration(this._f, null);
+    }, 0),
+    tM("toString", function (options) {
+      return tFmtDuration(this._f, tToStringOpts(options));
+    }, 0),
+    tM("toJSON", function () {
+      return tFmtDuration(this._f, null);
+    }, 0),
+    tM("valueOf", tValueOf("Duration"), 0)
+  );
+  tDefineMembers(TemporalDuration, temporalDurationProto,
+    "Temporal.Duration", tDurationMembers);
+  tStatic(TemporalDuration, "from", function (value) {
+    if (value instanceof TemporalDuration) {
+      var copy = new TemporalDuration();
+      copy._f = tDurCheck(Object.assign(tDurZero(),
+        value._f));
+      return copy;
+    }
+    var out = new TemporalDuration();
+    out._f = tDurFromValue(value);
+    return out;
+  }, 1);
+  tStatic(TemporalDuration, "compare", function (one, two) {
+    var options = tOpts(arguments[2]);
+    var a = tDurFromValue(one);
+    var b = tDurFromValue(two);
+    if (options.relativeTo !== undefined) {
+      var relative = tPointFromRelative(options.relativeTo);
+      var endA = tPointMeasure(tPointAdd(relative, a));
+      var endB = tPointMeasure(tPointAdd(relative, b));
+      return endA < endB ? -1 : endA > endB ? 1 : 0;
+    }
+    if (tDurHasCalendar(a) || tDurHasCalendar(b))
+      tRange("Temporal.Duration.compare: relativeTo is " +
+        "required for calendar durations");
+    var nsA = BigInt(a.d) * T_UNIT_NS.day + tDurTimeNs(a);
+    var nsB = BigInt(b.d) * T_UNIT_NS.day + tDurTimeNs(b);
+    return nsA < nsB ? -1 : nsA > nsB ? 1 : 0;
+  }, 2);
+  function tDurationFromFields(f) {
+    var out = new TemporalDuration();
+    out._f = f;
+    return out;
+  }
+
+  // ---- Temporal.PlainDate ----
+  function TemporalPlainDate(year, month, day, calendar) {
+    requireNew(this, TemporalPlainDate, "Temporal.PlainDate");
+    if (calendar !== undefined) tCalendarIdOf(calendar);
+    var y = Number(year);
+    var mo = Number(month);
+    var d = Number(day);
+    if (!isFinite(y) || Math.trunc(y) !== y ||
+        !isFinite(mo) || Math.trunc(mo) !== mo ||
+        !isFinite(d) || Math.trunc(d) !== d)
+      tRange("Temporal.PlainDate: fields must be integers");
+    var regulated = tRegulateDate(y, mo, d, "reject");
+    this._y = regulated.y;
+    this._mo = regulated.mo;
+    this._d = regulated.d;
+  }
+  function tPlainDateFrom(value, options) {
+    if (value instanceof TemporalPlainDate)
+      return new TemporalPlainDate(value._y, value._mo,
+        value._d);
+    var overflow = tOverflow(options);
+    if (value instanceof TemporalPlainDateTime ||
+        value instanceof TemporalZonedDateTime)
+      return new TemporalPlainDate(value._y, value._mo,
+        value._d);
+    if (typeof value === "string") {
+      var parsed = tParseDateTimeString(value);
+      if (!parsed || !parsed.hasDate)
+        tRange("Temporal.PlainDate: invalid date string '" +
+          value + "'");
+      if (parsed.z)
+        tRange("Temporal.PlainDate: Z designator is not " +
+          "allowed");
+      return new TemporalPlainDate(parsed.y, parsed.mo,
+        parsed.d);
+    }
+    if (value && typeof value === "object") {
+      tCheckCalendarField(value);
+      var year = tIntField(value, "year");
+      var month = tMonthFromFields(value);
+      var day = tIntField(value, "day");
+      if (year === undefined || month === undefined ||
+          day === undefined)
+        tType("Temporal.PlainDate: year, month and day are " +
+          "required");
+      var regulated = tRegulateDate(year, month, day, overflow);
+      return new TemporalPlainDate(regulated.y, regulated.mo,
+        regulated.d);
+    }
+    tType("Temporal.PlainDate: invalid value");
+  }
+  function tDateFieldsOf(obj) {
+    return { y: obj._y, mo: obj._mo, d: obj._d };
+  }
+  var temporalPlainDateProto = {};
+  tSetup(TemporalPlainDate, "PlainDate", 3,
+    temporalPlainDateProto);
+  tDefineMembers(TemporalPlainDate, temporalPlainDateProto,
+    "Temporal.PlainDate", [
+    tG("era", tEraGetter),
+    tG("eraYear", tEraGetter),
+    tG("calendar", tCalendarGetter),
+    tG("calendarId", tCalendarIdGetter),
+    tG("year", function () { return this._y; }),
+    tG("month", function () { return this._mo; }),
+    tG("monthCode", function () {
+      return "M" + tPad(this._mo, 2);
+    }),
+    tG("day", function () { return this._d; }),
+    tG("dayOfWeek", function () {
+      return tDayOfWeek(this._y, this._mo, this._d);
+    }),
+    tG("dayOfYear", function () {
+      return tDayOfYear(this._y, this._mo, this._d);
+    }),
+    tG("weekOfYear", function () {
+      return tWeekOfYear(this._y, this._mo, this._d).week;
+    }),
+    tG("yearOfWeek", function () {
+      return tWeekOfYear(this._y, this._mo, this._d).year;
+    }),
+    tG("daysInWeek", function () { return 7; }),
+    tG("daysInMonth", function () {
+      return tDaysInMonth(this._y, this._mo);
+    }),
+    tG("daysInYear", function () {
+      return tIsLeap(this._y) ? 366 : 365;
+    }),
+    tG("monthsInYear", function () { return 12; }),
+    tG("inLeapYear", function () { return tIsLeap(this._y); }),
+    tM("toPlainYearMonth", function () {
+      return new TemporalPlainYearMonth(this._y, this._mo,
+        "iso8601", this._d);
+    }, 0),
+    tM("toPlainMonthDay", function () {
+      return new TemporalPlainMonthDay(this._mo, this._d,
+        "iso8601", this._y);
+    }, 0),
+    tM("add", function (duration) {
+      var out = tAddToPlainDateFields(tDateFieldsOf(this),
+        tDurFromValue(duration), tOverflow(arguments[1]));
+      return new TemporalPlainDate(out.y, out.mo, out.d);
+    }, 1),
+    tM("subtract", function (duration) {
+      var out = tAddToPlainDateFields(tDateFieldsOf(this),
+        tNegateDuration(tDurFromValue(duration)),
+        tOverflow(arguments[1]));
+      return new TemporalPlainDate(out.y, out.mo, out.d);
+    }, 1),
+    tM("with", function (fields) {
+      if (!fields || typeof fields !== "object")
+        tType("Temporal.PlainDate.prototype.with: fields " +
+          "object required");
+      tCheckCalendarField(fields);
+      var year = tIntField(fields, "year");
+      var month = tMonthFromFields(fields);
+      var day = tIntField(fields, "day");
+      if (year === undefined && month === undefined &&
+          day === undefined)
+        tType("Temporal.PlainDate.prototype.with: no date " +
+          "fields");
+      var regulated = tRegulateDate(
+        year === undefined ? this._y : year,
+        month === undefined ? this._mo : month,
+        day === undefined ? this._d : day,
+        tOverflow(arguments[1]));
+      return new TemporalPlainDate(regulated.y, regulated.mo,
+        regulated.d);
+    }, 1),
+    tM("withCalendar", function (calendar) {
+      tCalendarIdOf(calendar);
+      return this;
+    }, 1),
+    tM("until", function (other) {
+      var end = tPlainDateFrom(other);
+      var opts = tUntilOptions(arguments[1], "day", 0, 3,
+        "PlainDate");
+      var f = tDateUntil(tDateFieldsOf(this),
+        tDateFieldsOf(end), opts.largest);
+      if (opts.smallest !== undefined &&
+          !(opts.smallest === "day" && opts.increment === 1)) {
+        f = tRoundDurationFields(f, opts.largest, opts.smallest,
+          opts.increment, opts.mode,
+          { kind: "date", obj: this });
+      }
+      return tDurationFromFields(f);
+    }, 1),
+    tM("since", function (other) {
+      return this.until(other,
+        tSinceOptions(arguments[1])).negated();
+    }, 1),
+    tM("equals", function (other) {
+      var end = tPlainDateFrom(other);
+      return this._y === end._y && this._mo === end._mo &&
+        this._d === end._d;
+    }, 1),
+    tM("getISOFields", function () {
+      return { calendar: "iso8601", isoDay: this._d,
+        isoMonth: this._mo, isoYear: this._y };
+    }, 0),
+    tM("getISOFiels", function () {
+      return this.getISOFields();
+    }, 0),
+    tM("toLocaleString", function (locales) {
+      return tLocaleFormat(
+        tMakeUTCDate(this._y, this._mo, this._d, 0, 0, 0, 0),
+        locales, arguments[1],
+        { year: "numeric", month: "numeric", day: "numeric" },
+        "UTC");
+    }, 0),
+    tM("toPlainDateTime", function (time) {
+      var t = time === undefined ? new TemporalPlainTime() :
+        tPlainTimeFrom(time);
+      return new TemporalPlainDateTime(this._y, this._mo,
+        this._d, t._h, t._mi, t._s, t._ms, t._us, t._ns);
+    }, 0),
+    tM("toZonedDateTime", function (value) {
+      var zone;
+      var time = new TemporalPlainTime();
+      if (value && typeof value === "object" &&
+          !(value instanceof TemporalZonedDateTime) &&
+          value.timeZone === undefined &&
+          value.timeZoneId === undefined &&
+          value.id === undefined) {
+        tType("Temporal.PlainDate.prototype.toZonedDateTime: " +
+          "timeZone is required");
+      }
+      if (value && typeof value === "object" &&
+          (value.timeZone !== undefined ||
+           value.timeZoneId !== undefined) &&
+          !(value instanceof TemporalZonedDateTime)) {
+        zone = tCanonicalZone(value.timeZone !== undefined ?
+          value.timeZone : value.timeZoneId);
+        if (value.plainTime !== undefined)
+          time = tPlainTimeFrom(value.plainTime);
+      } else {
+        zone = tCanonicalZone(value);
+      }
+      var epoch = tWallToEpochNs(this._y, this._mo, this._d,
+        [time._h, time._mi, time._s, time._ms, time._us,
+         time._ns], zone, "compatible", null, null);
+      return new TemporalZonedDateTime(epoch, zone);
+    }, 1),
+    tM("toString", function (options) {
+      var opts = tToStringOpts(options);
+      return tFmtDate(this._y, this._mo, this._d) +
+        tCalendarSuffix(opts);
+    }, 0),
+    tM("toJSON", function () {
+      return tFmtDate(this._y, this._mo, this._d);
+    }, 0),
+    tM("valueOf", tValueOf("PlainDate"), 0)
+  ]);
+  tStatic(TemporalPlainDate, "from", function (value) {
+    return tPlainDateFrom(value, arguments[1]);
+  }, 1);
+  tStatic(TemporalPlainDate, "compare", function (one, two) {
+    return tCompareDate(tDateFieldsOf(tPlainDateFrom(one)),
+      tDateFieldsOf(tPlainDateFrom(two)));
+  }, 2);
+
+  // ---- Temporal.PlainTime ----
+  function TemporalPlainTime(hour, minute, second, millisecond,
+      microsecond, nanosecond) {
+    requireNew(this, TemporalPlainTime, "Temporal.PlainTime");
+    var values = [hour, minute, second, millisecond,
+      microsecond, nanosecond];
+    var f = [];
+    for (var i = 0; i < 6; i++) {
+      var v = values[i] === undefined ? 0 : Number(values[i]);
+      if (!isFinite(v) || Math.trunc(v) !== v)
+        tRange("Temporal.PlainTime: fields must be integers");
+      f.push(v === 0 ? 0 : v);
+    }
+    var regulated = tRegulateTime(f, "reject");
+    this._h = regulated[0]; this._mi = regulated[1];
+    this._s = regulated[2]; this._ms = regulated[3];
+    this._us = regulated[4]; this._ns = regulated[5];
+  }
+  function tTimeFieldsOfObj(obj) {
+    return [obj._h, obj._mi, obj._s, obj._ms, obj._us, obj._ns];
+  }
+  function tPlainTimeFrom(value, options) {
+    if (value instanceof TemporalPlainTime)
+      return new TemporalPlainTime(value._h, value._mi,
+        value._s, value._ms, value._us, value._ns);
+    var overflow = tOverflow(options);
+    if (value instanceof TemporalPlainDateTime ||
+        value instanceof TemporalZonedDateTime) {
+      return new TemporalPlainTime(value._h, value._mi,
+        value._s, value._ms, value._us, value._ns);
+    }
+    if (typeof value === "string") {
+      var parsed = tParseDateTimeString(value);
+      if (!parsed || parsed.time === null)
+        tRange("Temporal.PlainTime: invalid time string '" +
+          value + "'");
+      if (parsed.z && !parsed.hasDate)
+        tRange("Temporal.PlainTime: Z designator is not " +
+          "allowed");
+      var t = parsed.time;
+      return new TemporalPlainTime(t[0], t[1], t[2], t[3],
+        t[4], t[5]);
+    }
+    if (value && typeof value === "object") {
+      tCheckCalendarField(value);
+      var names = ["hour", "minute", "second", "millisecond",
+        "microsecond", "nanosecond"];
+      var any = false;
+      for (var i = 0; i < 6; i++)
+        if (value[names[i]] !== undefined) any = true;
+      if (!any)
+        tType("Temporal.PlainTime: no time fields");
+      var regulated = tRegulateTime(tTimeFieldsOf(value),
+        overflow);
+      return new TemporalPlainTime(regulated[0], regulated[1],
+        regulated[2], regulated[3], regulated[4],
+        regulated[5]);
+    }
+    tType("Temporal.PlainTime: invalid value");
+  }
+  function tPlainTimeAdd(time, dur) {
+    var total = BigInt(tTimeNsOfDay(time)) + tDurTimeNs(dur);
+    var rem = total % T_UNIT_NS.day;
+    if (rem < 0n) rem += T_UNIT_NS.day;
+    return tTimeFieldsFromNs(Number(rem));
+  }
+  var temporalPlainTimeProto = {};
+  tSetup(TemporalPlainTime, "PlainTime", 0,
+    temporalPlainTimeProto);
+  tDefineMembers(TemporalPlainTime, temporalPlainTimeProto,
+    "Temporal.PlainTime", [
+    tG("calendar", tCalendarGetter),
+    tG("calendarId", tCalendarIdGetter),
+    tG("hour", function () { return this._h; }),
+    tG("minute", function () { return this._mi; }),
+    tG("second", function () { return this._s; }),
+    tG("millisecond", function () { return this._ms; }),
+    tG("microsecond", function () { return this._us; }),
+    tG("nanosecond", function () { return this._ns; }),
+    tM("add", function (duration) {
+      var t = tPlainTimeAdd(tTimeFieldsOfObj(this),
+        tDurFromValue(duration));
+      return new TemporalPlainTime(t[0], t[1], t[2], t[3],
+        t[4], t[5]);
+    }, 1),
+    tM("subtract", function (duration) {
+      var t = tPlainTimeAdd(tTimeFieldsOfObj(this),
+        tNegateDuration(tDurFromValue(duration)));
+      return new TemporalPlainTime(t[0], t[1], t[2], t[3],
+        t[4], t[5]);
+    }, 1),
+    tM("with", function (fields) {
+      if (!fields || typeof fields !== "object")
+        tType("Temporal.PlainTime.prototype.with: fields " +
+          "object required");
+      tCheckCalendarField(fields);
+      var names = ["hour", "minute", "second", "millisecond",
+        "microsecond", "nanosecond"];
+      var current = tTimeFieldsOfObj(this);
+      var merged = [];
+      var any = false;
+      for (var i = 0; i < 6; i++) {
+        var v = tIntField(fields, names[i]);
+        if (v !== undefined) any = true;
+        merged.push(v === undefined ? current[i] : v);
+      }
+      if (!any)
+        tType("Temporal.PlainTime.prototype.with: no time " +
+          "fields");
+      var regulated = tRegulateTime(merged,
+        tOverflow(arguments[1]));
+      return new TemporalPlainTime(regulated[0], regulated[1],
+        regulated[2], regulated[3], regulated[4],
+        regulated[5]);
+    }, 1),
+    tM("until", function (other) {
+      var end = tPlainTimeFrom(other);
+      var opts = tUntilOptions(arguments[1], "hour", 4, 9,
+        "PlainTime");
+      var diff = BigInt(tTimeNsOfDay(tTimeFieldsOfObj(end))) -
+        BigInt(tTimeNsOfDay(tTimeFieldsOfObj(this)));
+      if (opts.smallest !== undefined) {
+        var inc = BigInt(opts.increment) *
+          T_UNIT_NS[opts.smallest];
+        diff = tRoundQuotient(diff, inc, opts.mode) * inc;
+      }
+      return tDurationFromFields(
+        tBalanceTimeNs(diff, opts.largest));
+    }, 1),
+    tM("since", function (other) {
+      return this.until(other,
+        tSinceOptions(arguments[1])).negated();
+    }, 1),
+    tM("round", function (options) {
+      if (typeof options === "string")
+        options = { smallestUnit: options };
+      var opts = tOpts(options);
+      var smallest = tNormUnit(opts.smallestUnit,
+        "smallestUnit");
+      if (smallest === undefined || smallest === "auto" ||
+          tUnitRank(smallest) < 4)
+        tRange("Temporal.PlainTime.prototype.round: " +
+          "smallestUnit must be hour..nanosecond");
+      var increment = tRoundingIncrement(opts);
+      tCheckIncrement(smallest, increment);
+      var inc = BigInt(increment) * T_UNIT_NS[smallest];
+      var total = BigInt(tTimeNsOfDay(tTimeFieldsOfObj(this)));
+      var rounded = tRoundQuotient(total, inc,
+        tRoundingMode(opts, "halfExpand")) * inc;
+      var rem = rounded % T_UNIT_NS.day;
+      if (rem < 0n) rem += T_UNIT_NS.day;
+      var t = tTimeFieldsFromNs(Number(rem));
+      return new TemporalPlainTime(t[0], t[1], t[2], t[3],
+        t[4], t[5]);
+    }, 1),
+    tM("equals", function (other) {
+      var end = tPlainTimeFrom(other);
+      return tTimeNsOfDay(tTimeFieldsOfObj(this)) ===
+        tTimeNsOfDay(tTimeFieldsOfObj(end));
+    }, 1),
+    tM("toPlainDateTime", function (date) {
+      var d = tPlainDateFrom(date);
+      return new TemporalPlainDateTime(d._y, d._mo, d._d,
+        this._h, this._mi, this._s, this._ms, this._us,
+        this._ns);
+    }, 1),
+    tM("toZonedDateTime", function (value) {
+      if (!value || typeof value !== "object" ||
+          value.plainDate === undefined ||
+          (value.timeZone === undefined &&
+           value.timeZoneId === undefined))
+        tType("Temporal.PlainTime.prototype.toZonedDateTime: " +
+          "{plainDate, timeZone} required");
+      var d = tPlainDateFrom(value.plainDate);
+      var zone = tCanonicalZone(value.timeZone !== undefined ?
+        value.timeZone : value.timeZoneId);
+      var epoch = tWallToEpochNs(d._y, d._mo, d._d,
+        tTimeFieldsOfObj(this), zone, "compatible", null, null);
+      return new TemporalZonedDateTime(epoch, zone);
+    }, 1),
+    tM("getISOFields", function () {
+      return { calendar: "iso8601", isoHour: this._h,
+        isoMicrosecond: this._us, isoMillisecond: this._ms,
+        isoMinute: this._mi, isoNanosecond: this._ns,
+        isoSecond: this._s };
+    }, 0),
+    tM("getISOFiels", function () {
+      return this.getISOFields();
+    }, 0),
+    tM("toLocaleString", function (locales) {
+      return tLocaleFormat(tMakeUTCDate(1970, 1, 1, this._h,
+        this._mi, this._s, this._ms), locales, arguments[1],
+        { hour: "numeric", minute: "numeric",
+          second: "numeric" }, "UTC");
+    }, 0),
+    tM("toString", function (options) {
+      var opts = tToStringOpts(options);
+      var rounded = tRoundForToString(null,
+        tTimeFieldsOfObj(this), opts);
+      return tFmtTime(rounded.time[0], rounded.time[1],
+        rounded.time[2], rounded.time[3], rounded.time[4],
+        rounded.time[5], opts) + tCalendarSuffix(opts);
+    }, 0),
+    tM("toJSON", function () {
+      var t = tTimeFieldsOfObj(this);
+      return tFmtTime(t[0], t[1], t[2], t[3], t[4], t[5],
+        null);
+    }, 0),
+    tM("valueOf", tValueOf("PlainTime"), 0)
+  ]);
+  tStatic(TemporalPlainTime, "from", function (value) {
+    return tPlainTimeFrom(value, arguments[1]);
+  }, 1);
+  tStatic(TemporalPlainTime, "compare", function (one, two) {
+    var a = tTimeNsOfDay(tTimeFieldsOfObj(tPlainTimeFrom(one)));
+    var b = tTimeNsOfDay(tTimeFieldsOfObj(tPlainTimeFrom(two)));
+    return a < b ? -1 : a > b ? 1 : 0;
+  }, 2);
+
+  // ---- Temporal.PlainDateTime ----
+  function TemporalPlainDateTime(year, month, day, hour, minute,
+      second, millisecond, microsecond, nanosecond, calendar) {
+    requireNew(this, TemporalPlainDateTime,
+      "Temporal.PlainDateTime");
+    if (calendar !== undefined) tCalendarIdOf(calendar);
+    var date = new TemporalPlainDate(year, month, day);
+    var time = new TemporalPlainTime(hour, minute, second,
+      millisecond, microsecond, nanosecond);
+    this._y = date._y; this._mo = date._mo; this._d = date._d;
+    this._h = time._h; this._mi = time._mi; this._s = time._s;
+    this._ms = time._ms; this._us = time._us; this._ns = time._ns;
+  }
+  function tPlainDateTimeFrom(value, options) {
+    if (value instanceof TemporalPlainDateTime)
+      return new TemporalPlainDateTime(value._y, value._mo,
+        value._d, value._h, value._mi, value._s, value._ms,
+        value._us, value._ns);
+    var overflow = tOverflow(options);
+    if (value instanceof TemporalZonedDateTime) {
+      return new TemporalPlainDateTime(value._y, value._mo,
+        value._d, value._h, value._mi, value._s, value._ms,
+        value._us, value._ns);
+    }
+    if (typeof value === "string") {
+      var parsed = tParseDateTimeString(value);
+      if (!parsed || !parsed.hasDate)
+        tRange("Temporal.PlainDateTime: invalid date-time " +
+          "string '" + value + "'");
+      if (parsed.z)
+        tRange("Temporal.PlainDateTime: Z designator is not " +
+          "allowed");
+      var t = parsed.time || [0, 0, 0, 0, 0, 0];
+      return new TemporalPlainDateTime(parsed.y, parsed.mo,
+        parsed.d, t[0], t[1], t[2], t[3], t[4], t[5]);
+    }
+    if (value && typeof value === "object") {
+      tCheckCalendarField(value);
+      var year = tIntField(value, "year");
+      var month = tMonthFromFields(value);
+      var day = tIntField(value, "day");
+      if (year === undefined || month === undefined ||
+          day === undefined)
+        tType("Temporal.PlainDateTime: year, month and day " +
+          "are required");
+      var date = tRegulateDate(year, month, day, overflow);
+      var time = tRegulateTime(tTimeFieldsOf(value), overflow);
+      return new TemporalPlainDateTime(date.y, date.mo, date.d,
+        time[0], time[1], time[2], time[3], time[4], time[5]);
+    }
+    tType("Temporal.PlainDateTime: invalid value");
+  }
+  function tDateTimeFieldsOf(obj) {
+    return { y: obj._y, mo: obj._mo, d: obj._d,
+      time: tTimeFieldsOfObj(obj) };
+  }
+  function tPlainDateTimeFromFields(f) {
+    return new TemporalPlainDateTime(f.date.y, f.date.mo,
+      f.date.d, f.time[0], f.time[1], f.time[2], f.time[3],
+      f.time[4], f.time[5]);
+  }
+  var temporalPlainDateTimeProto = {};
+  tSetup(TemporalPlainDateTime, "PlainDateTime", 3,
+    temporalPlainDateTimeProto);
+  tDefineMembers(TemporalPlainDateTime,
+    temporalPlainDateTimeProto, "Temporal.PlainDateTime", [
+    tG("era", tEraGetter),
+    tG("eraYear", tEraGetter),
+    tG("calendar", tCalendarGetter),
+    tG("calendarId", tCalendarIdGetter),
+    tG("year", function () { return this._y; }),
+    tG("month", function () { return this._mo; }),
+    tG("monthCode", function () {
+      return "M" + tPad(this._mo, 2);
+    }),
+    tG("day", function () { return this._d; }),
+    tG("hour", function () { return this._h; }),
+    tG("minute", function () { return this._mi; }),
+    tG("second", function () { return this._s; }),
+    tG("millisecond", function () { return this._ms; }),
+    tG("microsecond", function () { return this._us; }),
+    tG("nanosecond", function () { return this._ns; }),
+    tG("dayOfWeek", function () {
+      return tDayOfWeek(this._y, this._mo, this._d);
+    }),
+    tG("dayOfYear", function () {
+      return tDayOfYear(this._y, this._mo, this._d);
+    }),
+    tG("weekOfYear", function () {
+      return tWeekOfYear(this._y, this._mo, this._d).week;
+    }),
+    tG("yearOfWeek", function () {
+      return tWeekOfYear(this._y, this._mo, this._d).year;
+    }),
+    tG("daysInWeek", function () { return 7; }),
+    tG("daysInMonth", function () {
+      return tDaysInMonth(this._y, this._mo);
+    }),
+    tG("daysInYear", function () {
+      return tIsLeap(this._y) ? 366 : 365;
+    }),
+    tG("monthsInYear", function () { return 12; }),
+    tG("inLeapYear", function () { return tIsLeap(this._y); }),
+    tM("with", function (fields) {
+      if (!fields || typeof fields !== "object")
+        tType("Temporal.PlainDateTime.prototype.with: fields " +
+          "object required");
+      tCheckCalendarField(fields);
+      var overflow = tOverflow(arguments[1]);
+      var year = tIntField(fields, "year");
+      var month = tMonthFromFields(fields);
+      var day = tIntField(fields, "day");
+      var names = ["hour", "minute", "second", "millisecond",
+        "microsecond", "nanosecond"];
+      var current = tTimeFieldsOfObj(this);
+      var mergedTime = [];
+      var any = year !== undefined || month !== undefined ||
+        day !== undefined;
+      for (var i = 0; i < 6; i++) {
+        var v = tIntField(fields, names[i]);
+        if (v !== undefined) any = true;
+        mergedTime.push(v === undefined ? current[i] : v);
+      }
+      if (!any)
+        tType("Temporal.PlainDateTime.prototype.with: no " +
+          "fields");
+      var date = tRegulateDate(
+        year === undefined ? this._y : year,
+        month === undefined ? this._mo : month,
+        day === undefined ? this._d : day, overflow);
+      var time = tRegulateTime(mergedTime, overflow);
+      return new TemporalPlainDateTime(date.y, date.mo, date.d,
+        time[0], time[1], time[2], time[3], time[4], time[5]);
+    }, 1),
+    tM("withPlainTime", function (time) {
+      var t = time === undefined ? new TemporalPlainTime() :
+        tPlainTimeFrom(time);
+      return new TemporalPlainDateTime(this._y, this._mo,
+        this._d, t._h, t._mi, t._s, t._ms, t._us, t._ns);
+    }, 0),
+    tM("withPlainDate", function (date) {
+      var d = tPlainDateFrom(date);
+      return new TemporalPlainDateTime(d._y, d._mo, d._d,
+        this._h, this._mi, this._s, this._ms, this._us,
+        this._ns);
+    }, 1),
+    tM("withCalendar", function (calendar) {
+      tCalendarIdOf(calendar);
+      return this;
+    }, 1),
+    tM("add", function (duration) {
+      return tPlainDateTimeFromFields(tAddToDateTimeFields(
+        tDateFieldsOf(this), tTimeFieldsOfObj(this),
+        tDurFromValue(duration), tOverflow(arguments[1])));
+    }, 1),
+    tM("subtract", function (duration) {
+      return tPlainDateTimeFromFields(tAddToDateTimeFields(
+        tDateFieldsOf(this), tTimeFieldsOfObj(this),
+        tNegateDuration(tDurFromValue(duration)),
+        tOverflow(arguments[1])));
+    }, 1),
+    tM("until", function (other) {
+      var end = tPlainDateTimeFrom(other);
+      var opts = tUntilOptions(arguments[1], "day", 0, 9,
+        "PlainDateTime");
+      var f = tDateTimeUntilExact(tDateTimeFieldsOf(this),
+        tDateTimeFieldsOf(end), opts.largest);
+      if (opts.smallest !== undefined &&
+          !(opts.smallest === "nanosecond" &&
+            opts.increment === 1)) {
+        f = tRoundDurationFields(f, opts.largest, opts.smallest,
+          opts.increment, opts.mode,
+          { kind: "datetime", obj: this });
+      }
+      return tDurationFromFields(f);
+    }, 1),
+    tM("since", function (other) {
+      return this.until(other,
+        tSinceOptions(arguments[1])).negated();
+    }, 1),
+    tM("round", function (options) {
+      if (typeof options === "string")
+        options = { smallestUnit: options };
+      var opts = tOpts(options);
+      var smallest = tNormUnit(opts.smallestUnit,
+        "smallestUnit");
+      if (smallest === undefined || smallest === "auto" ||
+          tUnitRank(smallest) < 3)
+        tRange("Temporal.PlainDateTime.prototype.round: " +
+          "smallestUnit must be day..nanosecond");
+      var increment = tRoundingIncrement(opts);
+      if (smallest === "day" && increment !== 1)
+        tRange("Temporal.PlainDateTime.prototype.round: " +
+          "roundingIncrement must be 1 for days");
+      tCheckIncrement(smallest, increment);
+      var mode = tRoundingMode(opts, "halfExpand");
+      var date = tDateFieldsOf(this);
+      var timeNs = BigInt(tTimeNsOfDay(tTimeFieldsOfObj(this)));
+      if (smallest === "day") {
+        var roundedDay = tRoundQuotient(timeNs, T_UNIT_NS.day,
+          mode);
+        var outDate = tCivilFromDays(tDaysFromCivil(date.y,
+          date.mo, date.d) + Number(roundedDay));
+        tCheckDateRange(outDate.y, outDate.mo, outDate.d);
+        return new TemporalPlainDateTime(outDate.y, outDate.mo,
+          outDate.d);
+      }
+      var inc = BigInt(increment) * T_UNIT_NS[smallest];
+      var rounded = tRoundQuotient(timeNs, inc, mode) * inc;
+      var carry = rounded / T_UNIT_NS.day;
+      var rem = rounded % T_UNIT_NS.day;
+      if (rem < 0n) { carry -= 1n; rem += T_UNIT_NS.day; }
+      var date2 = tCivilFromDays(tDaysFromCivil(date.y, date.mo,
+        date.d) + Number(carry));
+      tCheckDateRange(date2.y, date2.mo, date2.d);
+      var t = tTimeFieldsFromNs(Number(rem));
+      return new TemporalPlainDateTime(date2.y, date2.mo,
+        date2.d, t[0], t[1], t[2], t[3], t[4], t[5]);
+    }, 1),
+    tM("equals", function (other) {
+      var end = tPlainDateTimeFrom(other);
+      return tDateTimeMeasureNs(tDateTimeFieldsOf(this)) ===
+        tDateTimeMeasureNs(tDateTimeFieldsOf(end));
+    }, 1),
+    tM("toLocaleString", function (locales) {
+      return tLocaleFormat(tMakeUTCDate(this._y, this._mo,
+        this._d, this._h, this._mi, this._s, this._ms),
+        locales, arguments[1],
+        { year: "numeric", month: "numeric", day: "numeric",
+          hour: "numeric", minute: "numeric",
+          second: "numeric" }, "UTC");
+    }, 0),
+    tM("toJSON", function () { return this.toString(); }, 0),
+    tM("toString", function (options) {
+      var opts = tToStringOpts(options);
+      var rounded = tRoundForToString(tDateFieldsOf(this),
+        tTimeFieldsOfObj(this), opts);
+      var t = rounded.time;
+      return tFmtDate(rounded.date.y, rounded.date.mo,
+        rounded.date.d) + "T" +
+        tFmtTime(t[0], t[1], t[2], t[3], t[4], t[5], opts) +
+        tCalendarSuffix(opts);
+    }, 0),
+    tM("valueOf", tValueOf("PlainDateTime"), 0),
+    tM("toZonedDateTime", function (timeZone) {
+      var opts = tOpts(arguments[1]);
+      var disambiguation = tEnumOpt(opts, "disambiguation",
+        ["compatible", "earlier", "later", "reject"],
+        "compatible");
+      var zone = tCanonicalZone(timeZone);
+      var epoch = tWallToEpochNs(this._y, this._mo, this._d,
+        tTimeFieldsOfObj(this), zone, disambiguation, null,
+        null);
+      return new TemporalZonedDateTime(epoch, zone);
+    }, 1),
+    tM("toPlainDate", function () {
+      return new TemporalPlainDate(this._y, this._mo, this._d);
+    }, 0),
+    tM("toPlainYearMonth", function () {
+      return new TemporalPlainYearMonth(this._y, this._mo,
+        "iso8601", this._d);
+    }, 0),
+    tM("toPlainMonthDay", function () {
+      return new TemporalPlainMonthDay(this._mo, this._d,
+        "iso8601", this._y);
+    }, 0),
+    tM("toPlainTime", function () {
+      return new TemporalPlainTime(this._h, this._mi, this._s,
+        this._ms, this._us, this._ns);
+    }, 0),
+    tM("getISOFields", function () {
+      return { calendar: "iso8601", isoDay: this._d,
+        isoHour: this._h, isoMicrosecond: this._us,
+        isoMillisecond: this._ms, isoMinute: this._mi,
+        isoMonth: this._mo, isoNanosecond: this._ns,
+        isoSecond: this._s, isoYear: this._y };
+    }, 0),
+    tM("getISOFiels", function () {
+      return this.getISOFields();
+    }, 0)
+  ]);
+  tStatic(TemporalPlainDateTime, "from", function (value) {
+    return tPlainDateTimeFrom(value, arguments[1]);
+  }, 1);
+  tStatic(TemporalPlainDateTime, "compare", function (one, two) {
+    var a = tDateTimeMeasureNs(
+      tDateTimeFieldsOf(tPlainDateTimeFrom(one)));
+    var b = tDateTimeMeasureNs(
+      tDateTimeFieldsOf(tPlainDateTimeFrom(two)));
+    return a < b ? -1 : a > b ? 1 : 0;
+  }, 2);
+
+  // ---- Temporal.Instant ----
+  var T_MIN_EPOCH_NS = BigInt(T_MIN_DAY) * T_UNIT_NS.day;
+  var T_MAX_EPOCH_NS = BigInt(T_MAX_DAY + 1) * T_UNIT_NS.day -
+    1n;
   function TemporalInstant(epochNanoseconds) {
     requireNew(this, TemporalInstant, "Temporal.Instant");
-    this._ns = BigInt(epochNanoseconds);
+    if (typeof epochNanoseconds !== "bigint")
+      tType("Temporal.Instant: epochNanoseconds must be a " +
+        "BigInt");
+    if (epochNanoseconds < T_MIN_EPOCH_NS ||
+        epochNanoseconds > T_MAX_EPOCH_NS)
+      tRange("Temporal.Instant: epoch out of range");
+    this._ns = epochNanoseconds;
+  }
+  function tInstantFrom(value) {
+    if (value instanceof TemporalInstant)
+      return new TemporalInstant(value._ns);
+    if (value instanceof TemporalZonedDateTime)
+      return new TemporalInstant(value._epochNs);
+    if (typeof value === "string") {
+      var parsed = tParseDateTimeString(value);
+      if (!parsed || !parsed.hasDate || parsed.time === null ||
+          parsed.offsetNs === null)
+        tRange("Temporal.Instant: invalid instant string '" +
+          value + "'");
+      var wallNs = BigInt(tDaysFromCivil(parsed.y, parsed.mo,
+        parsed.d)) * T_UNIT_NS.day +
+        BigInt(tTimeNsOfDay(parsed.time));
+      return new TemporalInstant(
+        wallNs - BigInt(parsed.offsetNs));
+    }
+    if (value && typeof value === "object" &&
+        typeof value.epochNanoseconds === "bigint")
+      return new TemporalInstant(value.epochNanoseconds);
+    tType("Temporal.Instant: invalid value");
+  }
+  function tInstantAdd(instant, dur) {
+    if (dur.y !== 0 || dur.mo !== 0 || dur.w !== 0 ||
+        dur.d !== 0)
+      tRange("Temporal.Instant: calendar units cannot be " +
+        "added to an Instant");
+    return new TemporalInstant(instant._ns + tDurTimeNs(dur));
   }
   var temporalInstantProto = {};
-  defGetter(temporalInstantProto, "epochMilliseconds", function () {
-    return Number(this._ns / 1000000n);
-  });
-  defGetter(temporalInstantProto, "epochNanoseconds", function () {
-    return this._ns;
-  });
-  defGetter(temporalInstantProto, "epochMicroseconds", function () {
-    return this._ns / 1000n;
-  });
-  defGetter(temporalInstantProto, "epochSeconds", function () {
-    return Number(this._ns / 1000000000n);
-  });
-  defMethod(temporalInstantProto, "toString", function () {
-    return new Date(Number(this._ns / 1000000n)).toISOString()
-      .replace(/\.000Z$/, "Z");
-  });
-  defMethod(temporalInstantProto, "toJSON", function () {
-    return this.toString();
-  });
-  defMethod(temporalInstantProto, "valueOf", function () {
-    throw new TypeError("Temporal.Instant: use compare() instead");
-  });
-  defMethod(temporalInstantProto, "add", function (duration) {
-    var ms = typeof duration === "object" && duration !== null
-      ? (duration.hours || 0) * 3600000 +
-        (duration.minutes || 0) * 60000 +
-        (duration.seconds || 0) * 1000 +
-        (duration.milliseconds || 0)
-      : 0;
-    return new TemporalInstant(this._ns + BigInt(Math.round(ms)) * 1000000n);
-  });
-  defMethod(temporalInstantProto, "subtract", function (duration) {
-    var ms = typeof duration === "object" && duration !== null
-      ? (duration.hours || 0) * 3600000 +
-        (duration.minutes || 0) * 60000 +
-        (duration.seconds || 0) * 1000 +
-        (duration.milliseconds || 0)
-      : 0;
-    return new TemporalInstant(this._ns - BigInt(Math.round(ms)) * 1000000n);
-  });
-  defMethod(temporalInstantProto, "equals", function (other) {
-    return this._ns === TemporalInstant.from(other)._ns;
-  });
-  defMethod(temporalInstantProto, "round", function () { return this; });
-  defMethod(temporalInstantProto, "until", function (other) {
-    var diff = TemporalInstant.from(other)._ns - this._ns;
-    return { total: function () { return Number(diff) / 1e9; },
-             sign: diff > 0n ? 1 : diff < 0n ? -1 : 0 };
-  });
-  defMethod(temporalInstantProto, "since", function (other) {
-    return TemporalInstant.from(other).until(this);
-  });
-  iface("Instant", TemporalInstant, temporalInstantProto);
-  TemporalInstant.from = function (value) {
-    if (value instanceof TemporalInstant) return value;
-    if (typeof value === "string")
+  tSetup(TemporalInstant, "Instant", 1, temporalInstantProto);
+  tDefineMembers(TemporalInstant, temporalInstantProto,
+    "Temporal.Instant", [
+    tG("epochSeconds", function () {
+      return Number(this._ns / 1000000000n);
+    }),
+    tG("epochMilliseconds", function () {
+      return Number(this._ns / 1000000n);
+    }),
+    tG("epochMicroseconds", function () {
+      return this._ns / 1000n;
+    }),
+    tG("epochNanoseconds", function () { return this._ns; }),
+    tM("add", function (duration) {
+      return tInstantAdd(this, tDurFromValue(duration));
+    }, 1),
+    tM("subtract", function (duration) {
+      return tInstantAdd(this,
+        tNegateDuration(tDurFromValue(duration)));
+    }, 1),
+    tM("until", function (other) {
+      var end = tInstantFrom(other);
+      var opts = tUntilOptions(arguments[1], "second", 4, 9,
+        "Instant");
+      var diff = end._ns - this._ns;
+      if (opts.smallest !== undefined) {
+        var inc = BigInt(opts.increment) *
+          T_UNIT_NS[opts.smallest];
+        diff = tRoundQuotient(diff, inc, opts.mode) * inc;
+      }
+      return tDurationFromFields(
+        tBalanceTimeNs(diff, opts.largest));
+    }, 1),
+    tM("since", function (other) {
+      return this.until(other,
+        tSinceOptions(arguments[1])).negated();
+    }, 1),
+    tM("round", function (options) {
+      if (typeof options === "string")
+        options = { smallestUnit: options };
+      var opts = tOpts(options);
+      var smallest = tNormUnit(opts.smallestUnit,
+        "smallestUnit");
+      if (smallest === undefined || smallest === "auto" ||
+          tUnitRank(smallest) < 4)
+        tRange("Temporal.Instant.prototype.round: " +
+          "smallestUnit must be hour..nanosecond");
+      var increment = tRoundingIncrement(opts);
+      tCheckIncrement(smallest, increment);
+      var inc = BigInt(increment) * T_UNIT_NS[smallest];
+      return new TemporalInstant(tRoundQuotient(this._ns, inc,
+        tRoundingMode(opts, "halfExpand")) * inc);
+    }, 1),
+    tM("equals", function (other) {
+      return this._ns === tInstantFrom(other)._ns;
+    }, 1),
+    tM("toLocaleString", function (locales) {
+      var opts = {};
+      var src = tOpts(arguments[1]);
+      for (var key in src) opts[key] = src[key];
+      return tLocaleFormat(
+        new Date(Number(this._ns / 1000000n)), locales, opts,
+        { year: "numeric", month: "numeric", day: "numeric",
+          hour: "numeric", minute: "numeric",
+          second: "numeric" }, undefined);
+    }, 0),
+    tM("toString", function (options) {
+      var opts = tToStringOpts(options);
+      var zone = opts.timeZone || "UTC";
+      var wall = tEpochToWall(this._ns, zone);
+      var rounded = tRoundForToString(
+        { y: wall.y, mo: wall.mo, d: wall.d }, wall.time, opts);
+      var t = rounded.time;
+      var suffix = zone === "UTC" && !opts.timeZone ? "Z" :
+        tFmtOffset(wall.offsetNs);
+      return tFmtDate(rounded.date.y, rounded.date.mo,
+        rounded.date.d) + "T" +
+        tFmtTime(t[0], t[1], t[2], t[3], t[4], t[5], opts) +
+        suffix;
+    }, 0),
+    tM("toJSON", function () { return this.toString(); }, 0),
+    tM("valueOf", tValueOf("Instant"), 0),
+    tM("toZonedDateTime", function (timeZone) {
+      return new TemporalZonedDateTime(this._ns,
+        tCanonicalZone(timeZone));
+    }, 1),
+    tM("toZonedDateTimeISO", function (timeZone) {
+      return new TemporalZonedDateTime(this._ns,
+        tCanonicalZone(timeZone));
+    }, 1)
+  ]);
+  tStatic(TemporalInstant, "from", function (value) {
+    return tInstantFrom(value);
+  }, 1);
+  tStatic(TemporalInstant, "compare", function (one, two) {
+    var a = tInstantFrom(one)._ns;
+    var b = tInstantFrom(two)._ns;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }, 2);
+  tStatic(TemporalInstant, "fromEpochSeconds", function (s) {
+    return new TemporalInstant(
+      BigInt(Math.trunc(Number(s))) * 1000000000n);
+  }, 1);
+  tStatic(TemporalInstant, "fromEpochMilliseconds",
+    function (ms) {
       return new TemporalInstant(
-        BigInt(Date.parse(value)) * 1000000n);
-    if (value && typeof value.epochNanoseconds === "bigint")
-      return new TemporalInstant(value.epochNanoseconds);
-    throw new TypeError("Temporal.Instant.from: invalid value");
-  };
-  TemporalInstant.fromEpochMilliseconds = function (ms) {
-    return new TemporalInstant(BigInt(Math.trunc(ms)) * 1000000n);
-  };
-  TemporalInstant.fromEpochNanoseconds = function (ns) {
-    return new TemporalInstant(BigInt(ns));
-  };
-  TemporalInstant.compare = function (a, b) {
-    var x = TemporalInstant.from(a)._ns;
-    var y = TemporalInstant.from(b)._ns;
-    return x < y ? -1 : x > y ? 1 : 0;
-  };
-  var TemporalObj = {
-    Instant: TemporalInstant,
-    Now: {
-      instant: function () {
-        return TemporalInstant.fromEpochMilliseconds(Date.now());
-      },
-      timeZoneId: function () { return "UTC"; }
+        BigInt(Math.trunc(Number(ms))) * 1000000n);
+    }, 1);
+  tStatic(TemporalInstant, "fromEpochMicroseconds",
+    function (us) {
+      return new TemporalInstant(BigInt(us) * 1000n);
+    }, 1);
+  tStatic(TemporalInstant, "fromEpochNanoseconds",
+    function (ns) {
+      return new TemporalInstant(BigInt(ns));
+    }, 1);
+
+  // ---- Temporal.ZonedDateTime ----
+  function TemporalZonedDateTime(epochNanoseconds, timeZone,
+      calendar) {
+    requireNew(this, TemporalZonedDateTime,
+      "Temporal.ZonedDateTime");
+    if (typeof epochNanoseconds !== "bigint")
+      tType("Temporal.ZonedDateTime: epochNanoseconds must " +
+        "be a BigInt");
+    if (calendar !== undefined) tCalendarIdOf(calendar);
+    if (epochNanoseconds < T_MIN_EPOCH_NS ||
+        epochNanoseconds > T_MAX_EPOCH_NS)
+      tRange("Temporal.ZonedDateTime: epoch out of range");
+    this._epochNs = epochNanoseconds;
+    this._tz = tCanonicalZone(timeZone);
+    var wall = tEpochToWall(epochNanoseconds, this._tz);
+    this._y = wall.y; this._mo = wall.mo; this._d = wall.d;
+    this._h = wall.time[0]; this._mi = wall.time[1];
+    this._s = wall.time[2]; this._ms = wall.time[3];
+    this._us = wall.time[4]; this._ns = wall.time[5];
+    this._offsetNs = wall.offsetNs;
+  }
+  function tZonedFrom(value, options) {
+    if (value instanceof TemporalZonedDateTime)
+      return new TemporalZonedDateTime(value._epochNs,
+        value._tz);
+    var opts = tOpts(options);
+    var disambiguation = tEnumOpt(opts, "disambiguation",
+      ["compatible", "earlier", "later", "reject"],
+      "compatible");
+    var offsetOption = tEnumOpt(opts, "offset",
+      ["prefer", "use", "ignore", "reject"], "reject");
+    var overflow = tOverflow(opts);
+    if (typeof value === "string") {
+      var parsed = tParseDateTimeString(value);
+      if (!parsed || !parsed.hasDate || parsed.zone === null)
+        tRange("Temporal.ZonedDateTime: a time zone " +
+          "annotation is required in '" + value + "'");
+      var time = parsed.time || [0, 0, 0, 0, 0, 0];
+      var epoch;
+      if (parsed.z) {
+        epoch = BigInt(tDaysFromCivil(parsed.y, parsed.mo,
+          parsed.d)) * T_UNIT_NS.day +
+          BigInt(tTimeNsOfDay(time));
+      } else {
+        epoch = tWallToEpochNs(parsed.y, parsed.mo, parsed.d,
+          time, parsed.zone, disambiguation, parsed.offsetNs,
+          offsetOption);
+      }
+      return new TemporalZonedDateTime(epoch, parsed.zone);
     }
-  };
+    if (value && typeof value === "object") {
+      tCheckCalendarField(value);
+      var zoneValue = value.timeZone !== undefined ?
+        value.timeZone : value.timeZoneId;
+      if (zoneValue === undefined)
+        tType("Temporal.ZonedDateTime: timeZone is required");
+      var zone = tCanonicalZone(zoneValue);
+      var year = tIntField(value, "year");
+      var month = tMonthFromFields(value);
+      var day = tIntField(value, "day");
+      if (year === undefined || month === undefined ||
+          day === undefined)
+        tType("Temporal.ZonedDateTime: year, month and day " +
+          "are required");
+      var date = tRegulateDate(year, month, day, overflow);
+      var timeFields = tRegulateTime(tTimeFieldsOf(value),
+        overflow);
+      var offsetNs = null;
+      if (value.offset !== undefined) {
+        offsetNs = tParseOffsetString(String(value.offset));
+        if (offsetNs === null)
+          tRange("Temporal.ZonedDateTime: invalid offset '" +
+            value.offset + "'");
+      }
+      var epoch2 = tWallToEpochNs(date.y, date.mo, date.d,
+        timeFields, zone, disambiguation, offsetNs,
+        offsetOption);
+      return new TemporalZonedDateTime(epoch2, zone);
+    }
+    tType("Temporal.ZonedDateTime: invalid value");
+  }
+  function tZonedStartOfDay(zdt) {
+    var epoch = tWallToEpochNs(zdt._y, zdt._mo, zdt._d,
+      [0, 0, 0, 0, 0, 0], zdt._tz, "compatible", null, null);
+    var out = new TemporalZonedDateTime(epoch, zdt._tz);
+    // If midnight is skipped entirely the wall date of the
+    // result is still this date (shifted forward); if the
+    // whole date is skipped it lands on the next date, which
+    // is the spec's startOfDay for that case too.
+    return out;
+  }
+  var temporalZonedDateTimeProto = {};
+  tSetup(TemporalZonedDateTime, "ZonedDateTime", 2,
+    temporalZonedDateTimeProto);
+  tDefineMembers(TemporalZonedDateTime,
+    temporalZonedDateTimeProto, "Temporal.ZonedDateTime", [
+    tG("era", tEraGetter),
+    tG("eraYear", tEraGetter),
+    tG("calendar", tCalendarGetter),
+    tG("calendarId", tCalendarIdGetter),
+    tG("timeZone", function () {
+      return new TemporalTimeZone(this._tz);
+    }),
+    tG("timeZoneId", function () { return this._tz; }),
+    tG("year", function () { return this._y; }),
+    tG("month", function () { return this._mo; }),
+    tG("monthCode", function () {
+      return "M" + tPad(this._mo, 2);
+    }),
+    tG("day", function () { return this._d; }),
+    tG("hour", function () { return this._h; }),
+    tG("minute", function () { return this._mi; }),
+    tG("second", function () { return this._s; }),
+    tG("millisecond", function () { return this._ms; }),
+    tG("microsecond", function () { return this._us; }),
+    tG("nanosecond", function () { return this._ns; }),
+    tG("epochSeconds", function () {
+      return Number(this._epochNs / 1000000000n);
+    }),
+    tG("epochMilliseconds", function () {
+      return Number(this._epochNs / 1000000n);
+    }),
+    tG("epochMicroseconds", function () {
+      return this._epochNs / 1000n;
+    }),
+    tG("epochNanoseconds", function () {
+      return this._epochNs;
+    }),
+    tG("dayOfWeek", function () {
+      return tDayOfWeek(this._y, this._mo, this._d);
+    }),
+    tG("dayOfYear", function () {
+      return tDayOfYear(this._y, this._mo, this._d);
+    }),
+    tG("weekOfYear", function () {
+      return tWeekOfYear(this._y, this._mo, this._d).week;
+    }),
+    tG("yearOfWeek", function () {
+      return tWeekOfYear(this._y, this._mo, this._d).year;
+    }),
+    tG("hoursInDay", function () {
+      var start = tZonedStartOfDay(this);
+      var nextDate = tCivilFromDays(
+        tDaysFromCivil(this._y, this._mo, this._d) + 1);
+      var nextEpoch = tWallToEpochNs(nextDate.y, nextDate.mo,
+        nextDate.d, [0, 0, 0, 0, 0, 0], this._tz,
+        "compatible", null, null);
+      return Number(nextEpoch - start._epochNs) / 3600000000000;
+    }),
+    tG("daysInWeek", function () { return 7; }),
+    tG("daysInMonth", function () {
+      return tDaysInMonth(this._y, this._mo);
+    }),
+    tG("daysInYear", function () {
+      return tIsLeap(this._y) ? 366 : 365;
+    }),
+    tG("monthsInYear", function () { return 12; }),
+    tG("inLeapYear", function () { return tIsLeap(this._y); }),
+    tG("offsetNanoseconds", function () {
+      return this._offsetNs;
+    }),
+    tG("offset", function () {
+      return tFmtOffset(this._offsetNs);
+    }),
+    tM("with", function (fields) {
+      if (!fields || typeof fields !== "object")
+        tType("Temporal.ZonedDateTime.prototype.with: fields " +
+          "object required");
+      if (fields.timeZone !== undefined ||
+          fields.timeZoneId !== undefined ||
+          fields.offset !== undefined)
+        tType("Temporal.ZonedDateTime.prototype.with: " +
+          "timeZone/offset cannot be set with with(); use " +
+          "withTimeZone()");
+      tCheckCalendarField(fields);
+      var opts = tOpts(arguments[1]);
+      var overflow = tOverflow(opts);
+      var disambiguation = tEnumOpt(opts, "disambiguation",
+        ["compatible", "earlier", "later", "reject"],
+        "compatible");
+      var year = tIntField(fields, "year");
+      var month = tMonthFromFields(fields);
+      var day = tIntField(fields, "day");
+      var names = ["hour", "minute", "second", "millisecond",
+        "microsecond", "nanosecond"];
+      var current = tTimeFieldsOfObj(this);
+      var mergedTime = [];
+      var any = year !== undefined || month !== undefined ||
+        day !== undefined;
+      for (var i = 0; i < 6; i++) {
+        var v = tIntField(fields, names[i]);
+        if (v !== undefined) any = true;
+        mergedTime.push(v === undefined ? current[i] : v);
+      }
+      if (!any)
+        tType("Temporal.ZonedDateTime.prototype.with: no " +
+          "fields");
+      var date = tRegulateDate(
+        year === undefined ? this._y : year,
+        month === undefined ? this._mo : month,
+        day === undefined ? this._d : day, overflow);
+      var time = tRegulateTime(mergedTime, overflow);
+      var epoch = tWallToEpochNs(date.y, date.mo, date.d, time,
+        this._tz, disambiguation, null, null);
+      return new TemporalZonedDateTime(epoch, this._tz);
+    }, 1),
+    tM("withPlainTime", function (time) {
+      var t = time === undefined ? new TemporalPlainTime() :
+        tPlainTimeFrom(time);
+      var epoch = tWallToEpochNs(this._y, this._mo, this._d,
+        [t._h, t._mi, t._s, t._ms, t._us, t._ns], this._tz,
+        "compatible", null, null);
+      return new TemporalZonedDateTime(epoch, this._tz);
+    }, 0),
+    tM("withPlainDate", function (date) {
+      var d = tPlainDateFrom(date);
+      var epoch = tWallToEpochNs(d._y, d._mo, d._d,
+        tTimeFieldsOfObj(this), this._tz, "compatible", null,
+        null);
+      return new TemporalZonedDateTime(epoch, this._tz);
+    }, 1),
+    tM("withTimeZone", function (timeZone) {
+      return new TemporalZonedDateTime(this._epochNs,
+        tCanonicalZone(timeZone));
+    }, 1),
+    tM("withCalendar", function (calendar) {
+      tCalendarIdOf(calendar);
+      return this;
+    }, 1),
+    tM("add", function (duration) {
+      return new TemporalZonedDateTime(tAddToZonedEpoch(this,
+        tDurFromValue(duration), tOverflow(arguments[1])),
+        this._tz);
+    }, 1),
+    tM("subtract", function (duration) {
+      return new TemporalZonedDateTime(tAddToZonedEpoch(this,
+        tNegateDuration(tDurFromValue(duration)),
+        tOverflow(arguments[1])), this._tz);
+    }, 1),
+    tM("until", function (other) {
+      var end = tZonedFrom(other);
+      var opts = tUntilOptions(arguments[1], "hour", 0, 9,
+        "ZonedDateTime");
+      var f = tZonedUntilExact(this, end, opts.largest);
+      if (opts.smallest !== undefined &&
+          !(opts.smallest === "nanosecond" &&
+            opts.increment === 1)) {
+        f = tRoundDurationFields(f, opts.largest, opts.smallest,
+          opts.increment, opts.mode,
+          { kind: "zoned", obj: this });
+      }
+      return tDurationFromFields(f);
+    }, 1),
+    tM("since", function (other) {
+      return this.until(other,
+        tSinceOptions(arguments[1])).negated();
+    }, 1),
+    tM("round", function (options) {
+      if (typeof options === "string")
+        options = { smallestUnit: options };
+      var opts = tOpts(options);
+      var smallest = tNormUnit(opts.smallestUnit,
+        "smallestUnit");
+      if (smallest === undefined || smallest === "auto" ||
+          tUnitRank(smallest) < 3)
+        tRange("Temporal.ZonedDateTime.prototype.round: " +
+          "smallestUnit must be day..nanosecond");
+      var increment = tRoundingIncrement(opts);
+      if (smallest === "day" && increment !== 1)
+        tRange("Temporal.ZonedDateTime.prototype.round: " +
+          "roundingIncrement must be 1 for days");
+      tCheckIncrement(smallest, increment);
+      var mode = tRoundingMode(opts, "halfExpand");
+      if (smallest === "day") {
+        var start = tZonedStartOfDay(this);
+        var nextDate = tCivilFromDays(
+          tDaysFromCivil(this._y, this._mo, this._d) + 1);
+        var nextEpoch = tWallToEpochNs(nextDate.y, nextDate.mo,
+          nextDate.d, [0, 0, 0, 0, 0, 0], this._tz,
+          "compatible", null, null);
+        var dayLength = nextEpoch - start._epochNs;
+        var elapsed = this._epochNs - start._epochNs;
+        var rounded = tRoundQuotient(elapsed, dayLength, mode);
+        return rounded === 0n ? start :
+          new TemporalZonedDateTime(nextEpoch, this._tz);
+      }
+      // Round the wall time (so hour rounding lands on wall
+      // hours even in half-hour zones), then re-resolve.
+      var pdt = new TemporalPlainDateTime(this._y, this._mo,
+        this._d, this._h, this._mi, this._s, this._ms,
+        this._us, this._ns);
+      var roundedPdt = pdt.round({ smallestUnit: smallest,
+        roundingIncrement: increment, roundingMode: mode });
+      var epoch = tWallToEpochNs(roundedPdt._y, roundedPdt._mo,
+        roundedPdt._d, tTimeFieldsOfObj(roundedPdt), this._tz,
+        "compatible", null, null);
+      return new TemporalZonedDateTime(epoch, this._tz);
+    }, 1),
+    tM("equals", function (other) {
+      var end = tZonedFrom(other);
+      return this._epochNs === end._epochNs &&
+        this._tz === end._tz;
+    }, 1),
+    tM("toLocaleString", function (locales) {
+      var zone = INTL_ZONES[this._tz] ? this._tz : "UTC";
+      var dateObj = INTL_ZONES[this._tz] ?
+        new Date(Number(this._epochNs / 1000000n)) :
+        tMakeUTCDate(this._y, this._mo, this._d, this._h,
+          this._mi, this._s, this._ms);
+      return tLocaleFormat(dateObj, locales, arguments[1],
+        { year: "numeric", month: "numeric", day: "numeric",
+          hour: "numeric", minute: "numeric",
+          second: "numeric", timeZoneName: "short" }, zone);
+    }, 0),
+    tM("toString", function (options) {
+      var opts = tToStringOpts(options);
+      var rounded = tRoundForToString(tDateFieldsOf(this),
+        tTimeFieldsOfObj(this), opts);
+      var t = rounded.time;
+      var out = tFmtDate(rounded.date.y, rounded.date.mo,
+        rounded.date.d) + "T" +
+        tFmtTime(t[0], t[1], t[2], t[3], t[4], t[5], opts);
+      if (opts.offset !== "never")
+        out += tFmtOffset(this._offsetNs);
+      if (opts.timeZoneName !== "never") {
+        out += "[" +
+          (opts.timeZoneName === "critical" ? "!" : "") +
+          this._tz + "]";
+      }
+      return out + tCalendarSuffix(opts);
+    }, 0),
+    tM("toJSON", function () { return this.toString(); }, 0),
+    tM("valueOf", tValueOf("ZonedDateTime"), 0),
+    tM("startOfDay", function () {
+      return tZonedStartOfDay(this);
+    }, 0),
+    tM("toInstant", function () {
+      return new TemporalInstant(this._epochNs);
+    }, 0),
+    tM("toPlainDate", function () {
+      return new TemporalPlainDate(this._y, this._mo, this._d);
+    }, 0),
+    tM("toPlainTime", function () {
+      return new TemporalPlainTime(this._h, this._mi, this._s,
+        this._ms, this._us, this._ns);
+    }, 0),
+    tM("toPlainDateTime", function () {
+      return new TemporalPlainDateTime(this._y, this._mo,
+        this._d, this._h, this._mi, this._s, this._ms,
+        this._us, this._ns);
+    }, 0),
+    tM("toPlainYearMonth", function () {
+      return new TemporalPlainYearMonth(this._y, this._mo,
+        "iso8601", this._d);
+    }, 0),
+    tM("toPlainMonthDay", function () {
+      return new TemporalPlainMonthDay(this._mo, this._d,
+        "iso8601", this._y);
+    }, 0),
+    tM("getISOFields", function () {
+      return { calendar: "iso8601", isoDay: this._d,
+        isoHour: this._h, isoMicrosecond: this._us,
+        isoMillisecond: this._ms, isoMinute: this._mi,
+        isoMonth: this._mo, isoNanosecond: this._ns,
+        isoSecond: this._s, isoYear: this._y,
+        offset: tFmtOffset(this._offsetNs),
+        timeZone: this._tz };
+    }, 0),
+    tM("getISOFiels", function () {
+      return this.getISOFields();
+    }, 0)
+  ]);
+  tStatic(TemporalZonedDateTime, "from", function (value) {
+    return tZonedFrom(value, arguments[1]);
+  }, 1);
+  tStatic(TemporalZonedDateTime, "compare", function (one, two) {
+    var a = tZonedFrom(one)._epochNs;
+    var b = tZonedFrom(two)._epochNs;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }, 2);
+
+  // ---- Temporal.PlainYearMonth / PlainMonthDay ----
+  function TemporalPlainYearMonth(year, month, calendar,
+      referenceDay) {
+    requireNew(this, TemporalPlainYearMonth,
+      "Temporal.PlainYearMonth");
+    if (calendar !== undefined) tCalendarIdOf(calendar);
+    var y = Number(year);
+    var mo = Number(month);
+    if (!isFinite(y) || Math.trunc(y) !== y ||
+        !isFinite(mo) || Math.trunc(mo) !== mo ||
+        mo < 1 || mo > 12)
+      tRange("Temporal.PlainYearMonth: invalid year/month");
+    var ref = referenceDay === undefined ? 1 :
+      Number(referenceDay);
+    if (!isFinite(ref) || Math.trunc(ref) !== ref ||
+        ref < 1 || ref > 31)
+      tRange("Temporal.PlainYearMonth: invalid reference day");
+    tCheckDateRange(y, mo, Math.min(ref, tDaysInMonth(y, mo)));
+    this._y = y;
+    this._mo = mo;
+    this._d = ref;
+  }
+  function tPlainYearMonthFrom(value, options) {
+    if (value instanceof TemporalPlainYearMonth)
+      return new TemporalPlainYearMonth(value._y, value._mo,
+        "iso8601", value._d);
+    var overflow = tOverflow(options);
+    if (value instanceof TemporalPlainDate ||
+        value instanceof TemporalPlainDateTime ||
+        value instanceof TemporalZonedDateTime)
+      return new TemporalPlainYearMonth(value._y, value._mo,
+        "iso8601", value._d);
+    if (typeof value === "string") {
+      var m = /^([+-]\d{6}|\d{4})-(\d{2})(?:-(\d{2}))?/.exec(
+        value);
+      var parsed = tParseDateTimeString(value);
+      if (parsed && parsed.hasDate) {
+        if (parsed.z)
+          tRange("Temporal.PlainYearMonth: Z designator is " +
+            "not allowed");
+        return new TemporalPlainYearMonth(parsed.y, parsed.mo,
+          "iso8601", parsed.d);
+      }
+      if (m && value.length === m[0].length) {
+        var mo = Number(m[2]);
+        if (mo < 1 || mo > 12)
+          tRange("Temporal.PlainYearMonth: month out of range");
+        return new TemporalPlainYearMonth(Number(m[1]), mo);
+      }
+      // YYYY-MM with annotations.
+      var ann = /^([+-]\d{6}|\d{4})-(\d{2})((?:\[[^\]]+\])*)$/
+        .exec(value);
+      if (ann) {
+        var holder = { zone: null };
+        if (ann[3] && !tParseAnnotations(ann[3], holder))
+          tRange("Temporal.PlainYearMonth: invalid string '" +
+            value + "'");
+        var mo2 = Number(ann[2]);
+        if (mo2 < 1 || mo2 > 12)
+          tRange("Temporal.PlainYearMonth: month out of range");
+        return new TemporalPlainYearMonth(Number(ann[1]), mo2);
+      }
+      tRange("Temporal.PlainYearMonth: invalid string '" +
+        value + "'");
+    }
+    if (value && typeof value === "object") {
+      tCheckCalendarField(value);
+      var year = tIntField(value, "year");
+      var month = tMonthFromFields(value);
+      if (year === undefined || month === undefined)
+        tType("Temporal.PlainYearMonth: year and month are " +
+          "required");
+      var regulated = tRegulateDate(year, month, 1, overflow);
+      return new TemporalPlainYearMonth(regulated.y,
+        regulated.mo);
+    }
+    tType("Temporal.PlainYearMonth: invalid value");
+  }
+  var temporalPlainYearMonthProto = {};
+  tSetup(TemporalPlainYearMonth, "PlainYearMonth", 2,
+    temporalPlainYearMonthProto);
+  tDefineMembers(TemporalPlainYearMonth,
+    temporalPlainYearMonthProto, "Temporal.PlainYearMonth", [
+    tG("era", tEraGetter),
+    tG("eraYear", tEraGetter),
+    tG("calendar", tCalendarGetter),
+    tG("calendarId", tCalendarIdGetter),
+    tG("year", function () { return this._y; }),
+    tG("month", function () { return this._mo; }),
+    tG("monthCode", function () {
+      return "M" + tPad(this._mo, 2);
+    }),
+    tG("daysInYear", function () {
+      return tIsLeap(this._y) ? 366 : 365;
+    }),
+    tG("daysInMonth", function () {
+      return tDaysInMonth(this._y, this._mo);
+    }),
+    tG("monthsInYear", function () { return 12; }),
+    tG("inLeapYear", function () { return tIsLeap(this._y); }),
+    tM("with", function (fields) {
+      if (!fields || typeof fields !== "object")
+        tType("Temporal.PlainYearMonth.prototype.with: fields " +
+          "object required");
+      tCheckCalendarField(fields);
+      var year = tIntField(fields, "year");
+      var month = tMonthFromFields(fields);
+      if (year === undefined && month === undefined)
+        tType("Temporal.PlainYearMonth.prototype.with: no " +
+          "fields");
+      var regulated = tRegulateDate(
+        year === undefined ? this._y : year,
+        month === undefined ? this._mo : month, 1,
+        tOverflow(arguments[1]));
+      return new TemporalPlainYearMonth(regulated.y,
+        regulated.mo, "iso8601", this._d);
+    }, 1),
+    tM("add", function (duration) {
+      var refDay = Math.min(this._d,
+        tDaysInMonth(this._y, this._mo));
+      var out = tAddToPlainDateFields(
+        { y: this._y, mo: this._mo, d: refDay },
+        tDurFromValue(duration), tOverflow(arguments[1]));
+      return new TemporalPlainYearMonth(out.y, out.mo,
+        "iso8601", out.d);
+    }, 1),
+    tM("subtract", function (duration) {
+      var refDay = Math.min(this._d,
+        tDaysInMonth(this._y, this._mo));
+      var out = tAddToPlainDateFields(
+        { y: this._y, mo: this._mo, d: refDay },
+        tNegateDuration(tDurFromValue(duration)),
+        tOverflow(arguments[1]));
+      return new TemporalPlainYearMonth(out.y, out.mo,
+        "iso8601", out.d);
+    }, 1),
+    tM("until", function (other) {
+      var end = tPlainYearMonthFrom(other);
+      var opts = tUntilOptions(arguments[1], "month", 0, 1,
+        "PlainYearMonth");
+      var f = tDateUntil({ y: this._y, mo: this._mo, d: 1 },
+        { y: end._y, mo: end._mo, d: 1 }, opts.largest);
+      if (opts.smallest !== undefined &&
+          opts.smallest !== opts.largest) {
+        f = tRoundDurationFields(f, opts.largest, opts.smallest,
+          opts.increment, opts.mode,
+          { kind: "yearmonth", obj: this });
+      }
+      return tDurationFromFields(f);
+    }, 1),
+    tM("since", function (other) {
+      return this.until(other,
+        tSinceOptions(arguments[1])).negated();
+    }, 1),
+    tM("equals", function (other) {
+      var end = tPlainYearMonthFrom(other);
+      return this._y === end._y && this._mo === end._mo;
+    }, 1),
+    tM("toLocaleString", function (locales) {
+      return tLocaleFormat(
+        tMakeUTCDate(this._y, this._mo, 1, 0, 0, 0, 0),
+        locales, arguments[1],
+        { year: "numeric", month: "numeric" }, "UTC");
+    }, 0),
+    tM("toString", function (options) {
+      var opts = tToStringOpts(options);
+      return tFmtYear(this._y) + "-" + tPad(this._mo, 2) +
+        tCalendarSuffix(opts);
+    }, 0),
+    tM("toJSON", function () { return this.toString(); }, 0),
+    tM("valueOf", tValueOf("PlainYearMonth"), 0),
+    tM("toPlainDate", function (fields) {
+      var day = fields && typeof fields === "object" ?
+        tIntField(fields, "day") : undefined;
+      if (day === undefined)
+        tType("Temporal.PlainYearMonth.prototype.toPlainDate: " +
+          "{day} required");
+      var regulated = tRegulateDate(this._y, this._mo, day,
+        "constrain");
+      return new TemporalPlainDate(regulated.y, regulated.mo,
+        regulated.d);
+    }, 1),
+    tM("getISOFields", function () {
+      return { calendar: "iso8601", isoDay: this._d,
+        isoMonth: this._mo, isoYear: this._y };
+    }, 0),
+    tM("getISOFiels", function () {
+      return this.getISOFields();
+    }, 0)
+  ]);
+  tStatic(TemporalPlainYearMonth, "from", function (value) {
+    return tPlainYearMonthFrom(value, arguments[1]);
+  }, 1);
+  tStatic(TemporalPlainYearMonth, "compare", function (one,
+      two) {
+    var a = tPlainYearMonthFrom(one);
+    var b = tPlainYearMonthFrom(two);
+    var x = a._y * 12 + a._mo;
+    var y = b._y * 12 + b._mo;
+    return x < y ? -1 : x > y ? 1 : 0;
+  }, 2);
+
+  function TemporalPlainMonthDay(month, day, calendar,
+      referenceYear) {
+    requireNew(this, TemporalPlainMonthDay,
+      "Temporal.PlainMonthDay");
+    if (calendar !== undefined) tCalendarIdOf(calendar);
+    var mo = Number(month);
+    var d = Number(day);
+    if (!isFinite(mo) || Math.trunc(mo) !== mo ||
+        !isFinite(d) || Math.trunc(d) !== d ||
+        mo < 1 || mo > 12 || d < 1 ||
+        d > tDaysInMonth(2024, mo))
+      tRange("Temporal.PlainMonthDay: invalid month/day");
+    var ref = referenceYear === undefined ? 1972 :
+      Number(referenceYear);
+    this._mo = mo;
+    this._d = d;
+    this._y = isFinite(ref) ? ref : 1972;
+  }
+  function tPlainMonthDayFrom(value, options) {
+    if (value instanceof TemporalPlainMonthDay)
+      return new TemporalPlainMonthDay(value._mo, value._d,
+        "iso8601", value._y);
+    var overflow = tOverflow(options);
+    if (value instanceof TemporalPlainDate ||
+        value instanceof TemporalPlainDateTime ||
+        value instanceof TemporalZonedDateTime)
+      return new TemporalPlainMonthDay(value._mo, value._d,
+        "iso8601", value._y);
+    if (typeof value === "string") {
+      var m = /^(?:--)?(\d{2})-(\d{2})((?:\[[^\]]+\])*)$/
+        .exec(value);
+      if (m) {
+        var holder = { zone: null };
+        if (m[3] && !tParseAnnotations(m[3], holder))
+          tRange("Temporal.PlainMonthDay: invalid string '" +
+            value + "'");
+        return new TemporalPlainMonthDay(Number(m[1]),
+          Number(m[2]));
+      }
+      var parsed = tParseDateTimeString(value);
+      if (parsed && parsed.hasDate) {
+        if (parsed.z)
+          tRange("Temporal.PlainMonthDay: Z designator is " +
+            "not allowed");
+        return new TemporalPlainMonthDay(parsed.mo, parsed.d,
+          "iso8601", parsed.y);
+      }
+      tRange("Temporal.PlainMonthDay: invalid string '" +
+        value + "'");
+    }
+    if (value && typeof value === "object") {
+      tCheckCalendarField(value);
+      var month = tMonthFromFields(value);
+      var day = tIntField(value, "day");
+      if (month === undefined || day === undefined)
+        tType("Temporal.PlainMonthDay: month and day are " +
+          "required");
+      var regulated = tRegulateDate(2024, month, day, overflow);
+      return new TemporalPlainMonthDay(regulated.mo,
+        regulated.d);
+    }
+    tType("Temporal.PlainMonthDay: invalid value");
+  }
+  var temporalPlainMonthDayProto = {};
+  tSetup(TemporalPlainMonthDay, "PlainMonthDay", 2,
+    temporalPlainMonthDayProto);
+  tDefineMembers(TemporalPlainMonthDay,
+    temporalPlainMonthDayProto, "Temporal.PlainMonthDay", [
+    tG("calendar", tCalendarGetter),
+    tG("calendarId", tCalendarIdGetter),
+    tG("monthCode", function () {
+      return "M" + tPad(this._mo, 2);
+    }),
+    tG("day", function () { return this._d; }),
+    tM("with", function (fields) {
+      if (!fields || typeof fields !== "object")
+        tType("Temporal.PlainMonthDay.prototype.with: fields " +
+          "object required");
+      tCheckCalendarField(fields);
+      var month = tMonthFromFields(fields);
+      var day = tIntField(fields, "day");
+      if (month === undefined && day === undefined)
+        tType("Temporal.PlainMonthDay.prototype.with: no " +
+          "fields");
+      var regulated = tRegulateDate(2024,
+        month === undefined ? this._mo : month,
+        day === undefined ? this._d : day,
+        tOverflow(arguments[1]));
+      return new TemporalPlainMonthDay(regulated.mo,
+        regulated.d, "iso8601", this._y);
+    }, 1),
+    tM("equals", function (other) {
+      var end = tPlainMonthDayFrom(other);
+      return this._mo === end._mo && this._d === end._d;
+    }, 1),
+    tM("toLocaleString", function (locales) {
+      return tLocaleFormat(
+        tMakeUTCDate(2024, this._mo, this._d, 0, 0, 0, 0),
+        locales, arguments[1],
+        { month: "numeric", day: "numeric" }, "UTC");
+    }, 0),
+    tM("toString", function (options) {
+      var opts = tToStringOpts(options);
+      return tPad(this._mo, 2) + "-" + tPad(this._d, 2) +
+        tCalendarSuffix(opts);
+    }, 0),
+    tM("toJSON", function () { return this.toString(); }, 0),
+    tM("valueOf", tValueOf("PlainMonthDay"), 0),
+    tM("toPlainDate", function (fields) {
+      var year = fields && typeof fields === "object" ?
+        tIntField(fields, "year") : undefined;
+      if (year === undefined)
+        tType("Temporal.PlainMonthDay.prototype.toPlainDate: " +
+          "{year} required");
+      // Reject (not constrain): 02-29 in a non-leap year is
+      // an error, matching Temporal.
+      var regulated = tRegulateDate(year, this._mo, this._d,
+        "reject");
+      return new TemporalPlainDate(regulated.y, regulated.mo,
+        regulated.d);
+    }, 1),
+    tM("getISOFields", function () {
+      return { calendar: "iso8601", isoDay: this._d,
+        isoMonth: this._mo, isoYear: this._y };
+    }, 0),
+    tM("getISOFiels", function () {
+      return this.getISOFields();
+    }, 0)
+  ]);
+  tStatic(TemporalPlainMonthDay, "from", function (value) {
+    return tPlainMonthDayFrom(value, arguments[1]);
+  }, 1);
+
+  // ---- Legacy Temporal.Calendar / Temporal.TimeZone ----
+  // Present for the older draft spelling (calendar/timeZone
+  // object getters); modern code uses calendarId/timeZoneId.
+  function TemporalCalendar(id) {
+    requireNew(this, TemporalCalendar, "Temporal.Calendar");
+    this._id = tCalendarIdOf(id === undefined ? "iso8601" : id);
+  }
+  var tIsoCalendar = null;
+  var temporalCalendarProto = {};
+  tSetup(TemporalCalendar, "Calendar", 1,
+    temporalCalendarProto);
+  function tCalendarDateArg(value) {
+    return tPlainDateFrom(value);
+  }
+  tDefineMembers(TemporalCalendar, temporalCalendarProto,
+    "Temporal.Calendar", [
+    tG("id", function () { return this._id; }),
+    tM("era", function () { return undefined; }, 1),
+    tM("eraYear", function () { return undefined; }, 1),
+    tM("dateFromFields", function (fields) {
+      return tPlainDateFrom(fields, arguments[1]);
+    }, 1),
+    tM("yearMonthFromFields", function (fields) {
+      return tPlainYearMonthFrom(fields, arguments[1]);
+    }, 1),
+    tM("monthDayFromFields", function (fields) {
+      return tPlainMonthDayFrom(fields, arguments[1]);
+    }, 1),
+    tM("dateAdd", function (date, duration) {
+      return tCalendarDateArg(date).add(duration,
+        arguments[2]);
+    }, 2),
+    tM("dateUntil", function (one, two) {
+      return tCalendarDateArg(one).until(two, arguments[2]);
+    }, 2),
+    tM("year", function (date) {
+      return tCalendarDateArg(date)._y;
+    }, 1),
+    tM("month", function (date) {
+      return tCalendarDateArg(date)._mo;
+    }, 1),
+    tM("monthCode", function (date) {
+      return "M" + tPad(tCalendarDateArg(date)._mo, 2);
+    }, 1),
+    tM("day", function (date) {
+      return tCalendarDateArg(date)._d;
+    }, 1),
+    tM("dayOfWeek", function (date) {
+      var d = tCalendarDateArg(date);
+      return tDayOfWeek(d._y, d._mo, d._d);
+    }, 1),
+    tM("dayOfYear", function (date) {
+      var d = tCalendarDateArg(date);
+      return tDayOfYear(d._y, d._mo, d._d);
+    }, 1),
+    tM("weekOfYear", function (date) {
+      var d = tCalendarDateArg(date);
+      return tWeekOfYear(d._y, d._mo, d._d).week;
+    }, 1),
+    tM("daysInWeek", function () { return 7; }, 1),
+    tM("daysInMonth", function (date) {
+      var d = tCalendarDateArg(date);
+      return tDaysInMonth(d._y, d._mo);
+    }, 1),
+    tM("daysInYear", function (date) {
+      return tIsLeap(tCalendarDateArg(date)._y) ? 366 : 365;
+    }, 1),
+    tM("monthsInYear", function () { return 12; }, 1),
+    tM("inLeapYear", function (date) {
+      return tIsLeap(tCalendarDateArg(date)._y);
+    }, 1),
+    tM("fields", function (fieldNames) {
+      return Array.prototype.slice.call(fieldNames);
+    }, 1),
+    tM("mergeFields", function (fields, additional) {
+      var out = {};
+      var key;
+      for (key in fields) out[key] = fields[key];
+      for (key in additional) out[key] = additional[key];
+      return out;
+    }, 2),
+    tM("toString", function () { return this._id; }, 0),
+    tM("toJSON", function () { return this._id; }, 0)
+  ]);
+  tStatic(TemporalCalendar, "from", function (value) {
+    if (value instanceof TemporalCalendar)
+      return new TemporalCalendar(value._id);
+    return new TemporalCalendar(tCalendarIdOf(value));
+  }, 1);
+  tIsoCalendar = new TemporalCalendar("iso8601");
+
+  function TemporalTimeZone(id) {
+    requireNew(this, TemporalTimeZone, "Temporal.TimeZone");
+    this._id = tCanonicalZone(id);
+  }
+  function tFindTransition(zone, fromEpochNs, direction) {
+    // Step a day at a time (up to ~13 months) to bracket an
+    // offset change, then binary-search to the second.
+    var startOffset = tZoneOffsetNs(zone,
+      Number(fromEpochNs / 1000000n));
+    var stepMs = direction * 86400000;
+    var prevMs = Number(fromEpochNs / 1000000n);
+    for (var i = 0; i < 400; i++) {
+      var probeMs = prevMs + stepMs;
+      var offset = tZoneOffsetNs(zone, probeMs);
+      if (offset !== startOffset) {
+        var lo = Math.min(prevMs, probeMs);
+        var hi = Math.max(prevMs, probeMs);
+        var loOffset = tZoneOffsetNs(zone, lo);
+        while (hi - lo > 1000) {
+          var mid = Math.floor((lo + hi) / 2000) * 1000;
+          if (tZoneOffsetNs(zone, mid) === loOffset) lo = mid;
+          else hi = mid;
+        }
+        return new TemporalInstant(BigInt(hi) * 1000000n);
+      }
+      prevMs = probeMs;
+    }
+    return null;
+  }
+  var temporalTimeZoneProto = {};
+  tSetup(TemporalTimeZone, "TimeZone", 1,
+    temporalTimeZoneProto);
+  tDefineMembers(TemporalTimeZone, temporalTimeZoneProto,
+    "Temporal.TimeZone", [
+    tG("id", function () { return this._id; }),
+    tM("getOffsetNanosecondsFor", function (instant) {
+      var inst = tInstantFrom(instant);
+      return tZoneOffsetNs(this._id,
+        Number(inst._ns / 1000000n));
+    }, 1),
+    tM("getOffsetStringFor", function (instant) {
+      var inst = tInstantFrom(instant);
+      return tFmtOffset(tZoneOffsetNs(this._id,
+        Number(inst._ns / 1000000n)));
+    }, 1),
+    tM("getPlainDateTimeFor", function (instant) {
+      var inst = tInstantFrom(instant);
+      var wall = tEpochToWall(inst._ns, this._id);
+      return new TemporalPlainDateTime(wall.y, wall.mo,
+        wall.d, wall.time[0], wall.time[1], wall.time[2],
+        wall.time[3], wall.time[4], wall.time[5]);
+    }, 1),
+    tM("getInstantFor", function (dateTime) {
+      var pdt = tPlainDateTimeFrom(dateTime);
+      var opts = tOpts(arguments[1]);
+      var disambiguation = tEnumOpt(opts, "disambiguation",
+        ["compatible", "earlier", "later", "reject"],
+        "compatible");
+      return new TemporalInstant(tWallToEpochNs(pdt._y,
+        pdt._mo, pdt._d, tTimeFieldsOfObj(pdt), this._id,
+        disambiguation, null, null));
+    }, 1),
+    tM("getPossibleInstantsFor", function (dateTime) {
+      var pdt = tPlainDateTimeFrom(dateTime);
+      var wallNs = BigInt(tDaysFromCivil(pdt._y, pdt._mo,
+        pdt._d)) * T_UNIT_NS.day +
+        BigInt(tTimeNsOfDay(tTimeFieldsOfObj(pdt)));
+      var wallMs = Number(wallNs / 1000000n);
+      var out = [];
+      var seen = [];
+      [-172800000, 0, 172800000].forEach(function (delta) {
+        var off = tZoneOffsetNs(this._id, wallMs + delta);
+        var epoch = wallNs - BigInt(off);
+        if (tZoneOffsetNs(this._id,
+              Number(epoch / 1000000n)) === off &&
+            seen.indexOf(String(epoch)) < 0) {
+          seen.push(String(epoch));
+          out.push(new TemporalInstant(epoch));
+        }
+      }, this);
+      out.sort(function (a, b) {
+        return a._ns < b._ns ? -1 : 1;
+      });
+      return out;
+    }, 1),
+    tM("getNextTransition", function (instant) {
+      var inst = tInstantFrom(instant);
+      return tFindTransition(this._id, inst._ns, 1);
+    }, 1),
+    tM("getPreviousTransition", function (instant) {
+      var inst = tInstantFrom(instant);
+      return tFindTransition(this._id, inst._ns, -1);
+    }, 1),
+    tM("toString", function () { return this._id; }, 0),
+    tM("toJSON", function () { return this._id; }, 0)
+  ]);
+  tStatic(TemporalTimeZone, "from", function (value) {
+    if (value instanceof TemporalTimeZone)
+      return new TemporalTimeZone(value._id);
+    return new TemporalTimeZone(tCanonicalZone(value));
+  }, 1);
+
+  // ---- Temporal.Now ----
+  function tNowEpochNs() {
+    return BigInt(Date.now()) * 1000000n;
+  }
+  function tNowZoneArg(value) {
+    return value === undefined ? tLocalZoneId() :
+      tCanonicalZone(value);
+  }
+  var TemporalNow = {};
+  Object.defineProperty(TemporalNow, Symbol.toStringTag,
+    { value: "Temporal.Now", configurable: true });
+  function tNowMethod(name, fn) {
+    defMethod(TemporalNow, name, fn);
+  }
+  tNowMethod("timeZoneId", function () {
+    return tLocalZoneId();
+  });
+  tNowMethod("timeZone", function () {
+    return new TemporalTimeZone(tLocalZoneId());
+  });
+  tNowMethod("instant", function () {
+    return new TemporalInstant(tNowEpochNs());
+  });
+  tNowMethod("zonedDateTimeISO", function (timeZone) {
+    return new TemporalZonedDateTime(tNowEpochNs(),
+      tNowZoneArg(timeZone));
+  });
+  tNowMethod("plainDateTimeISO", function (timeZone) {
+    return new TemporalZonedDateTime(tNowEpochNs(),
+      tNowZoneArg(timeZone)).toPlainDateTime();
+  });
+  tNowMethod("plainDateISO", function (timeZone) {
+    return new TemporalZonedDateTime(tNowEpochNs(),
+      tNowZoneArg(timeZone)).toPlainDate();
+  });
+  tNowMethod("plainTimeISO", function (timeZone) {
+    return new TemporalZonedDateTime(tNowEpochNs(),
+      tNowZoneArg(timeZone)).toPlainTime();
+  });
+  // Legacy draft spellings: first argument is a calendar.
+  tNowMethod("zonedDateTime", function (calendar, timeZone) {
+    if (calendar !== undefined) tCalendarIdOf(calendar);
+    return new TemporalZonedDateTime(tNowEpochNs(),
+      tNowZoneArg(timeZone));
+  });
+  tNowMethod("plainDateTime", function (calendar, timeZone) {
+    if (calendar !== undefined) tCalendarIdOf(calendar);
+    return TemporalNow.zonedDateTimeISO(timeZone)
+      .toPlainDateTime();
+  });
+  tNowMethod("plainDate", function (calendar, timeZone) {
+    if (calendar !== undefined) tCalendarIdOf(calendar);
+    return TemporalNow.zonedDateTimeISO(timeZone)
+      .toPlainDate();
+  });
+
+  var TemporalObj = {};
+  Object.defineProperty(TemporalObj, Symbol.toStringTag,
+    { value: "Temporal", configurable: true });
+  [["Now", TemporalNow],
+   ["PlainDate", TemporalPlainDate],
+   ["PlainTime", TemporalPlainTime],
+   ["PlainDateTime", TemporalPlainDateTime],
+   ["ZonedDateTime", TemporalZonedDateTime],
+   ["Duration", TemporalDuration],
+   ["Instant", TemporalInstant],
+   ["PlainYearMonth", TemporalPlainYearMonth],
+   ["PlainMonthDay", TemporalPlainMonthDay],
+   ["TimeZone", TemporalTimeZone],
+   ["Calendar", TemporalCalendar]].forEach(function (pair) {
+    Object.defineProperty(TemporalObj, pair[0], {
+      value: pair[1], writable: true, enumerable: false,
+      configurable: true
+    });
+  });
   defGlobal("Temporal", TemporalObj, false);
   defMethod(Date.prototype, "toTemporalInstant", function () {
-    return TemporalInstant.fromEpochMilliseconds(this.getTime());
+    var ms = this.getTime();
+    if (!isFinite(ms))
+      tRange("Date.prototype.toTemporalInstant: invalid date");
+    return TemporalInstant.fromEpochMilliseconds(ms);
   });
 
   // 240: WebSocket Bun extensions pause/resume/ping/pong/etc.

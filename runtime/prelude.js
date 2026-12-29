@@ -7786,6 +7786,8 @@
   var readableBrand = new WeakMap();
   var readableControllerBrand = new WeakMap();
   var readableReaderBrand = new WeakMap();
+  var byobReaderBrand = new WeakMap();
+  var byobRequestBrand = new WeakMap();
   var writableBrand = new WeakMap();
   var writableControllerBrand = new WeakMap();
   var writableWriterBrand = new WeakMap();
@@ -7842,11 +7844,31 @@
   function ReadableStream(underlyingSource, strategy) {
     requireNew(this, ReadableStream, "ReadableStream");
     underlyingSource = underlyingSource || {};
-    if (underlyingSource.type === "bytes")
+    var isByte = underlyingSource.type === "bytes";
+    if (underlyingSource.type !== undefined && !isByte)
       throw new TypeError(
-        "ReadableStream: byte streams (BYOB) are not implemented in tok-js RT1");
-    if (underlyingSource.type !== undefined)
-      throw new TypeError("ReadableStream: invalid type");
+        "The property 'source.type' is invalid. Received '" +
+        String(underlyingSource.type) + "'");
+    var autoAllocateChunkSize = 0;
+    if (isByte &&
+        underlyingSource.autoAllocateChunkSize !== undefined) {
+      autoAllocateChunkSize =
+        underlyingSource.autoAllocateChunkSize;
+      if (typeof autoAllocateChunkSize !== "number" ||
+          !Number.isInteger(autoAllocateChunkSize) ||
+          autoAllocateChunkSize <= 0)
+        throw new TypeError(
+          "The property 'source.autoAllocateChunkSize' is " +
+          "invalid. Received " +
+          String(autoAllocateChunkSize));
+    }
+    if (isByte && strategy &&
+        strategy.size !== undefined)
+      throw new RangeError(
+        "The property 'strategy.size' is invalid. Received " +
+        (typeof strategy.size === "function"
+          ? "[Function: " + (strategy.size.name || "size") + "]"
+          : nodeReceived(strategy.size)));
     var state = {
       state: "readable", // readable | closed | errored
       queue: [], queueSize: 0,
@@ -7856,23 +7878,34 @@
         ? function (c) { return underlyingSource.pull(c); } : null,
       cancelAlgorithm: typeof underlyingSource.cancel === "function"
         ? function (r) { return underlyingSource.cancel(r); } : null,
-      hwm: strategyHWM(strategy, 1),
-      strategy: strategy || null,
+      hwm: strategyHWM(strategy, isByte ? 0 : 1),
+      strategy: isByte ? null : (strategy || null),
       pulling: false, pullAgain: false,
       closeRequested: false,
-      controller: null
+      controller: null, stream: this,
+      isByte: isByte,
+      autoAllocateChunkSize: autoAllocateChunkSize,
+      pendingPullIntos: [], byobRequest: null,
+      started: false
     };
     readableBrand.set(this, state);
-    var controller = Object.create(readableControllerProto);
+    var controller = Object.create(isByte ? byteControllerProto
+                                           : readableControllerProto);
     readableControllerBrand.set(controller, { stream: this, state: state });
     state.controller = controller;
+    var self = this, startResult;
     if (typeof underlyingSource.start === "function") {
-      var self = this;
-      Promise.resolve()
-        .then(function () { return underlyingSource.start(controller); })
-        .then(function () { readablePull(self); },
-              function (e) { readableError(state, e); });
+      try {
+        startResult = underlyingSource.start(controller);
+      } catch (e) {
+        startResult = Promise.reject(e);
+      }
     }
+    Promise.resolve(startResult)
+      .then(function () {
+        state.started = true;
+        readablePull(self);
+      }, function (e) { readableError(state, e); });
   }
   var readableProto = {};
   defGetter(readableProto, "locked", function () {
@@ -7884,58 +7917,249 @@
     if (state.state === "closed") return 0;
     return state.hwm - state.queueSize;
   }
+  function readerStateOf(state) {
+    if (!state.reader) return null;
+    return readableReaderBrand.get(state.reader) ||
+           byobReaderBrand.get(state.reader) || null;
+  }
+  function invalidateByobRequest(state) {
+    if (state.byobRequest) {
+      var b = byobRequestBrand.get(state.byobRequest);
+      if (b) b.valid = false;
+      state.byobRequest = null;
+    }
+  }
+  function transferArrayBuffer(buffer) {
+    var b = bufferBrand.get(buffer);
+    var out = new ArrayBuffer(b.len);
+    bufCopy(bufferBrand.get(out), 0, b, 0, b.len);
+    bufDetach(b);
+    return out;
+  }
+  function descriptorView(desc, byteLength) {
+    if (desc.kind === "DataView")
+      return new DataView(desc.buffer, desc.byteOffset, byteLength);
+    return new desc.ctor(desc.buffer, desc.byteOffset,
+                         byteLength / desc.elementSize);
+  }
+  // Resolve a pull-into descriptor. Alignment leftovers
+  // (bytesFilled not a multiple of the element size) go
+  // back to the front of the queue for the next read,
+  // matching Node (respond(3) on a Uint16Array view
+  // delivers 2 bytes and queues the third).
+  function fulfillDescriptor(state, desc, done) {
+    var aligned = desc.bytesFilled -
+      (desc.bytesFilled % desc.elementSize);
+    var leftover = desc.bytesFilled - aligned;
+    if (leftover > 0 && !done) {
+      var chunk = new Uint8ArrayCtor(leftover);
+      bufCopy(bufferBrand.get(chunk.buffer), 0,
+              bufferBrand.get(desc.buffer),
+              desc.byteOffset + aligned, leftover);
+      state.queue.unshift({ chunk: chunk, size: leftover });
+      state.queueSize += leftover;
+    }
+    if (done && desc.readerType === "default" &&
+        desc.bytesFilled === 0)
+      desc.resolve({ value: undefined, done: true });
+    else
+      desc.resolve({ value: descriptorView(desc, aligned),
+                     done: done });
+  }
+  function processPullIntos(state) {
+    while (state.pendingPullIntos.length && state.queue.length) {
+      var desc = state.pendingPullIntos[0];
+      if (desc.readerType === "default") break;
+      var capacity = desc.byteLength - desc.bytesFilled;
+      // When this fill satisfies min, copy only up to an
+      // element boundary; the unaligned tail stays queued
+      // (Node zeroes it in the delivered view's buffer).
+      var copyLimit = Math.min(capacity, state.queueSize);
+      if (desc.bytesFilled + copyLimit >= desc.minBytes)
+        copyLimit = Math.floor(
+          (desc.bytesFilled + copyLimit) / desc.elementSize) *
+          desc.elementSize - desc.bytesFilled;
+      var copied = 0;
+      while (copied < copyLimit && state.queue.length) {
+        var entry = state.queue[0];
+        var entryInternal = viewBrand.get(entry.chunk);
+        var n = Math.min(copyLimit - copied, entry.size);
+        bufCopy(bufferBrand.get(desc.buffer),
+                desc.byteOffset + desc.bytesFilled + copied,
+                bufferBrand.get(entryInternal.buffer),
+                entryInternal.byteOffset, n);
+        copied += n;
+        entry.size -= n;
+        state.queueSize -= n;
+        if (entry.size === 0) state.queue.shift();
+        else entry.chunk = entry.chunk.subarray(n);
+      }
+      if (copied > 0) {
+        desc.bytesFilled += copied;
+        invalidateByobRequest(state);
+      }
+      if (desc.bytesFilled >= desc.minBytes) {
+        state.pendingPullIntos.shift();
+        fulfillDescriptor(state, desc, false);
+        continue;
+      }
+      if (!state.queue.length) {
+        if (state.closeRequested) {
+          // Read begun after close with too few queued
+          // bytes to satisfy min / element alignment.
+          readableError(state, new TypeError(
+            "Invalid state: ReadableStream closed"));
+        }
+        break;
+      }
+    }
+  }
   function readableError(state, error) {
     if (state.state !== "readable") return;
     state.state = "errored";
     state.storedError = error;
     state.queue = [];
     state.queueSize = 0;
+    invalidateByobRequest(state);
+    var descriptors = state.pendingPullIntos;
+    state.pendingPullIntos = [];
+    descriptors.forEach(function (desc) { desc.reject(error); });
     if (state.reader) {
-      var reader = readableReaderBrand.get(state.reader);
-      reader.readRequests.forEach(function (req) { req.reject(error); });
-      reader.readRequests = [];
-      reader.closedReject(error);
+      var reader = readerStateOf(state);
+      if (reader) {
+        reader.readRequests.forEach(function (req) {
+          req.reject(error);
+        });
+        reader.readRequests = [];
+        reader.closedReject(error);
+      }
     }
   }
+  // Final close: resolves every pending read as done.
+  // Controller close() is gentler (readableControllerClose):
+  // a pending BYOB descriptor stays pending there until
+  // respond(0), per spec / Node.
   function readableClose(state) {
     if (state.state !== "readable") return;
     state.state = "closed";
+    state.closeRequested = true;
+    invalidateByobRequest(state);
+    var descriptors = state.pendingPullIntos;
+    state.pendingPullIntos = [];
+    descriptors.forEach(function (desc) {
+      fulfillDescriptor(state, desc, true);
+    });
     if (state.reader) {
-      var reader = readableReaderBrand.get(state.reader);
-      reader.readRequests.forEach(function (req) {
-        req.resolve({ value: undefined, done: true });
-      });
-      reader.readRequests = [];
-      reader.closedResolve(undefined);
+      var reader = readerStateOf(state);
+      if (reader) {
+        reader.readRequests.forEach(function (req) {
+          req.resolve({ value: undefined, done: true });
+        });
+        reader.readRequests = [];
+        reader.closedResolve(undefined);
+      }
     }
+  }
+  function readableControllerClose(state) {
+    if (state.state !== "readable" || state.closeRequested)
+      throw new TypeError(state.isByte
+        ? "Invalid state: ReadableStream is already closed"
+        : "ReadableStream controller: stream is not readable");
+    if (state.isByte && state.pendingPullIntos.length &&
+        state.pendingPullIntos[0].bytesFilled %
+          state.pendingPullIntos[0].elementSize !== 0)
+      throw new TypeError("Invalid state: Partial read");
+    state.closeRequested = true;
+    if (!state.queue.length && !state.pendingPullIntos.length)
+      readableClose(state);
   }
   function readableEnqueue(state, chunk) {
     if (state.state !== "readable" || state.closeRequested)
-      throw new TypeError("ReadableStream controller: stream is not readable");
+      throw new TypeError(state.isByte
+        ? "Invalid state: ReadableStream is already closed"
+        : "ReadableStream controller: stream is not readable");
+    if (state.isByte) {
+      if (!isTypedArray(chunk) && !dataViewBrand.has(chunk))
+        throw new TypeError(
+          'The "buffer" argument must be an instance of ' +
+          "Buffer, TypedArray, or DataView. Received " +
+          nodeReceived(chunk));
+      var internal = viewBrand.get(chunk);
+      if (internal.buffer.constructor &&
+          internal.buffer.constructor.name ===
+            "SharedArrayBuffer")
+        throw new TypeError(
+          "The argument 'chunk' must not be backed by a " +
+          "SharedArrayBuffer. Received " +
+          formatViewForError(chunk));
+      var byteLength = viewByteLen(internal);
+      if (byteLength === 0 || viewOOB(internal))
+        throw new TypeError(
+          "Invalid state: chunk ArrayBuffer is zero-length " +
+          "or detached");
+      var transferred = transferArrayBuffer(internal.buffer);
+      chunk = new Uint8ArrayCtor(transferred,
+                                 internal.byteOffset, byteLength);
+      if (state.pendingPullIntos.length &&
+          state.pendingPullIntos[0].readerType === "default") {
+        // Enqueue to a pending default (autoAllocate) read
+        // delivers the whole chunk; the allocated
+        // descriptor is discarded.
+        var desc = state.pendingPullIntos.shift();
+        invalidateByobRequest(state);
+        desc.resolve({ value: chunk, done: false });
+        readablePull(state.stream);
+        return;
+      }
+      if (!state.pendingPullIntos.length && state.reader) {
+        var reader0 = readerStateOf(state);
+        if (reader0 && reader0.readRequests.length) {
+          reader0.readRequests.shift()
+            .resolve({ value: chunk, done: false });
+          readablePull(state.stream);
+          return;
+        }
+      }
+      state.queue.push({ chunk: chunk, size: byteLength });
+      state.queueSize += byteLength;
+      processPullIntos(state);
+      readablePull(state.stream);
+      return;
+    }
     if (state.reader) {
-      var reader = readableReaderBrand.get(state.reader);
-      if (reader.readRequests.length) {
+      var reader = readerStateOf(state);
+      if (reader && reader.readRequests.length) {
         var req = reader.readRequests.shift();
         req.resolve({ value: chunk, done: false });
+        readablePull(state.stream);
         return;
       }
     }
     var size = strategySize(state.strategy, chunk);
     state.queue.push({ chunk: chunk, size: size });
     state.queueSize += size;
+    readablePull(state.stream);
   }
   function readablePull(stream) {
     var state = readableBrand.get(stream);
-    if (!state || state.state !== "readable" || !state.pullAlgorithm)
+    if (!state || state.state !== "readable" ||
+        !state.pullAlgorithm || !state.started ||
+        state.closeRequested)
       return;
+    var reader = readerStateOf(state);
     var shouldPull = state.queueSize < state.hwm ||
-      (state.reader &&
-       readableReaderBrand.get(state.reader).readRequests.length > 0);
-    if (!shouldPull || state.closeRequested) return;
+      state.pendingPullIntos.length > 0 ||
+      (reader && reader.readRequests.length > 0);
+    if (!shouldPull) return;
     if (state.pulling) { state.pullAgain = true; return; }
     state.pulling = true;
-    Promise.resolve()
-      .then(function () { return state.pullAlgorithm(state.controller); })
+    var pullResult;
+    try {
+      pullResult = state.pullAlgorithm(state.controller);
+    } catch (e) {
+      pullResult = Promise.reject(e);
+    }
+    Promise.resolve(pullResult)
       .then(function () {
         state.pulling = false;
         if (state.pullAgain) {
@@ -7965,10 +8189,7 @@
   defMethod(readableControllerProto, "close", function () {
     var b = brand(readableControllerBrand, this,
       "ReadableStreamDefaultController.prototype.close");
-    if (b.state.state !== "readable" || b.state.closeRequested)
-      throw new TypeError("ReadableStream controller: stream is not readable");
-    b.state.closeRequested = true;
-    if (!b.state.queue.length) readableClose(b.state);
+    readableControllerClose(b.state);
   });
   defMethod(readableControllerProto, "error", function (error) {
     var b = brand(readableControllerBrand, this,
@@ -7977,12 +8198,17 @@
   });
   iface("ReadableStreamDefaultController",
         ReadableStreamDefaultController, readableControllerProto);
-  // BYOB trio: present as interfaces with spec shape, honest
-  // TypeError on use (byte streams not implemented yet).
+  // BYOB trio: real byte-stream implementation. Pull-into
+  // descriptors (state.pendingPullIntos) back both BYOB
+  // reads and default reads on autoAllocateChunkSize
+  // streams; controller.byobRequest exposes the first
+  // descriptor's remaining view. Enqueue fills descriptors
+  // (splitting chunks, honouring min), respond /
+  // respondWithNewView fill them in place.
   function ReadableByteStreamController() {
     throw new TypeError("ReadableByteStreamController: illegal constructor");
   }
-  var byteControllerProto = Object.create(readableControllerProto);
+  var byteControllerProto = {};
   ["close", "desiredSize", "enqueue", "error"].forEach(
     function (k) {
       var d = Object.getOwnPropertyDescriptor(
@@ -7990,30 +8216,183 @@
       if (d) Object.defineProperty(byteControllerProto, k, d);
     });
   defGetter(byteControllerProto, "byobRequest", function () {
-    throw new TypeError(
-      "ReadableByteStreamController.prototype.byobRequest: " +
-      "illegal invocation");
+    var b = brand(readableControllerBrand, this,
+      "ReadableByteStreamController.prototype.byobRequest");
+    var state = b.state;
+    if (!state.isByte)
+      throw new TypeError(
+        "ReadableByteStreamController.prototype.byobRequest: " +
+        "illegal invocation");
+    if (!state.pendingPullIntos.length) return null;
+    if (state.byobRequest) return state.byobRequest;
+    var desc = state.pendingPullIntos[0];
+    var request = Object.create(byobRequestProto);
+    byobRequestBrand.set(request, {
+      state: state, descriptor: desc, valid: true,
+      view: new Uint8ArrayCtor(
+        desc.buffer, desc.byteOffset + desc.bytesFilled,
+        desc.byteLength - desc.bytesFilled)
+    });
+    state.byobRequest = request;
+    return request;
   });
   iface("ReadableByteStreamController", ReadableByteStreamController,
         byteControllerProto);
+  function makeReaderState(stream, state) {
+    var closedResolve, closedReject;
+    var closed = new Promise(function (resolve, reject) {
+      closedResolve = resolve;
+      closedReject = reject;
+    });
+    // Avoid unhandled rejection when nobody awaits .closed
+    closed.catch(function () {});
+    var readerState = {
+      stream: stream, state: state, readRequests: [],
+      closed: closed, closedResolve: closedResolve,
+      closedReject: closedReject
+    };
+    if (state.state === "closed") closedResolve(undefined);
+    if (state.state === "errored") closedReject(state.storedError);
+    return readerState;
+  }
+  function readerRelease(readerObj, readerState) {
+    var state = readerState.state;
+    if (state.reader !== readerObj) return;
+    var error = new TypeError("Invalid state: Releasing reader");
+    readerState.readRequests.forEach(function (req) {
+      req.reject(error);
+    });
+    readerState.readRequests = [];
+    var descriptors = state.pendingPullIntos;
+    state.pendingPullIntos = [];
+    descriptors.forEach(function (desc) { desc.reject(error); });
+    invalidateByobRequest(state);
+    state.reader = null;
+    readerState.closedReject(new TypeError("Reader was released"));
+  }
   function ReadableStreamBYOBReader(stream) {
     requireNew(this, ReadableStreamBYOBReader,
                "ReadableStreamBYOBReader");
-    throw new TypeError(
-      "ReadableStreamBYOBReader is not implemented in tok-js RT1");
+    var state = readableBrand.get(stream);
+    if (!state)
+      throw new TypeError(
+        "ReadableStreamBYOBReader: argument is not a " +
+        "ReadableStream");
+    if (!state.isByte)
+      throw new TypeError(
+        "The argument 'stream' must be a byte stream. " +
+        "Received ReadableStream { locked: " +
+        (state.reader !== null) + ", state: '" + state.state +
+        "', supportsBYOB: false }");
+    if (state.reader)
+      throw new TypeError("Invalid state: ReadableStream is locked");
+    state.reader = this;
+    byobReaderBrand.set(this, makeReaderState(stream, state));
   }
   var byobReaderProto = {};
-  ["read", "releaseLock", "cancel"].forEach(function (m) {
-    defMethod(byobReaderProto, m, function () {
-      throw new TypeError(
-        "ReadableStreamBYOBReader.prototype." + m +
-        ": illegal invocation");
-    });
-  });
   defGetter(byobReaderProto, "closed", function () {
-    throw new TypeError(
-      "ReadableStreamBYOBReader.prototype.closed: " +
-      "illegal invocation");
+    return brand(byobReaderBrand, this,
+      "ReadableStreamBYOBReader.prototype.closed").closed;
+  });
+  defMethod(byobReaderProto, "read", function (view) {
+    var options = arguments[1];
+    var b = brand(byobReaderBrand, this,
+      "ReadableStreamBYOBReader.prototype.read");
+    var state = b.state;
+    if (state.reader !== this)
+      return Promise.reject(new TypeError("Reader is not attached"));
+    if (!isTypedArray(view) && !dataViewBrand.has(view))
+      return Promise.reject(new TypeError(
+        'The "view" argument must be an instance of Buffer, ' +
+        "TypedArray, or DataView. Received " +
+        nodeReceived(view)));
+    var internal = viewBrand.get(view);
+    if (internal.buffer.constructor &&
+        internal.buffer.constructor.name ===
+          "SharedArrayBuffer")
+      return Promise.reject(new TypeError(
+        "The argument 'view' must not be backed by a " +
+        "SharedArrayBuffer. Received " +
+        formatViewForError(view)));
+    var byteLength = viewByteLen(internal);
+    if (byteLength === 0 || viewOOB(internal))
+      return Promise.reject(new TypeError(
+        "Invalid state: View or Viewed ArrayBuffer is " +
+        "zero-length or detached"));
+    var elementSize = internal.size;
+    var viewLength = byteLength / elementSize;
+    var min = 1;
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" &&
+          typeof options !== "function")
+        return Promise.reject(new TypeError(
+          'The "options" argument must be of type object. ' +
+          "Received " + nodeReceived(options)));
+      if (options.min !== undefined) {
+        min = options.min;
+        if (typeof min !== "number")
+          return Promise.reject(new TypeError(
+            'The "options.min" property must be of type ' +
+            "number. Received " + nodeReceived(min)));
+        if (!Number.isInteger(min))
+          return Promise.reject(new TypeError(
+            "The property 'options.min' must be an integer. " +
+            "Received " + String(min)));
+        if (min <= 0)
+          return Promise.reject(new TypeError(
+            "The property 'options.min' must be greater " +
+            "than 0. Received " + String(min)));
+        if (min > viewLength)
+          return Promise.reject(new RangeError(
+            'The value of "options.min" is out of range. ' +
+            "It must be <= view.length. Received " +
+            String(min)));
+      }
+    }
+    state.disturbed = true;
+    if (state.state === "errored")
+      return Promise.reject(state.storedError);
+    // The supplied view's buffer is transferred: the
+    // original view detaches, the descriptor works on the
+    // transferred buffer, and the result is a fresh view.
+    var desc = {
+      buffer: transferArrayBuffer(internal.buffer),
+      byteOffset: internal.byteOffset,
+      byteLength: byteLength,
+      bytesFilled: 0,
+      elementSize: elementSize,
+      kind: internal.kind,
+      ctor: internal.kind === "DataView" ? DataView
+                                         : internal.ctor,
+      minBytes: min * elementSize,
+      readerType: "byob",
+      resolve: null, reject: null
+    };
+    var promise = new Promise(function (resolve, reject) {
+      desc.resolve = resolve;
+      desc.reject = reject;
+    });
+    if ((state.state === "closed" || state.closeRequested) &&
+        !state.queue.length && !state.pendingPullIntos.length) {
+      desc.resolve({ value: descriptorView(desc, 0), done: true });
+      return promise;
+    }
+    state.pendingPullIntos.push(desc);
+    processPullIntos(state);
+    readablePull(b.stream);
+    return promise;
+  });
+  defMethod(byobReaderProto, "cancel", function (reason) {
+    var b = brand(byobReaderBrand, this,
+      "ReadableStreamBYOBReader.prototype.cancel");
+    if (b.state.reader !== this)
+      return Promise.reject(new TypeError("Reader is not attached"));
+    return readableCancel(b.stream, reason);
+  });
+  defMethod(byobReaderProto, "releaseLock", function () {
+    var b = brand(byobReaderBrand, this,
+      "ReadableStreamBYOBReader.prototype.releaseLock");
+    readerRelease(this, b);
   });
   iface("ReadableStreamBYOBReader", ReadableStreamBYOBReader,
         byobReaderProto);
@@ -8022,18 +8401,93 @@
   }
   var byobRequestProto = {};
   defGetter(byobRequestProto, "view", function () {
-    throw new TypeError(
-      "ReadableStreamBYOBRequest.prototype.view: illegal invocation");
+    var b = brand(byobRequestBrand, this,
+      "ReadableStreamBYOBRequest.prototype.view");
+    return b.valid ? b.view : null;
   });
+  function formatViewForError(view) {
+    if (isTypedArray(view)) {
+      var items = [];
+      for (var i = 0; i < view.length && i < 10; i++)
+        items.push(String(view[i]));
+      return view.constructor.name + "(" + view.length +
+        ") [ " + items.join(", ") +
+        (view.length > 10 ? ", ..." : "") + " ]";
+    }
+    if (view && view.constructor) return view.constructor.name;
+    return nodeReceived(view);
+  }
+  function byobRespond(b, bytesWritten) {
+    var state = b.state, desc = b.descriptor;
+    if (!b.valid ||
+        state.pendingPullIntos[0] !== desc)
+      throw new TypeError(
+        "Invalid state: This BYOB request has been invalidated");
+    if (bytesWritten === null || bytesWritten === undefined ||
+        typeof bytesWritten === "object" ||
+        typeof bytesWritten === "function" ||
+        typeof bytesWritten === "symbol" ||
+        typeof bytesWritten === "bigint" ||
+        Number.isNaN(Number(bytesWritten)))
+      throw new TypeError(
+        "The argument 'bytesWritten' is invalid. Received " +
+        String(bytesWritten));
+    bytesWritten = Math.trunc(Number(bytesWritten));
+    if (bytesWritten < 0)
+      throw new RangeError(
+        "Start offset " + bytesWritten +
+        " is outside the bounds of the buffer");
+    if (bytesWritten > desc.byteLength - desc.bytesFilled)
+      throw new RangeError(
+        "The argument 'bytesWritten' is invalid. Received " +
+        String(bytesWritten));
+    if (state.closeRequested || state.state === "closed") {
+      if (bytesWritten !== 0)
+        throw new TypeError(
+          "The argument 'bytesWritten' is invalid. Received " +
+          String(bytesWritten));
+    } else if (bytesWritten === 0) {
+      throw new TypeError(
+        "The argument 'bytesWritten' is invalid. Received 0");
+    }
+    invalidateByobRequest(state);
+    desc.bytesFilled += bytesWritten;
+    if (state.closeRequested || state.state === "closed") {
+      state.pendingPullIntos.shift();
+      fulfillDescriptor(state, desc, true);
+      if (!state.pendingPullIntos.length && !state.queue.length)
+        readableClose(state);
+      return;
+    }
+    if (desc.bytesFilled >= desc.minBytes) {
+      state.pendingPullIntos.shift();
+      fulfillDescriptor(state, desc, false);
+      processPullIntos(state);
+    }
+    readablePull(state.stream);
+  }
   defMethod(byobRequestProto, "respond", function (bytesWritten) {
-    throw new TypeError(
-      "ReadableStreamBYOBRequest.prototype.respond: " +
-      "illegal invocation");
+    var b = brand(byobRequestBrand, this,
+      "ReadableStreamBYOBRequest.prototype.respond");
+    byobRespond(b, bytesWritten);
   });
   defMethod(byobRequestProto, "respondWithNewView", function (view) {
-    throw new TypeError(
-      "ReadableStreamBYOBRequest.prototype.respondWithNewView: " +
-      "illegal invocation");
+    var b = brand(byobRequestBrand, this,
+      "ReadableStreamBYOBRequest.prototype.respondWithNewView");
+    var desc = b.descriptor;
+    var internal = (isTypedArray(view) || dataViewBrand.has(view))
+      ? viewBrand.get(view) : null;
+    if (!b.valid || !internal ||
+        internal.buffer !== desc.buffer ||
+        internal.byteOffset !==
+          desc.byteOffset + desc.bytesFilled ||
+        viewByteLen(internal) >
+          desc.byteLength - desc.bytesFilled ||
+        viewOOB(internal))
+      throw new RangeError(
+        "The argument 'view' is invalid. Received " +
+        formatViewForError(view));
+    byobRespond(b, viewByteLen(internal));
   });
   iface("ReadableStreamBYOBRequest", ReadableStreamBYOBRequest,
         byobRequestProto);
@@ -8046,22 +8500,9 @@
       throw new TypeError(
         "ReadableStreamDefaultReader: argument is not a ReadableStream");
     if (state.reader)
-      throw new TypeError("ReadableStream is locked");
+      throw new TypeError("Invalid state: ReadableStream is locked");
     state.reader = this;
-    var closedResolve, closedReject;
-    var closed = new Promise(function (resolve, reject) {
-      closedResolve = resolve;
-      closedReject = reject;
-    });
-    // Avoid unhandled rejection when nobody awaits .closed
-    closed.catch(function () {});
-    readableReaderBrand.set(this, {
-      stream: stream, state: state, readRequests: [],
-      closed: closed, closedResolve: closedResolve,
-      closedReject: closedReject
-    });
-    if (state.state === "closed") closedResolve(undefined);
-    if (state.state === "errored") closedReject(state.storedError);
+    readableReaderBrand.set(this, makeReaderState(stream, state));
   }
   var readableReaderProto = {};
   defGetter(readableReaderProto, "closed", function () {
@@ -8077,7 +8518,8 @@
     if (b.state.queue.length) {
       var item = b.state.queue.shift();
       b.state.queueSize -= item.size;
-      if (b.state.closeRequested && !b.state.queue.length)
+      if (b.state.closeRequested && !b.state.queue.length &&
+          !b.state.pendingPullIntos.length)
         readableClose(b.state);
       else
         readablePull(b.stream);
@@ -8087,6 +8529,23 @@
       return Promise.resolve({ value: undefined, done: true });
     if (b.state.state === "errored")
       return Promise.reject(b.state.storedError);
+    if (b.state.isByte && b.state.autoAllocateChunkSize > 0) {
+      var desc = {
+        buffer: new ArrayBuffer(b.state.autoAllocateChunkSize),
+        byteOffset: 0,
+        byteLength: b.state.autoAllocateChunkSize,
+        bytesFilled: 0, elementSize: 1, kind: "Uint8Array",
+        ctor: Uint8ArrayCtor, minBytes: 1,
+        readerType: "default", resolve: null, reject: null
+      };
+      var allocated = new Promise(function (resolve, reject) {
+        desc.resolve = resolve;
+        desc.reject = reject;
+      });
+      b.state.pendingPullIntos.push(desc);
+      readablePull(b.stream);
+      return allocated;
+    }
     var promise = new Promise(function (resolve, reject) {
       b.readRequests.push({ resolve: resolve, reject: reject });
     });
@@ -8103,11 +8562,7 @@
   defMethod(readableReaderProto, "releaseLock", function () {
     var b = brand(readableReaderBrand, this,
       "ReadableStreamDefaultReader.prototype.releaseLock");
-    if (b.state.reader !== this) return;
-    if (b.readRequests.length)
-      throw new TypeError("Reader has pending read requests");
-    b.state.reader = null;
-    b.closedReject(new TypeError("Reader was released"));
+    readerRelease(this, b);
   });
   iface("ReadableStreamDefaultReader", ReadableStreamDefaultReader,
         readableReaderProto);
@@ -8119,6 +8574,11 @@
       return Promise.reject(state.storedError);
     state.queue = [];
     state.queueSize = 0;
+    var descriptors = state.pendingPullIntos;
+    state.pendingPullIntos = [];
+    descriptors.forEach(function (desc) {
+      desc.resolve({ value: undefined, done: true });
+    });
     readableClose(state);
     if (state.cancelAlgorithm) {
       return Promise.resolve()
@@ -8131,43 +8591,80 @@
     var options = arguments[0];
     var state = brand(readableBrand, this, "ReadableStream.prototype.getReader");
     if (options && options.mode === "byob")
-      throw new TypeError(
-        "ReadableStream BYOB readers are not implemented in tok-js RT1");
+      return new ReadableStreamBYOBReader(this);
     if (options && options.mode !== undefined)
-      throw new TypeError("Invalid reader mode");
+      throw new TypeError(
+        "The property 'options.mode' is invalid. Received " +
+        (typeof options.mode === "string"
+          ? "'" + options.mode + "'"
+          : nodeReceived(options.mode)));
     return new ReadableStreamDefaultReader(this);
   });
   defMethod(readableProto, "cancel", function () {
     var reason = arguments[0];
     var state = brand(readableBrand, this, "ReadableStream.prototype.cancel");
     if (state.reader)
-      return Promise.reject(new TypeError("ReadableStream is locked"));
+      return Promise.reject(new TypeError("Invalid state: ReadableStream is locked"));
     return readableCancel(this, reason);
   });
   defMethod(readableProto, "tee", function () {
     var state = brand(readableBrand, this, "ReadableStream.prototype.tee");
-    if (state.reader) throw new TypeError("ReadableStream is locked");
+    if (state.reader) throw new TypeError("Invalid state: ReadableStream is locked");
+    var stream = this;
     var reader = new ReadableStreamDefaultReader(this);
+    var readerIsByob = false;
     var branch1, branch2;
     var cancelled = [false, false];
     var reading = false;
     function pullBranch() {
       if (reading) return;
+      // A BYOB read pending on a branch sizes the source
+      // read, so the other branch sees the same chunk
+      // boundaries Node's tee produces.
+      var demand = 0;
+      if (state.isByte && branch1 && branch2) {
+        [branch1, branch2].forEach(function (branch, i) {
+          if (cancelled[i]) return;
+          var bs = readableBrand.get(branch);
+          if (bs.pendingPullIntos.length) {
+            var d = bs.pendingPullIntos[0];
+            demand = Math.max(demand,
+              d.byteLength - d.bytesFilled);
+          }
+        });
+      }
+      var wantByob = demand > 0;
+      if (wantByob !== readerIsByob) {
+        reader.releaseLock();
+        reader = wantByob
+          ? new ReadableStreamBYOBReader(stream)
+          : new ReadableStreamDefaultReader(stream);
+        readerIsByob = wantByob;
+      }
       reading = true;
-      reader.read().then(function (result) {
+      var readPromise = wantByob
+        ? reader.read(new Uint8ArrayCtor(demand))
+        : reader.read();
+      readPromise.then(function (result) {
         reading = false;
         if (result.done) {
-          if (!cancelled[0]) readableClose(readableBrand.get(branch1));
-          if (!cancelled[1]) readableClose(readableBrand.get(branch2));
+          if (!cancelled[0]) teeCloseBranch(branch1);
+          if (!cancelled[1]) teeCloseBranch(branch2);
           return;
         }
         if (!cancelled[0]) {
-          try { readableEnqueue(readableBrand.get(branch1), result.value); }
-          catch (e) {}
+          try {
+            readableEnqueue(readableBrand.get(branch1),
+              state.isByte ? new Uint8ArrayCtor(result.value)
+                           : result.value);
+          } catch (e) {}
         }
         if (!cancelled[1]) {
-          try { readableEnqueue(readableBrand.get(branch2), result.value); }
-          catch (e) {}
+          try {
+            readableEnqueue(readableBrand.get(branch2),
+              state.isByte ? new Uint8ArrayCtor(result.value)
+                           : result.value);
+          } catch (e) {}
         }
       }, function (e) {
         reading = false;
@@ -8175,8 +8672,20 @@
         readableError(readableBrand.get(branch2), e);
       });
     }
+    function teeCloseBranch(branch) {
+      var branchState = readableBrand.get(branch);
+      try { readableControllerClose(branchState); }
+      catch (e) { return; }
+      // A BYOB read pending on an empty branch resolves
+      // done here; there is no user controller to
+      // respond(0) on a tee branch.
+      if (!branchState.queue.length &&
+          branchState.pendingPullIntos.length)
+        readableClose(branchState);
+    }
     function makeBranch(index) {
       return new ReadableStream({
+        type: state.isByte ? "bytes" : undefined,
         pull: pullBranch,
         cancel: function (reason) {
           cancelled[index] = true;
@@ -8206,7 +8715,7 @@
       return Promise.reject(
         new TypeError("pipeTo: destination is not a WritableStream"));
     if (state.reader)
-      return Promise.reject(new TypeError("ReadableStream is locked"));
+      return Promise.reject(new TypeError("Invalid state: ReadableStream is locked"));
     var destState = writableBrand.get(destination);
     if (destState.writer)
       return Promise.reject(new TypeError("WritableStream is locked"));

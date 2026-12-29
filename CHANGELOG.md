@@ -6,6 +6,37 @@ Tok family version, recorded in `VERSION`.
 
 ## Unreleased
 
+Streams depth: BYOB byte streams (tests 260-268).
+
+- Real `ReadableStream({type: "bytes"})` implementation
+  replacing the shape-only BYOB stub: pull-into
+  descriptors back `ReadableStreamBYOBReader.read(view,
+  {min})` (view buffer transferred/detached, fresh view
+  returned, element-alignment leftovers re-queued),
+  `ReadableByteStreamController.byobRequest` with
+  `respond` / `respondWithNewView` (partial-min fills,
+  stale-request invalidation), enqueue filling/splitting
+  pending descriptors, `autoAllocateChunkSize` default
+  reads (enqueue to a pending default read delivers the
+  whole chunk), byte-stream `desiredSize`/backpressure
+  (default high-water mark 0, strategy `size` rejected),
+  close-with-pending-read via `respond(0)`, error/cancel/
+  releaseLock against pending reads, and byte-stream
+  `tee()` branches (BYOB demand sizes source reads).
+  Differential vs Node 24 in tests 260-268.
+- ReadableStream `start` now runs synchronously and
+  `pull` synchronously once started (initial pull still
+  waits for the start promise), matching Node ordering
+  for default streams too; `releaseLock` with a pending
+  read rejects it instead of throwing.
+- Honest limits: invalid `autoAllocateChunkSize` values
+  other than 0 throw a plain TypeError where Node 24
+  reports an internal bug; tee branches with different
+  BYOB view sizes share the first demand's chunk
+  boundaries (bytes correct, chunking may differ).
+  Worker structured-clone depth was
+  not touched in this slice.
+
 - Fix Pluto embedding build: `js.tok` called `getenv`
   (Date zone-name lookup) assuming a Tok builtin extern
   that does not exist; only `cli.tok` declared it, so the
@@ -13,6 +44,37 @@ Tok family version, recorded in `VERSION`.
   "unknown function getenv". Declaration moved into
   `js.tok`, removed from `cli.tok` (duplicate extern is
   an error).
+
+Temporal depth (tests 250-258).
+Replaces the 239 Temporal.Instant subset in
+`runtime/deno_bun_compat.js` with the full most-used
+surface: PlainDate, PlainTime, PlainDateTime,
+ZonedDateTime, Duration, Instant (deepened), Now, plus
+PlainYearMonth/PlainMonthDay -- from/compare/equals,
+add/subtract/with, until/since (largest/smallest unit,
+rounding modes/increments), round, total, toString
+options, toJSON, valueOf-throws, getISOFields,
+toLocaleString, and the cross-type conversions
+(toPlainDate/Time/DateTime, toZonedDateTime,
+toInstant, Date#toTemporalInstant). ZonedDateTime does
+DST gap/fold disambiguation, offset prefer/use/reject,
+calendar-units-on-the-wall-clock vs exact time units,
+hoursInDay/startOfDay. Both modern spellings
+(calendarId/timeZoneId, Now.timeZoneId()) and the older
+draft spellings Node 24 exposes under
+--harmony-temporal (calendar/timeZone objects,
+Now.timeZone(), legacy Calendar/TimeZone classes) are
+present. Differential tests vs Node need
+`node --harmony-temporal` (Node 24 gates Temporal
+behind that flag; tests/run.py runs Node without it, so
+250-258 guard like 239 and assert wherever Temporal
+exists). Honest bounds: iso8601 calendar only (other
+calendars throw RangeError, same as Intl); named zones
+are the Intl rule table (~50 zones, modern DST rules --
+historical rule changes are not modelled) plus offset
+zones and Etc/GMT+-n, unknown IANA names throw
+RangeError; America/Santiago's first-Saturday rule is
+computed directly since the table cannot express it.
 
 Node/Bun/Deno parity rounds 225-249 (tests 225-249),
 most-used first, pushed at e87df9e8. Audit after:
