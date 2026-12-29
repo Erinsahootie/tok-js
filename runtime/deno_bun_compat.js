@@ -2268,17 +2268,17 @@
     } catch (e) {
       throw denoSpawnError(e, command);
     }
-    return makeChildProcess(rec);
+    return makeDenoChildProcess(rec);
   });
   iface("Command", Command, commandProto);
-  var childProcessBrand = new WeakMap();
-  function ChildProcess() {
+  var denoChildProcessBrand = new WeakMap();
+  function DenoChildProcess() {
     throw new TypeError("ChildProcess: illegal constructor");
   }
-  var childProcessProto = {};
-  function makeChildProcess(rec) {
-    var child = Object.create(childProcessProto);
-    childProcessBrand.set(child, rec);
+  var denoChildProcessProto = {};
+  function makeDenoChildProcess(rec) {
+    var child = Object.create(denoChildProcessProto);
+    denoChildProcessBrand.set(child, rec);
     Object.defineProperty(child, "pid", {
       get: function () { return rec.pid; }, enumerable: true
     });
@@ -2315,27 +2315,27 @@
       });
     return child;
   }
-  defMethod(childProcessProto, "kill", function (sig) {
-    var rec = brand(childProcessBrand, this, "ChildProcess.kill");
+  defMethod(denoChildProcessProto, "kill", function (sig) {
+    var rec = brand(denoChildProcessBrand, this, "ChildProcess.kill");
     spawnKill(rec, sig === undefined ? "SIGTERM" : sig);
   });
-  defMethod(childProcessProto, "output", function () {
-    var rec = brand(childProcessBrand, this, "ChildProcess.output");
+  defMethod(denoChildProcessProto, "output", function () {
+    var rec = brand(denoChildProcessBrand, this, "ChildProcess.output");
     return spawnWait(rec).then(function () {
       return commandOutputOf(rec);
     });
   });
-  defMethod(childProcessProto, "ref", function () {
-    var rec = brand(childProcessBrand, this, "ChildProcess.ref");
+  defMethod(denoChildProcessProto, "ref", function () {
+    var rec = brand(denoChildProcessBrand, this, "ChildProcess.ref");
     rec.refd = true;
     rt5UpdateKeepAlive();
   });
-  defMethod(childProcessProto, "unref", function () {
-    var rec = brand(childProcessBrand, this, "ChildProcess.unref");
+  defMethod(denoChildProcessProto, "unref", function () {
+    var rec = brand(denoChildProcessBrand, this, "ChildProcess.unref");
     rec.refd = false;
     rt5UpdateKeepAlive();
   });
-  iface("ChildProcess", ChildProcess, childProcessProto);
+  iface("ChildProcess", DenoChildProcess, denoChildProcessProto);
 
   // ---- Deno.serve ----
   function denoServe(optionsOrHandler, maybeHandler) {
@@ -2485,7 +2485,7 @@
     Permissions: Permissions,
     test: denoTest,
     Command: Command,
-    ChildProcess: ChildProcess,
+    ChildProcess: DenoChildProcess,
     FsFile: FsFile,
     SeekMode: { Start: 0, Current: 1, End: 2,
                 0: "Start", 1: "Current", 2: "End" },

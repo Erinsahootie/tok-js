@@ -6,8 +6,56 @@ Tok family version, recorded in `VERSION`.
 
 ## Unreleased
 
-Small WPT/Test262 rounds resumed (tests 183-186), local
-only, push at 25.
+25 WPT/Test262 rounds (tests 187-211), most-used first,
+differential vs Node, local only — push-ready, awaiting
+Erin's word + Dr lane headsync/lock. (Tests 183-186 below
+pushed 2026-12-29 at 060d02d4.)
+
+- Builtin constructor `prototype` descriptors locked
+  (non-writable/non-enumerable/non-configurable); ordinary
+  and generator function prototype assignment before first
+  read keeps its descriptor, class prototype/name/length
+  assignment ignored sloppy and throws strict; strict
+  assignment to locked globals (undefined/NaN/Infinity)
+  throws (tests 187, 188, 191).
+- `Array.prototype` is an array exotic object (test 189).
+- Math/JSON/Reflect members non-enumerable, Math constants
+  locked (test 190).
+- Web interface constructors: locked prototype + spec
+  length (MessagePort/MessageChannel writable exception);
+  WebIDL prototype members enumerable (tests 192, 197).
+- `Error.isError` counts DOMException, rejects lookalikes
+  (test 193). `%TypedArray%` prototype constructor chain
+  (test 194). Iterator/DisposableStack/SharedArrayBuffer
+  shape, per-kind iterator Symbol.toStringTag (test 195).
+- Most-used web/global function name+length: console,
+  timers, fetch, atob/btoa, structuredClone, crypto,
+  performance, URL statics, AbortSignal statics, DataView/
+  TypedArray methods (test 196).
+- Event legacy shape: locked constants on constructor
+  only, cancelBubble/returnValue accessors, initEvent
+  (test 198). DOMException legacy constants exact and
+  locked, name/message prototype getters (test 199).
+- Web method lengths: optional args don't count
+  (test 200). `Blob.prototype.textStream`,
+  `ReadableStream.prototype.values` (test 201).
+- Request duplex/isHistoryNavigation/isReloadNavigation
+  (test 202). WebSocket prototype shape (test 203).
+  Navigator browser flags (test 204). Performance is an
+  EventTarget with onresourcetimingbufferfull (test 205).
+  crossOriginIsolated/isSecureContext globals (test 206).
+- QueuingStrategy highWaterMark prototype getter,
+  CompressionStream readable/writable (test 207). BYOB
+  interface shape, honest TypeError on use (test 208).
+  URLPattern hasRegExpGroups + port defaulting (test 209).
+  MessagePort hasRef, BroadcastChannel ref/unref
+  non-enumerable (test 210). LockManager/Scheduler
+  prototype members enumerable (test 211).
+- Prelude fix: Deno and Node ChildProcess no longer
+  collide through function hoisting; Buffer prototype
+  assignment removed (iface locks it).
+
+Earlier in this cycle (tests 183-186, pushed):
 
 - Iterator helpers: `Iterator` global (abstract, subclassable,
   `Iterator.from`) and prototype `map`/`filter`/`take`/`drop`/

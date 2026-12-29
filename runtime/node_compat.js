@@ -855,7 +855,7 @@
       return this["writeBigUInt64" + endian](value, offset);
     });
   });
-  Buffer.prototype = bufferProto;
+  // Buffer.prototype already set by iface() above
   // util.inspect / console shape: <Buffer 68 65 6c 6c 6f>
   inspectHook = function (v) {
     if (Buffer.isBuffer(v)) {
