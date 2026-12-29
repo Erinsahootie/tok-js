@@ -9427,6 +9427,8 @@
   } catch (e) {}
   defGlobal("Atomics", Atomics, false);
 
+  // __TOK_INTL_SECTION__
+
   // __TOK_NODE_COMPAT_SECTION__
 
   // WebIDL prototype members are enumerable (unlike ES

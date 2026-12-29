@@ -6,9 +6,33 @@ Tok family version, recorded in `VERSION`.
 
 ## Unreleased
 
+Intl big round (tests 219-224).
+
+- `Intl` namespace in new `runtime/intl.js`, spliced into
+  the CLI prelude by `scripts/gen_runtime_prelude.py`:
+  NumberFormat (decimal/currency/percent/unit, compact/
+  scientific/engineering, sign/rounding options, parts,
+  ranges), DateTimeFormat (dateStyle/timeStyle, fields,
+  parts, ranges, ~30 IANA zones with DST rules), Collator,
+  PluralRules (cardinal/ordinal, ~14 languages),
+  ListFormat, RelativeTimeFormat, Locale (parse/maximize/
+  minimize), DisplayNames, Segmenter (grapheme/word/
+  sentence), DurationFormat, getCanonicalLocales,
+  supportedValuesOf, supportedLocalesOf.
+- Honest locale data, not full CLDR: full rules for en
+  (US/GB/IN), de, fr, es, it, pt, nl, ja, zh, ko, ru, pl,
+  ar, sv, fi, da. A locale outside the data resolves to
+  en-US and says so in resolvedOptions. Non-gregory
+  calendars and unknown time zones throw RangeError.
+- Number/BigInt/Date `toLocaleString` family now routes
+  through Intl, so locales/options are honoured.
+- Engine: `String.prototype.localeCompare` applies sv/fi,
+  da, es letter-order tailoring from the locale argument.
+- Caveat: Pluto's page realm still has its own Intl layer;
+  `runtime/intl.js` is shaped to be shared with it later.
+
 `using` / `await using` big round (tests 212-218 + module
-212), local only — push-ready, awaiting Erin's word + Dr
-lane headsync/lock. (Tests 187-211 pushed 2026-12-29 at
+212). (Pushed 2026-12-29 at fa21437b; tests 187-211 at
 0524fd25; 183-186 at 060d02d4.)
 
 - Explicit resource management declarations: `using` and
