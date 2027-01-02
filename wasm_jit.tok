@@ -1,5 +1,5 @@
 // tok-wasm: baseline WebAssembly JIT written in Tok
-// (Erin approved 2026-12-18; design + prototype proof in
+// (approved 2026-12-18; design + prototype proof in
 // scratch/wasm-jit/DESIGN.md). Consumes the flat serialized
 // validated IR the wasm_family.js serializer emits (IR v2,
 // layout documented there), range-checks it as untrusted,

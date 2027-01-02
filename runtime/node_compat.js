@@ -6876,7 +6876,7 @@
   });
 
 
-  // ---- Node/Bun/Deno parity rounds 225-249 (Erin) ----
+  // ---- Node/Bun/Deno parity rounds 225-249 ----
   // 225: Buffer Uint (not UInt) + BigUint aliases, Bun endianless.
   [["readUint8","readUInt8"],["writeUint8","writeUInt8"],
    ["readUint16LE","readUInt16LE"],["readUint16BE","readUInt16BE"],

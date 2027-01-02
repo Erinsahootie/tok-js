@@ -1,4 +1,4 @@
-// WebAssembly JS API + interpreter (round RT3, Erin
+// WebAssembly JS API + interpreter (round RT3,
 // 2026-12-18 Node/Deno/Bun/React/WinterTC programme).
 // Closes the last ECMA-429 / WinterTC block missing on both
 // paths (tok-js docs/RUNTIME-COMPAT.md): WebAssembly was

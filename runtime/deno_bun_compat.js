@@ -4138,7 +4138,7 @@
   nodeBuiltins.bun = bunObj;
   if (builtinNames.indexOf("bun") < 0) builtinNames.push("bun");
 
-  // ---- Node/Bun/Deno parity rounds 239-249 (Erin) ----
+  // ---- Node/Bun/Deno parity rounds 239-249 ----
   // ---- Temporal depth (tests 250-258) ----
   // Replaces the 239 Instant-only subset with PlainDate,
   // PlainTime, PlainDateTime, ZonedDateTime, Duration, Now
