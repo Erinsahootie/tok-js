@@ -1,6 +1,6 @@
 # Top 50 Web API interfaces — Pluto tok-js path
 
-Erin 2026-12-18: go down MDN's interface list
+the maintainer 2026-12-18: go down MDN's interface list
 (https://developer.mozilla.org/en-US/docs/Web/API#interfaces), fifty most
 popular, do rounds of those — interfaces specifically (constructor
 presence, prototype chain, instanceof, Symbol.toStringTag,
@@ -86,7 +86,7 @@ FileReader, DataTransfer, HTMLMediaElement, Animation,
 RTCPeerConnection. Several are in REST/SOAP scope anyway (FileReader,
 DOMParser, Crypto) or already present (IDB, SW, Cache, Range, Selection).
 
-## Rounds plan (Erin sequence)
+## Rounds plan (sequence)
 
 - **R1 REST family complete**: fetch, Headers, Request, Response, URL,
   URLSearchParams, FormData, Blob, File, FileReader, AbortController,
@@ -528,7 +528,7 @@ missing interface shape. Everything is local/unpushed.
 ### RT2 WinterTC tail — 2026-12-18 (local, unpushed)
 
 Not a top-50 rank round: the ECMA-429 tail from
-RUNTIME-COMPAT.md (Erin Node/Deno/Bun/React/WinterTC
+RUNTIME-COMPAT.md (Node/Deno/Bun/React/WinterTC
 programme, RT1 was the CLI host layer). One shared
 family `wintertc_family.js` (prelude part 17 / api178.rs)
 in both engines: URLPattern, CompressionStream/

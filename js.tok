@@ -626,18 +626,26 @@ idbModSettledR := 0
 idbModDepDone := 0
 idbModDepFail := 0
 idbDynamicImport := 0
+// Host API: kind code of the last engine error.
 fn jsLastErrorKind() -> i64 { ret jsErrKind }
+// Host API: copy the last engine error message into a host buffer.
 fn jsLastError(buf:[]u8) -> i64 {
   n := jsErrLen
   if n > len(buf) { n = len(buf) }
   for i in 0..n { buf[i] = jsErrBuf[i] }
   ret n
 }
+// Host API: value tag of the last script completion value.
 fn jsCompletionTag() -> i64 { ret jsCompT }
+// Host API: numeric value of the last script completion value.
 fn jsCompletionNum() -> f64 { ret jsCompN }
+// Host API: object id of the last script completion value.
 fn jsCompletionObj() -> i64 { ret jsCompO }
+// Host API: set the execution deadline budget in milliseconds.
 fn jsSetDeadlineMs(ms:i64) { jsDeadlineMsCfg = ms }
+// Host API: set the engine memory limit in bytes.
 fn jsSetMemoryLimit(bytes:i64) { jsMemLimit = bytes }
+// Host API: estimated bytes currently used by engine pools.
 fn jsMemoryUsed() -> i64 {
   ret bpLive + sbN + sN * 40 + vN * 24 + cN * 16 + oN * 80 +
       pvN * 8 + evN * 8 + dvN * 8 + shN * 24 + eN * 48 + ecN * 8 +
@@ -6097,6 +6105,7 @@ fn lexCheckSeparators(start:i64, end:i64, radix:i64) !io {
     ret
   }
 }
+// Lex the whole script/module source into the token arrays.
 fn lexAll() !io {
   for true {
     // srcPos sits just past the previous token here (every
@@ -9427,6 +9436,7 @@ fn parseFor() -> i64 !io {
   nd := node(36); nA[nd] = init; nB[nd] = cond; nC[nd] = upd; nD[nd] = body;
   ret nd
 }
+// Parse a classic script program into AST nodes.
 fn parseProgram() -> i64 !io {
   saveStrict := pStrict
   // directive prologue peek (tp at first token)
@@ -10085,6 +10095,7 @@ fn directiveStrict(body:i64) -> i64 !io {
   }
   ret 0
 }
+// Compile one function node to bytecode; returns its function id.
 fn compileFn(nd:i64, upOff:i64, upCnt:i64) -> i64 !io {
   noVarHoist := evalNoVarHoist; evalNoVarHoist = 0
   noArguments := evalNoArguments; evalNoArguments = 0
@@ -10389,6 +10400,7 @@ fn compileFn(nd:i64, upOff:i64, upCnt:i64) -> i64 !io {
   finN = saveFin; lpN = saveLp; pendLabelN = savePend;
   ret fid
 }
+// Compile top-level script/module body to bytecode.
 fn compileTopLevel(body:i64, isAsync:i64) -> i64 !io {
   if fN >= CAP_FN { compileCapErr("too many functions"); ret 0 }
   // wrap as function with global scope
@@ -12180,6 +12192,7 @@ fn compileFinallys(fromDepth:i64) !io {
   finN = saveFin
   ctxSetHDepth(saveDepth)
 }
+// Compile one statement node to bytecode.
 fn compileStmt(nd:i64) !io {
   if nd < 0 { ret }
   k := nKind[nd]
@@ -16646,9 +16659,11 @@ jitEnableOsr := 1
 // in snapshots: it is a host/architecture property, reapplied
 // by the host, not engine state.
 jitEnabled := 1
+// Host API: enable or disable the JIT (interpreter-only hosts).
 fn jsSetJitEnabled(on:i64) {
   if on == 0 { jitEnabled = 0 } else { jitEnabled = 1 }
 }
+// Host API: whether the JIT is currently enabled.
 fn jsJitEnabled() -> i64 { ret jitEnabled }
 jitLocalKind := alloc(i64, 512)
 jitEntryKind := alloc(i64, 512)
@@ -42350,6 +42365,7 @@ fn rxSplit(s:i64, rootS:i64) -> bool !io {
 // globals persist across evals. No main-only assumptions below.
 jsInited := 0
 dumpCode := 0
+// Host API: initialise a fresh engine realm (globals, builtins, pools).
 fn jsInit() !io {
   if jsInited != 0 { ret }
   jsInited = 1
@@ -47771,6 +47787,7 @@ fn jsModuleEvalInner(entry:[]u8) -> bool !io {
   if modState[m] == 4 { modReportError(m) }
   ret false
 }
+// Host API: evaluate source as an ES module under a specifier.
 fn jsEvalModule(spec:[]u8, src:[]u8) -> bool !io {
   jsModuleDefine(spec, src)
   ret jsModuleEval(spec)
@@ -48192,6 +48209,7 @@ fn jsMaybeGc() !io {
   // eval/module/classic-await run with Tok-local ids unrooted
   if jsInEval == 0 && gcAllocCounter > 65536 { gc() }
 }
+// Host API: drain the microtask/job queue; returns remaining job state.
 fn jsDrainJobs() -> i64 !io {
   jsInit()
   mark := arena_mark()
@@ -48200,6 +48218,7 @@ fn jsDrainJobs() -> i64 !io {
   jsMaybeGc()
   ret r
 }
+// Host API: start evaluating a defined entry module.
 fn jsModuleStart(entry:[]u8) -> i64 !io {
   jsInit()
   mark := arena_mark()
@@ -48207,6 +48226,7 @@ fn jsModuleStart(entry:[]u8) -> i64 !io {
   arena_reset(mark)
   ret r
 }
+// Host API: poll a started entry module for settlement (top-level await).
 fn jsModulePoll(entry:[]u8) -> i64 !io {
   jsInit()
   mark := arena_mark()
@@ -48214,6 +48234,7 @@ fn jsModulePoll(entry:[]u8) -> i64 !io {
   arena_reset(mark)
   ret r
 }
+// Host API: evaluate a defined entry module to completion.
 fn jsModuleEval(entry:[]u8) -> bool !io {
   jsInit()
   mark := arena_mark()
@@ -48221,6 +48242,7 @@ fn jsModuleEval(entry:[]u8) -> bool !io {
   arena_reset(mark)
   ret r
 }
+// Host API: evaluate classic script source in the realm.
 fn jsEval(src:[]u8) -> bool !io {
   jsInit()
   mark := arena_mark()
@@ -48229,6 +48251,7 @@ fn jsEval(src:[]u8) -> bool !io {
   jsMaybeGc()
   ret r
 }
+// Host API: evaluate classic script source allowing top-level await.
 fn jsEvalClassicAwait(src:[]u8) -> bool !io {
   jsInit()
   mark := arena_mark()
@@ -48267,6 +48290,7 @@ fn jsHostResolve(name:[]u8) -> i64 !io {
   hostRootN += 1
   ret hostRootN - 1
 }
+// Host API: prepare the value stack for a host-initiated call.
 fn jsHostPrepare() -> bool !io {
   jsInit()
   errReset(0)
@@ -48281,20 +48305,25 @@ fn jsHostPrepare() -> bool !io {
   }
   ret true
 }
+// Host API: push a resolved callee handle for a host call.
 fn jsHostPushCallee(handle:i64) -> i64 {
   base := sp
   pushVal(hostRoots[handle])
   ret base
 }
+// Host API: push a numeric argument for a host call.
 fn jsHostPushNum(x:f64) { pushNum(x) }
+// Host API: push a boolean argument for a host call.
 fn jsHostPushBool(b:i64) {
   stT[sp] = T_BOOL; stN[sp] = 0.0
   if b != 0 { stO[sp] = 1 } else { stO[sp] = 0 }
   sp += 1
 }
+// Host API: push a null argument for a host call.
 fn jsHostPushNull() {
   stT[sp] = T_NULL; stN[sp] = 0.0; stO[sp] = 0; sp += 1
 }
+// Host API: push an undefined argument for a host call.
 fn jsHostPushUndef() { pushUndef() }
 // interned: for repeated short strings (event type/target)
 fn jsHostPushStr(s:[]u8) !io { pushStr(internLit(s)) }

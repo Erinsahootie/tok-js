@@ -40,6 +40,7 @@ cliRunMainHandle := -1
 cliRunEvalHandle := -1
 cliEmitExitHandle := -1
 
+// Report the engine's current error buffer to stderr for the CLI user.
 fn cliReportError() !io {
   if jsLastErrorKind() == 1 { eprint("Uncaught ") }
   eprint(sub(jsErrBuf, 0, jsErrLen))
@@ -69,6 +70,7 @@ fn cliCall(handle:i64, argc:i64, a:[]u8, b:[]u8) -> bool !io {
   ret invoked && finished
 }
 
+// Resolve a CLI path argument to an absolute path.
 fn cliAbsPath(path:[]u8) -> []u8 !io {
   cap := 8192
   for true {
@@ -128,6 +130,7 @@ fn cliInstallRuntime() -> bool !io {
   ret true
 }
 
+// Emit the process exit event through the runtime prelude.
 fn cliEmitExit() !io {
   // process 'exit' listeners, once (JS guards); ignore errors
   cliCall(cliEmitExitHandle, 0, "", "")
@@ -170,6 +173,7 @@ fn cliEventLoop(modulePath:[]u8) -> i64 !io {
   ret 0
 }
 
+// Finish a CLI run: drain jobs, report errors, return the exit code.
 fn cliFinish(ok:bool) -> i64 !io {
   if !ok {
     cliEmitExit()
@@ -249,6 +253,7 @@ fn cliPrefetchGraph(referrer:[]u8, src:[]u8, depth:i64) !io {
   }
 }
 
+// Run an ES module entry through the host module loader.
 fn cliRunModuleHost(absPath:[]u8, src:[]u8) -> i64 !io {
   if !cliCall(cliFileUrlHandle, 1, absPath, "") {
     cliReportError()
@@ -315,6 +320,7 @@ fn cliRunModuleHost(absPath:[]u8, src:[]u8) -> i64 !io {
   ret 1
 }
 
+// Run a CommonJS entry file through the prelude require loader.
 fn cliRunCjs(absPath:[]u8, src:[]u8) -> i64 !io {
   if cliCall(cliFileUrlHandle, 1, absPath, "") {
     cliPrefetchGraph(cliCallResult, src, 0)
@@ -327,6 +333,7 @@ fn cliRunCjs(absPath:[]u8, src:[]u8) -> i64 !io {
   ret cliFinish(true)
 }
 
+// Run -e code with the CommonJS wrapper, Node-style.
 fn cliRunEval(code:[]u8) -> i64 !io {
   if cliCall(cliEvalReferrerHandle, 0, "", "") {
     cliPrefetchGraph(cliCallResult, code, 0)
@@ -339,6 +346,7 @@ fn cliRunEval(code:[]u8) -> i64 !io {
   ret cliFinish(true)
 }
 
+// Whether a path ends with the given suffix (entry-shape detection).
 fn cliEndsWith(path:[]u8, suffix:[]u8) -> bool {
   if len(path) < len(suffix) { ret false }
   off := len(path) - len(suffix)
@@ -348,6 +356,7 @@ fn cliEndsWith(path:[]u8, suffix:[]u8) -> bool {
   ret true
 }
 
+// CLI entry point: install the runtime prelude, run the entry, drive the event loop.
 fn main() -> i64 !io {
   // TOK_JS_NO_JIT=1: interpreter only (the JIT emits x86-64;
   // required on riscv64 and used by the differential tests to

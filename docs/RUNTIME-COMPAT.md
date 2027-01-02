@@ -1,6 +1,6 @@
 # Runtime compat audit — WinterTC / Node / Deno / Bun / React
 
-Erin 2026-12-18 addendum to the Top-50 Web API rounds (R1–R5 done
+the maintainer 2026-12-18 addendum to the Top-50 Web API rounds (R1–R5 done
 local, see `WEB-API-TOP50.md`): throw in Node, Deno, React, Bun,
 WinterTC. Audit + rounds plan below; RT1 (CLI host layer +
 WinterTC core) was implemented local 2026-12-18 — see its
@@ -347,7 +347,7 @@ Options, ranked:
 5. ~~**Deno oracle absent**~~ — installed RT5 (2.9.9,
    `~/.deno/bin/deno`); Deno differentials are real.
 
-## Rounds plan (proposal, Erin sequence to confirm)
+## Rounds plan (proposal, the maintainer sequence to confirm)
 
 - **RT1 CLI host layer + WinterTC core. DONE local
   2026-12-18 (unpushed).** Design as built: CLI-only host
@@ -535,7 +535,7 @@ Options, ranked:
   only through its imports; no sandbox claim beyond the
   engine's own memory bounds.
 - **tok-wasm baseline JIT. DONE local 2026-12-18
-  (unpushed; Erin approved both wasm directions
+  (unpushed; Approved both wasm directions
   17:31 MST, JIT first, tokc->wasm target next).**
   Design as built: when the tok-js engine hosts the
   family (CLI + Pluto tok-js; never QuickJS), each
@@ -917,7 +917,7 @@ Options, ranked:
   package.json manifests). App code is `React.createElement`
   calls -- classic-runtime JSX transform output shape; no
   JSX/bundler claim (Bun-bundled second proof and any JSX
-  transform stay future/Erin's call).
+  transform stay future/the maintainer's call).
   Pluto: `tests/react_proof.rs` runs one byte-identical app
   script in tok-js and QuickJS realms (tiny CJS shim mapping
   react/react-dom/react-dom/client/scheduler +
@@ -970,4 +970,4 @@ Options, ranked:
   not real keystrokes; large binary `fs.readFileSync`
   still rides the b64 path.
 
-Local only, unpushed. Next step is Erin's pick of round order.
+Local only, unpushed. Next step is the maintainer's pick of round order.

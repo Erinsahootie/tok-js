@@ -677,7 +677,7 @@ differential vs Node.
 
 ## 0.5.0 — 2026-12-24
 
-55 WPT/Test262 rounds (tests 53-107), most-used first, Erin authorized push at 55.
+55 WPT/Test262 rounds (tests 53-107), most-used first, Authorized push at 55.
 
 - Object.groupBy / Map.groupBy, Array.prototype.with /
   toSpliced, prototype.constructor + builtin lengths,
@@ -986,7 +986,7 @@ differential vs Node.
   (test 48); String.prototype.substr (test 49);
   Object.is SameValue (test 50); CAP_CODE 1048576 ->
   2097152 (Google xjs+og cumulative bytecode deopted
-  mid-document, losing gbar). Erin approved push 2026-12-23.
+  mid-document, losing gbar). Approved push 2026-12-23.
 
 ## 0.4.1 — 2026-12-23
 
@@ -996,7 +996,7 @@ differential vs Node.
   (test 44); spread of a member expression
   `[...this.queue]` no longer traps (test 45); nested
   async functions no longer clobber the coroutine outcome
-  and re-run module bodies (test 46). Erin approved push
+  and re-run module bodies (test 46). Approved push
   2026-12-23.
 
 ## 0.4.0 — 2026-12-22

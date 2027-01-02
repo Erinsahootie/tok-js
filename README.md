@@ -1,7 +1,7 @@
 # tok-js
 
 A JavaScript engine written in [Tok](https://github.com/Erinsahootie/tok-lang),
-built to be fast and embeddable — the long-term home is Pluto (Joel's
+built to be fast and embeddable — the long-term home is Pluto (the maintainer's
 from-scratch Rust browser), where tok-js replaces QuickJS-NG and brings a JIT.
 
 `js.tok` is the whole engine (one Tok file). `cli.tok` is the CLI
@@ -1084,7 +1084,7 @@ Honest remaining gaps, and why they remain:
   (live-set caps, worker/service-worker realms, WPT A/B).
 
 Push order reminder: tok-lang is already pushed; **tok-js first,
-then Pluto, each only on Erin's word**. Nothing in this stage is
+then Pluto, each only on the maintainer's word**. Nothing in this stage is
 pushed.
 
 ## Licence

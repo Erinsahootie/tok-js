@@ -23,6 +23,7 @@ long tok_jit_supported(void) {
 static void *tok_jit_ptrs[TOK_JIT_MAX];
 static long tok_jit_lens[TOK_JIT_MAX];
 static long tok_jit_count = 0;
+// Host API: allocate writable memory for JIT code emission (sealed later).
 void *tok_jit_alloc(long size) {
     long page = 4096;
     long n = (size + page - 1) / page * page;
@@ -36,6 +37,7 @@ void *tok_jit_alloc(long size) {
     }
     return p;
 }
+// Host API: free every JIT code mapping (realm reset).
 long tok_jit_free_all(void) {
     long freed = tok_jit_count;
     for (long i = 0; i < tok_jit_count; i++)
@@ -43,6 +45,7 @@ long tok_jit_free_all(void) {
     tok_jit_count = 0;
     return freed;
 }
+// Host API: seal JIT code memory read+execute (W^X) after emission.
 long tok_jit_seal(void *p, long size) {
     long page = 4096;
     long n = (size + page - 1) / page * page;

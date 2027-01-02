@@ -1,11 +1,11 @@
 # Web API interfaces beyond the top 50 — Pluto tok-js path
 
-Erin 2026-12-18 09:52 MST: "Cool continue to do rounds and rounds
+the maintainer 2026-12-18 09:52 MST: "Cool continue to do rounds and rounds
 of js api's". Companion to `WEB-API-TOP50.md` (R1–R5, all 50
 `full`, combined push landed tok-js f4241fa / Pluto 4946a2d).
 This doc ranks the next interfaces (51–100), audits each
 candidate's current Pluto tok-js status by probing both engines,
-and plans family rounds R6+. Local only; pushes need Erin's word.
+and plans family rounds R6+. Local only; pushes need the maintainer's word.
 
 ## Method / sources
 
@@ -1222,7 +1222,7 @@ permissive than Node's short-IV rejection); DER parser is
 narrow (WebCrypto SPKI/PKCS#8 forms only, exotic encodings
 reject DataError); CryptoKey structured-clone/IndexedDB
 storage not built. No on-box proof; sandbox differential
-only. Note: Joel's Muse is pushing a CI fix to tok-js —
+only. Note: the companion assistant is pushing a CI fix to tok-js —
 remote re-verification + merge required before any future
 push; never clobber it.
 
@@ -1273,7 +1273,7 @@ dom_stage_m "WebGL error-text differential" was the
 test script dereferencing that null (engine TypeError
 text differed, behaviour did not); the scripts now
 assert the honest-null branch and exercise the real
-pipeline when an adapter exists (Joel's box).
+pipeline when an adapter exists (the reference machine).
 dom_stage_m is 5/5 now — its last mismatch was the
 same class (unhandled play() rejection surfaced by
 tok, swallowed by QuickJS; script now catches and
@@ -1306,7 +1306,7 @@ on null in the sandbox and run the full pipeline —
 triangle pixel, texture framebuffer readback,
 lose/restore, validation errors — where a GPU
 exists; that branch is unproven in the sandbox and
-owed on Joel's box).
+owed on the reference machine).
 
 Gates (sandbox, 2026-12-18): tok-js tests/run.py ALL
 PASS (44), tests/runtime/run.py ALL PASS (67);
@@ -1339,8 +1339,8 @@ a real adapter here); preserveDrawingBuffer reported
 true (buffer never auto-cleared, honest); no
 OffscreenCanvas worker WebGL until R16. No on-box
 proof yet: GPU-present branch of dom_stage_webgl +
-tests_webgl pixel tests owed on Joel's box. Note:
-Joel's Muse is pushing a CI fix to tok-js — remote
+tests_webgl pixel tests owed on the reference machine. Note:
+the companion assistant is pushing a CI fix to tok-js — remote
 re-verification + merge required before any future
 push; never clobber it.
 
@@ -1467,7 +1467,7 @@ only, copyTo conversion limited; Encoded*Chunk
 absent; estimate quota is OPFS bound floor;
 closure-deopt workers keep page globals (documented
 bound). No on-box proof (sandbox differential only).
-Note: Joel's CI fix to tok-js remote still needs
+Note: the maintainer's CI fix to tok-js remote still needs
 re-verification + merge before any future push;
 never clobber it. Local only: no commit/push/fetch.
 
@@ -1615,7 +1615,7 @@ proven shape/behaviour in both engines with the
 honest partials logged per round (silent-sink
 audio, no clipboard/payment/authenticator/QUIC/GPU
 host, etc.). Beyond 100 (not ranked, future rounds
-if Erin asks): EncodedVideo/AudioChunk + WebCodecs
+if the maintainer asks): EncodedVideo/AudioChunk + WebCodecs
 depth, FileSystemObserver, WebNN, WebXR, WebUSB/
 WebSerial/WebHID/WebBluetooth, MIDI, Contact
 Picker, Window Management, Local Font Access,
@@ -1625,9 +1625,9 @@ CSS typed OM depth, view-transition pseudo-element
 tree, popover/dialog depth already partial in
 api178. Push readiness: R6-R17 stack is local only
 (Pluto + tok-js CAP_CODE raise); before any push,
-Joel's tok-js CI fix on the remote must be
+the maintainer's tok-js CI fix on the remote must be
 re-verified and merged without clobbering, then
-Erin's explicit word. No commit/push/fetch done.
+the maintainer's explicit word. No commit/push/fetch done.
 
 ### R18 CSS Typed OM + Houdini-ish + CSSOM tail (2026-12-18, local only)
 
@@ -1757,11 +1757,11 @@ CSSUnparsedValue); CSSNestedDeclarations shape only
 (no nested-declaration parsing); percent lengths in
 toMatrix throw (no layout basis). No on-box proof
 (sandbox differential only). Local only: no
-commit/push/fetch; Joel's tok-js CI fix on the
+commit/push/fetch; the maintainer's tok-js CI fix on the
 remote still needs re-verification + merge before
-any future push, then Erin's explicit word.
+any future push, then the maintainer's explicit word.
 
-Beyond 100 remaining (future rounds if Erin asks):
+Beyond 100 remaining (future rounds if the maintainer asks):
 EncodedVideo/AudioChunk + WebCodecs depth,
 FileSystemObserver, WebNN, WebXR, WebUSB/WebSerial/
 WebHID/WebBluetooth, MIDI, Contact Picker, Window
@@ -1888,11 +1888,11 @@ VideoFrame copyTo conversion to I422/I444/I420A
 rejects NotSupportedError; AudioData copyTo
 conversion is single-plane. No on-box proof
 (sandbox differential only). Local only: no
-commit/push/fetch; Joel's tok-js CI fix on the
+commit/push/fetch; the maintainer's tok-js CI fix on the
 remote still needs re-verification + merge before
-any future push, then Erin's explicit word.
+any future push, then the maintainer's explicit word.
 
-Beyond 100 remaining (future rounds if Erin asks):
+Beyond 100 remaining (future rounds if the maintainer asks):
 FileSystemObserver, WebNN, WebXR, WebUSB/
 WebSerial/WebHID/WebBluetooth, MIDI, Contact
 Picker, Window Management, Local Font Access,
@@ -2039,11 +2039,11 @@ throw NotSupportedError after brand check (no
 operand graph is built); PressureObserver never
 fires (no pressure source). No on-box proof
 (sandbox differential only). Local only: no
-commit/push/fetch; Joel's tok-js CI fix on the
+commit/push/fetch; the maintainer's tok-js CI fix on the
 remote still needs re-verification + merge before
-any future push, then Erin's explicit word.
+any future push, then the maintainer's explicit word.
 
-Beyond 100 remaining (future rounds if Erin asks):
+Beyond 100 remaining (future rounds if the maintainer asks):
 FileSystemObserver, Device Posture/Foldable,
 handwriting/ink, WebAssembly GC/threads/SIMD
 probe, view-transition pseudo-element tree,
@@ -2226,12 +2226,12 @@ presenters/recognizers never minted (no host);
 DevicePosture is always continuous (no foldable
 host, change never fires). No on-box proof
 (sandbox differential only). Local only: no
-commit/push/fetch; Joel's tok-js CI fix on the
+commit/push/fetch; the maintainer's tok-js CI fix on the
 remote still needs re-verification + merge
-before any future push, then Erin's explicit
+before any future push, then the maintainer's explicit
 word.
 
-Beyond 100 remaining (future rounds if Erin
+Beyond 100 remaining (future rounds if the maintainer
 asks): WebAssembly SIMD/GC/threads
 implementation (probe done R21, validate false
 honest), cross-origin isolation enforcement +
@@ -2241,13 +2241,13 @@ painting, view-transition snapshot painting.
 Posture, handwriting/ink and view-transition
 pseudo tree done R21.)
 
-Next queued: R22 only if Erin asks (Wasm SIMD
+Next queued: R22 only if the maintainer asks (Wasm SIMD
 is the big remaining item; otherwise the
 beyond-100 list is exhausted).
 
 ## tok-wasm baseline JIT (2026-12-18, local, unpushed)
 
-Erin approved both wasm directions 17:31 MST: JIT
+Approved both wasm directions 17:31 MST: JIT
 first, tokc->wasm compiler target after. The RT3
 family now offers each instance for native compilation
 in tok-js (CLI + Pluto tok-js; QuickJS unchanged,

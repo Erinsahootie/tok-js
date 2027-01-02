@@ -1,6 +1,6 @@
-# Engine research checklist (Erin, 2026-12-15)
+# Engine research checklist (2026-12-15)
 
-Distilled from Erin's research paste: tiered pipeline, hidden classes/ICs,
+Distilled from the maintainer's research paste: tiered pipeline, hidden classes/ICs,
 speculative optimisation, guards/deopt, JIT-friendly code patterns,
 generational GC, leak hunting. Mapped against tok-js as built.
 
